@@ -1,0 +1,27 @@
+# Rust / Cargo
+/target/
+/release/
+/MinViewer.exe
+**/*.rs.bk
+
+# Node / Frontend
+/node_modules/
+/dist/
+/dist-installer/
+/.vite/
+*.tsbuildinfo
+
+# Tauri
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local
+
+# Khóa bí mật ký số bản cập nhật Ed25519 (TUYỆT ĐỐI KHÔNG COMMIT LÊN GIT)
+/.keys/
+*.signing.key

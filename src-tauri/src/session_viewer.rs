@@ -1,0 +1,1143 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use parking_lot::{Mutex as SyncMutex, RwLock};
+use mv_audio::decode_ima_adpcm_stereo;
+use mv_net::VerifiedViewerSession;
+use mv_protocol::{
+    decode_payload, read_framed, write_framed, AudioCodec, ChatPacket, ClipboardPacket,
+    ControlMessage, CursorShapePacket, FileRpcRequest, FileRpcResponse, HostSystemInfo, InputEvent,
+    QualityPreset, RealtimeDatagram, RemoteFileEntry, SessionMode, StreamKind, VideoCodec,
+    VideoFramePacket, FILE_CHUNK_SIZE,
+};
+use mv_transfer::{
+    compute_file_blake3, compute_file_prefix_blake3, sanitize_single_filename, ClipboardBridge,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle, Emitter,
+};
+use tokio::fs::{self, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
+use tracing::info;
+
+/// Thông tin tóm tắt của một phiên điều khiển phía Viewer trả về cho giao diện
+#[derive(Debug, Clone, Serialize)]
+pub struct ViewerSessionSummary {
+    pub session_id: String,
+    pub host_info: HostSystemInfo,
+    pub session_fingerprint: String,
+    pub mode: SessionMode,
+    pub connected_unix_ms: u64,
+}
+
+/// Chỉ số chất lượng đường truyền thời gian thực hiển thị trên Floating Toolbar
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionTelemetry {
+    pub session_id: String,
+    pub fps: u32,
+    pub kbps: u32,
+    pub rtt_ms: u32,
+    pub codec: String,
+    pub frame_width: u16,
+    pub frame_height: u16,
+}
+
+/// Tiến độ truyền tệp tin hiển thị trên Trình Quản lý File
+#[derive(Debug, Clone, Serialize)]
+pub struct FileTransferProgressEvent {
+    pub session_id: String,
+    pub transfer_id: String,
+    pub file_name: String,
+    pub direction: String, // "upload" | "download"
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: f32,
+    pub status: String, // "running" | "completed" | "cancelled" | "error"
+    pub error: Option<String>,
+}
+
+struct FileStreamPair {
+    send: iroh::endpoint::SendStream,
+    recv: iroh::endpoint::RecvStream,
+}
+
+impl FileStreamPair {
+    async fn call(&mut self, req: &FileRpcRequest) -> Result<FileRpcResponse, String> {
+        write_framed(&mut self.send, req)
+            .await
+            .map_err(|e| format!("Lỗi gửi lệnh tệp tin: {e}"))?;
+        read_framed(&mut self.recv)
+            .await
+            .map_err(|e| format!("Lỗi nhận phản hồi tệp tin: {e}"))
+    }
+}
+
+/// Bộ điều khiển trọn vẹn một phiên kết nối từ máy Điều khiển (Viewer) tới một máy Đối tác
+pub struct ActiveViewerSessionHandle {
+    pub summary: RwLock<ViewerSessionSummary>,
+    connection: iroh::endpoint::Connection,
+    video_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>>,
+    audio_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>>,
+    last_cursor_shapes: Arc<RwLock<Vec<CursorShapePacket>>>,
+    input_tx: mpsc::UnboundedSender<InputEvent>,
+    chat_tx: mpsc::UnboundedSender<ChatPacket>,
+    control_tx: mpsc::UnboundedSender<ControlMessage>,
+    cancel_tokens: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+    clipboard_enabled: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl ActiveViewerSessionHandle {
+    pub fn attach_video_channel(&self, ch: Channel<InvokeResponseBody>, app: &AppHandle) {
+        *self.video_sink.write() = Some(ch);
+        let sid = self.summary.read().session_id.clone();
+        for shape in self.last_cursor_shapes.read().iter() {
+            let _ = app.emit(
+                "viewer:cursor-shape",
+                serde_json::json!({
+                    "sessionId": sid,
+                    "shapeHash": shape.shape_hash.to_string(),
+                    "width": shape.width,
+                    "height": shape.height,
+                    "hotspotX": shape.hotspot_x,
+                    "hotspotY": shape.hotspot_y,
+                    "rgbaBase64": B64.encode(&shape.rgba_bytes),
+                }),
+            );
+        }
+        let _ = self.control_tx.send(ControlMessage::RequestKeyframe);
+    }
+
+    pub fn attach_audio_channel(&self, ch: Channel<InvokeResponseBody>) {
+        *self.audio_sink.write() = Some(ch);
+    }
+
+    pub fn send_input(&self, ev: InputEvent) {
+        let _ = self.input_tx.send(ev);
+    }
+
+    pub fn select_monitor(&self, monitor_index: Option<u8>) {
+        let _ = self
+            .control_tx
+            .send(ControlMessage::SelectMonitor { monitor_index });
+    }
+
+    pub fn set_quality(&self, preset: QualityPreset, target_fps: u8) {
+        let _ = self
+            .control_tx
+            .send(ControlMessage::SetQuality { preset, target_fps });
+    }
+
+    pub fn request_keyframe(&self) {
+        let _ = self.control_tx.send(ControlMessage::RequestKeyframe);
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        let _ = self
+            .control_tx
+            .send(ControlMessage::SetAudioMuted { muted });
+    }
+
+    pub fn set_clipboard_sync(&self, enabled: bool) {
+        self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn send_chat(&self, sender_name: String, body: String) -> ChatPacket {
+        let pkt = ChatPacket::TextMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            sender_name,
+            from_host: false,
+            body,
+            sent_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        };
+        let _ = self.chat_tx.send(pkt.clone());
+        pkt
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: &str) {
+        if let Some(flag) = self.cancel_tokens.read().get(transfer_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Mở một luồng QUIC Bi-Stream độc lập cho mỗi thao tác RPC / Truyền tệp song song
+    async fn open_file_stream(&self) -> Result<FileStreamPair, String> {
+        let (mut send, recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(|e| format!("Không thể mở kênh tệp P2P: {e}"))?;
+        send.write_u8(StreamKind::FileTransfer as u8)
+            .await
+            .map_err(|e| format!("Lỗi khởi tạo kênh tệp: {e}"))?;
+        Ok(FileStreamPair { send, recv })
+    }
+
+    pub async fn file_rpc_call(&self, req: FileRpcRequest) -> Result<FileRpcResponse, String> {
+        let mut pair = self.open_file_stream().await?;
+        let resp = pair.call(&req).await?;
+        let _ = pair.send.finish();
+        Ok(resp)
+    }
+
+    pub async fn list_remote_dir(
+        &self,
+        path: String,
+    ) -> Result<(String, Option<String>, Vec<RemoteFileEntry>), String> {
+        match self
+            .file_rpc_call(FileRpcRequest::ListDirectory { path })
+            .await?
+        {
+            FileRpcResponse::DirectoryListing {
+                current_path,
+                parent_path,
+                entries,
+            } => Ok((current_path, parent_path, entries)),
+            FileRpcResponse::Error { error, .. } => Err(error),
+            _ => Err("Phản hồi danh sách thư mục không hợp lệ".into()),
+        }
+    }
+
+    /// Tải một tệp từ máy cục bộ lên máy đối tác trên luồng QUIC riêng có kiểm chứng BLAKE3 phần Resume
+    pub async fn upload_file(
+        &self,
+        app: AppHandle,
+        local_path: String,
+        remote_dir: String,
+    ) -> Result<String, String> {
+        let src_path = PathBuf::from(&local_path);
+        let meta = fs::metadata(&src_path)
+            .await
+            .map_err(|e| format!("Không thể đọc tệp nguồn '{}': {e}", src_path.display()))?;
+        if !meta.is_file() {
+            return Err("Chỉ hỗ trợ tải lên tệp tin (hãy nén thư mục hoặc chọn từng tệp)".into());
+        }
+
+        let raw_name = src_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .ok_or_else(|| "Tên tệp không hợp lệ".to_string())?;
+        let file_name =
+            sanitize_single_filename(&raw_name).ok_or_else(|| "Tên tệp không an toàn".to_string())?;
+        let total_size = meta.len();
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let session_id = self.summary.read().session_id.clone();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_tokens
+            .write()
+            .insert(transfer_id.clone(), cancel_flag.clone());
+        struct TokenCleanup {
+            map: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+            id: String,
+        }
+        impl Drop for TokenCleanup {
+            fn drop(&mut self) {
+                self.map.write().remove(&self.id);
+            }
+        }
+        let _cleanup = TokenCleanup {
+            map: self.cancel_tokens.clone(),
+            id: transfer_id.clone(),
+        };
+
+        let expected_blake3 = compute_file_blake3(&src_path)
+            .await
+            .map_err(|e| format!("Không thể băm BLAKE3 tệp nguồn: {e}"))?;
+
+        let mut stream = self.open_file_stream().await?;
+        let init_resp = stream
+            .call(&FileRpcRequest::InitUpload {
+                transfer_id: transfer_id.clone(),
+                dest_dir: remote_dir,
+                file_name: file_name.clone(),
+                total_size,
+                resume_if_partial: true,
+            })
+            .await?;
+
+        let (mut offset, remote_partial_hash) = match init_resp {
+            FileRpcResponse::UploadReady {
+                accepted_offset,
+                partial_blake3,
+                ..
+            } => (accepted_offset, partial_blake3),
+            FileRpcResponse::Error { error, .. } => return Err(error),
+            _ => return Err("Phản hồi InitUpload không hợp lệ".into()),
+        };
+
+        // Đối chiếu mã băm BLAKE3 của phần `.mvpart` trên máy đối tác trước khi nối tiếp!
+        if offset > 0 {
+            let valid_partial = match (
+                remote_partial_hash,
+                compute_file_prefix_blake3(&src_path, offset).await,
+            ) {
+                (Some(rem_h), Ok(loc_h)) => rem_h == loc_h,
+                _ => false,
+            };
+            if !valid_partial {
+                offset = 0;
+            }
+        }
+
+        let mut file = fs::File::open(&src_path)
+            .await
+            .map_err(|e| format!("Mở tệp nguồn thất bại: {e}"))?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .await
+                .map_err(|e| format!("Seek tệp nguồn lỗi: {e}"))?;
+        }
+
+        let started = Instant::now();
+        let base_offset = offset;
+        let mut chunk_buf = vec![0u8; FILE_CHUNK_SIZE];
+
+        while offset < total_size {
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = stream
+                    .call(&FileRpcRequest::CancelTransfer {
+                        transfer_id: transfer_id.clone(),
+                    })
+                    .await;
+                let _ = app.emit(
+                    "transfer:progress",
+                    FileTransferProgressEvent {
+                        session_id,
+                        transfer_id,
+                        file_name,
+                        direction: "upload".into(),
+                        transferred_bytes: offset,
+                        total_bytes: total_size,
+                        speed_mbps: 0.0,
+                        status: "cancelled".into(),
+                        error: Some("Người dùng đã hủy truyền tệp".into()),
+                    },
+                );
+                return Err("Đã hủy tải lên tệp tin".into());
+            }
+
+            let to_read = ((total_size - offset) as usize).min(FILE_CHUNK_SIZE);
+            file.read_exact(&mut chunk_buf[..to_read])
+                .await
+                .map_err(|e| format!("Đọc khối tệp lỗi: {e}"))?;
+            let slice = &chunk_buf[..to_read];
+            let chunk_blake3 = *blake3::hash(slice).as_bytes();
+
+            match stream
+                .call(&FileRpcRequest::UploadChunk {
+                    transfer_id: transfer_id.clone(),
+                    offset,
+                    chunk_blake3,
+                    data: slice.to_vec(),
+                })
+                .await?
+            {
+                FileRpcResponse::ChunkAck { next_offset, .. } => {
+                    offset = next_offset;
+                }
+                FileRpcResponse::Error { error, .. } => {
+                    let _ = app.emit(
+                        "transfer:progress",
+                        FileTransferProgressEvent {
+                            session_id,
+                            transfer_id,
+                            file_name,
+                            direction: "upload".into(),
+                            transferred_bytes: offset,
+                            total_bytes: total_size,
+                            speed_mbps: 0.0,
+                            status: "error".into(),
+                            error: Some(error.clone()),
+                        },
+                    );
+                    return Err(error);
+                }
+                _ => return Err("Phản hồi ChunkAck không hợp lệ".into()),
+            }
+
+            let elapsed = started.elapsed().as_secs_f32().max(0.001);
+            let sent_now = (offset - base_offset) as f32;
+            let speed_mbps = (sent_now / (1024.0 * 1024.0)) / elapsed;
+
+            let _ = app.emit(
+                "transfer:progress",
+                FileTransferProgressEvent {
+                    session_id: session_id.clone(),
+                    transfer_id: transfer_id.clone(),
+                    file_name: file_name.clone(),
+                    direction: "upload".into(),
+                    transferred_bytes: offset,
+                    total_bytes: total_size,
+                    speed_mbps,
+                    status: "running".into(),
+                    error: None,
+                },
+            );
+        }
+
+        let res = match stream
+            .call(&FileRpcRequest::FinishUpload {
+                transfer_id: transfer_id.clone(),
+                expected_file_blake3: expected_blake3,
+            })
+            .await?
+        {
+            FileRpcResponse::UploadCompleted { saved_path, .. } => {
+                let elapsed = started.elapsed().as_secs_f32().max(0.001);
+                let speed_mbps =
+                    ((total_size - base_offset) as f32 / (1024.0 * 1024.0)) / elapsed;
+                let _ = app.emit(
+                    "transfer:progress",
+                    FileTransferProgressEvent {
+                        session_id,
+                        transfer_id,
+                        file_name,
+                        direction: "upload".into(),
+                        transferred_bytes: total_size,
+                        total_bytes: total_size,
+                        speed_mbps,
+                        status: "completed".into(),
+                        error: None,
+                    },
+                );
+                Ok(saved_path)
+            }
+            FileRpcResponse::Error { error, .. } => Err(error),
+            _ => Err("Phản hồi FinishUpload không hợp lệ".into()),
+        };
+        let _ = stream.send.finish();
+        res
+    }
+
+    /// Tải một tệp từ máy đối tác về thư mục cục bộ trên luồng QUIC riêng có kiểm chứng BLAKE3
+    pub async fn download_file(
+        &self,
+        app: AppHandle,
+        remote_path: String,
+        local_dir: String,
+    ) -> Result<String, String> {
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let session_id = self.summary.read().session_id.clone();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_tokens
+            .write()
+            .insert(transfer_id.clone(), cancel_flag.clone());
+        struct TokenCleanup {
+            map: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+            id: String,
+        }
+        impl Drop for TokenCleanup {
+            fn drop(&mut self) {
+                self.map.write().remove(&self.id);
+            }
+        }
+        let _cleanup = TokenCleanup {
+            map: self.cancel_tokens.clone(),
+            id: transfer_id.clone(),
+        };
+
+        let mut stream = self.open_file_stream().await?;
+        let (file_name, total_size) = match stream
+            .call(&FileRpcRequest::InitDownload {
+                transfer_id: transfer_id.clone(),
+                remote_path,
+                resume_offset: 0,
+            })
+            .await?
+        {
+            FileRpcResponse::DownloadReady {
+                file_name,
+                total_size,
+                ..
+            } => (file_name, total_size),
+            FileRpcResponse::Error { error, .. } => return Err(error),
+            _ => return Err("Phản hồi InitDownload không hợp lệ".into()),
+        };
+
+        let target_dir = if local_dir.trim().is_empty() {
+            mv_transfer::file_manager::default_downloads_dir()
+        } else {
+            let cand = PathBuf::from(&local_dir);
+            if cand.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err("Thư mục lưu cục bộ không hợp lệ".into());
+            }
+            cand
+        };
+        fs::create_dir_all(&target_dir)
+            .await
+            .map_err(|e| format!("Không thể tạo thư mục lưu tệp: {e}"))?;
+
+        let raw_leaf = Path::new(&file_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("downloaded_file.bin");
+        let safe_name =
+            sanitize_single_filename(raw_leaf).unwrap_or_else(|| "downloaded_file.bin".into());
+        let final_path = target_dir.join(&safe_name);
+        let part_path = target_dir.join(format!("{safe_name}.{}.mvpart", &transfer_id[..8]));
+
+        let mut out_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&part_path)
+            .await
+            .map_err(|e| format!("Không thể tạo tệp lưu cục bộ: {e}"))?;
+
+        let mut offset = 0u64;
+        let started = Instant::now();
+
+        while offset < total_size {
+            if cancel_flag.load(Ordering::Relaxed) {
+                drop(out_file);
+                let _ = fs::remove_file(&part_path).await;
+                let _ = stream
+                    .call(&FileRpcRequest::CancelTransfer {
+                        transfer_id: transfer_id.clone(),
+                    })
+                    .await;
+                let _ = app.emit(
+                    "transfer:progress",
+                    FileTransferProgressEvent {
+                        session_id,
+                        transfer_id,
+                        file_name: safe_name,
+                        direction: "download".into(),
+                        transferred_bytes: offset,
+                        total_bytes: total_size,
+                        speed_mbps: 0.0,
+                        status: "cancelled".into(),
+                        error: Some("Người dùng đã hủy tải xuống".into()),
+                    },
+                );
+                return Err("Đã hủy tải xuống tệp tin".into());
+            }
+
+            let req_len = ((total_size - offset) as usize).min(FILE_CHUNK_SIZE) as u32;
+            match stream
+                .call(&FileRpcRequest::ReadDownloadChunk {
+                    transfer_id: transfer_id.clone(),
+                    offset,
+                    length: req_len,
+                })
+                .await?
+            {
+                FileRpcResponse::DownloadChunkData {
+                    chunk_blake3,
+                    eof,
+                    data,
+                    ..
+                } => {
+                    if *blake3::hash(&data).as_bytes() != chunk_blake3 {
+                        drop(out_file);
+                        let _ = fs::remove_file(&part_path).await;
+                        return Err("Mã kiểm tra BLAKE3 khối tải xuống không khớp!".into());
+                    }
+                    out_file
+                        .write_all(&data)
+                        .await
+                        .map_err(|e| format!("Lỗi ghi tệp tải về: {e}"))?;
+                    offset += data.len() as u64;
+
+                    let elapsed = started.elapsed().as_secs_f32().max(0.001);
+                    let speed_mbps = (offset as f32 / (1024.0 * 1024.0)) / elapsed;
+                    let _ = app.emit(
+                        "transfer:progress",
+                        FileTransferProgressEvent {
+                            session_id: session_id.clone(),
+                            transfer_id: transfer_id.clone(),
+                            file_name: safe_name.clone(),
+                            direction: "download".into(),
+                            transferred_bytes: offset,
+                            total_bytes: total_size,
+                            speed_mbps,
+                            status: "running".into(),
+                            error: None,
+                        },
+                    );
+
+                    if eof || data.is_empty() {
+                        break;
+                    }
+                }
+                FileRpcResponse::Error { error, .. } => {
+                    drop(out_file);
+                    let _ = fs::remove_file(&part_path).await;
+                    return Err(error);
+                }
+                _ => {
+                    drop(out_file);
+                    let _ = fs::remove_file(&part_path).await;
+                    return Err("Phản hồi DownloadChunkData không hợp lệ".into());
+                }
+            }
+        }
+
+        let _ = out_file.flush().await;
+        drop(out_file);
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path).await;
+        }
+        fs::rename(&part_path, &final_path)
+            .await
+            .map_err(|e| format!("Không thể lưu tệp hoàn chỉnh: {e}"))?;
+        let _ = stream.send.finish();
+
+        let elapsed = started.elapsed().as_secs_f32().max(0.001);
+        let speed_mbps = (total_size as f32 / (1024.0 * 1024.0)) / elapsed;
+        let _ = app.emit(
+            "transfer:progress",
+            FileTransferProgressEvent {
+                session_id,
+                transfer_id,
+                file_name: safe_name,
+                direction: "download".into(),
+                transferred_bytes: total_size,
+                total_bytes: total_size,
+                speed_mbps,
+                status: "completed".into(),
+                error: None,
+            },
+        );
+
+        Ok(final_path.to_string_lossy().to_string())
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.control_tx.send(ControlMessage::Disconnect {
+            reason: "Người điều khiển đã đóng phiên kết nối".into(),
+        });
+        let stop_tx = self.stop_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = stop_tx.send(true);
+        });
+    }
+}
+
+/// Đóng gói gói hình ảnh thành khung nhị phân siêu nhẹ đẩy thẳng qua Tauri Raw IPC Channel
+fn pack_raw_video_ipc_frame(pkt: &VideoFramePacket) -> Vec<u8> {
+    match pkt.codec {
+        VideoCodec::H264AnnexB => {
+            let mut out = Vec::with_capacity(12 + pkt.bitstream.len());
+            out.push(0x01);
+            out.push(u8::from(pkt.is_keyframe));
+            out.extend_from_slice(&pkt.frame_width.to_le_bytes());
+            out.extend_from_slice(&pkt.frame_height.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(pkt.frame_seq as u32).to_le_bytes());
+            out.extend_from_slice(&pkt.bitstream);
+            out
+        }
+        VideoCodec::DirtyTilesJpeg | VideoCodec::DirtyTilesLz4 => {
+            let payload_sum: usize = pkt.tiles.iter().map(|t| 12 + t.payload.len()).sum();
+            let mut out = Vec::with_capacity(12 + payload_sum);
+            out.push(0x02);
+            out.push(u8::from(pkt.is_keyframe));
+            out.extend_from_slice(&pkt.frame_width.to_le_bytes());
+            out.extend_from_slice(&pkt.frame_height.to_le_bytes());
+            out.extend_from_slice(&(pkt.tiles.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(pkt.frame_seq as u32).to_le_bytes());
+            for tile in &pkt.tiles {
+                out.extend_from_slice(&tile.x.to_le_bytes());
+                out.extend_from_slice(&tile.y.to_le_bytes());
+                out.extend_from_slice(&tile.width.to_le_bytes());
+                out.extend_from_slice(&tile.height.to_le_bytes());
+                out.extend_from_slice(&(tile.payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&tile.payload);
+            }
+            out
+        }
+    }
+}
+
+/// Khởi chạy toàn bộ luồng thu nhận & điều khiển cho một phiên phía Viewer
+pub async fn spawn_verified_viewer_session(
+    app: AppHandle,
+    verified: VerifiedViewerSession,
+    on_closed: impl FnOnce(String) + Send + 'static,
+) -> Arc<ActiveViewerSessionHandle> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let connected_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let summary_lock = Arc::new(RwLock::new(ViewerSessionSummary {
+        session_id: session_id.clone(),
+        host_info: verified.host_info.clone(),
+        session_fingerprint: verified.session_fingerprint.clone(),
+        mode: verified.mode,
+        connected_unix_ms,
+    }));
+
+    let video_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>> = Arc::new(RwLock::new(None));
+    let audio_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>> = Arc::new(RwLock::new(None));
+    let last_cursor_shapes: Arc<RwLock<Vec<CursorShapePacket>>> = Arc::new(RwLock::new(Vec::new()));
+
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<ChatPacket>();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let clipboard_enabled = Arc::new(AtomicBool::new(true));
+
+    let conn = verified.connection;
+
+    let handle = Arc::new(ActiveViewerSessionHandle {
+        summary: RwLock::new(summary_lock.read().clone()),
+        connection: conn.clone(),
+        video_sink: video_sink.clone(),
+        audio_sink: audio_sink.clone(),
+        last_cursor_shapes: last_cursor_shapes.clone(),
+        input_tx,
+        chat_tx,
+        control_tx: control_tx.clone(),
+        cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
+        clipboard_enabled: clipboard_enabled.clone(),
+        stop_tx: stop_tx.clone(),
+    });
+
+    let frames_counter = Arc::new(AtomicU32::new(0));
+    let bytes_counter = Arc::new(AtomicU64::new(0));
+    let latest_rtt_ms = Arc::new(AtomicU32::new(12));
+    let latest_codec = Arc::new(RwLock::new(String::from("4:4:4 Crisp Tiles")));
+    let latest_dims = Arc::new(RwLock::new((1920u16, 1080u16)));
+
+    // 1. Luồng gửi ControlMessage + Ping đo RTT mỗi 1.5s
+    {
+        let mut ctrl_send = verified.control_send;
+        let mut stop_c = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut ping_ticker = tokio::time::interval(Duration::from_millis(1500));
+            let mut ping_seq = 0u64;
+            loop {
+                tokio::select! {
+                    Some(msg) = control_rx.recv() => {
+                        if write_framed(&mut ctrl_send, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ping_ticker.tick() => {
+                        ping_seq += 1;
+                        let now_us = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_micros() as u64;
+                        if write_framed(&mut ctrl_send, &ControlMessage::Ping { seq: ping_seq, sent_us: now_us }).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = stop_c.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 2. Luồng đọc ControlMessage từ Host (CursorShape, Ping/Pong, PermissionsUpdated, MonitorsChanged...)
+    {
+        let mut ctrl_recv = verified.control_recv;
+        let ctrl_reply_tx = control_tx.clone();
+        let handle_for_summary = handle.clone();
+        let app_ctrl = app.clone();
+        let sid_ctrl = session_id.clone();
+        let rtt_store = latest_rtt_ms.clone();
+        let shapes_cache = last_cursor_shapes.clone();
+        let stop_sender = stop_tx.clone();
+        let mut stop_r = stop_rx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = read_framed::<_, ControlMessage>(&mut ctrl_recv) => {
+                        let Ok(msg) = res else {
+                            let _ = stop_sender.send(true);
+                            break;
+                        };
+                        match msg {
+                            ControlMessage::Ping { seq, sent_us } => {
+                                let _ = ctrl_reply_tx.send(ControlMessage::Pong { seq, sent_us });
+                            }
+                            ControlMessage::Pong { sent_us, .. } => {
+                                let now_us = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_micros() as u64;
+                                let rtt = ((now_us.saturating_sub(sent_us)) / 1000) as u32;
+                                rtt_store.store(rtt.max(1), Ordering::Relaxed);
+                            }
+                            ControlMessage::CursorShape(shape) => {
+                                let _ = app_ctrl.emit(
+                                    "viewer:cursor-shape",
+                                    serde_json::json!({
+                                        "sessionId": sid_ctrl,
+                                        "shapeHash": shape.shape_hash.to_string(),
+                                        "width": shape.width,
+                                        "height": shape.height,
+                                        "hotspotX": shape.hotspot_x,
+                                        "hotspotY": shape.hotspot_y,
+                                        "rgbaBase64": B64.encode(&shape.rgba_bytes),
+                                    }),
+                                );
+                                let mut cache = shapes_cache.write();
+                                if cache.len() >= 16 {
+                                    cache.remove(0);
+                                }
+                                cache.push(shape);
+                            }
+                            ControlMessage::PermissionsUpdated { permissions } => {
+                                handle_for_summary.summary.write().host_info.permissions = permissions;
+                                let _ = app_ctrl.emit(
+                                    "viewer:permissions",
+                                    serde_json::json!({ "sessionId": sid_ctrl, "permissions": permissions }),
+                                );
+                            }
+                            ControlMessage::MonitorsChanged { monitors } => {
+                                handle_for_summary.summary.write().host_info.monitors = monitors.clone();
+                                let _ = app_ctrl.emit(
+                                    "viewer:monitors",
+                                    serde_json::json!({ "sessionId": sid_ctrl, "monitors": monitors }),
+                                );
+                            }
+                            ControlMessage::HostPausedScreen { paused } => {
+                                let _ = app_ctrl.emit(
+                                    "viewer:host-paused",
+                                    serde_json::json!({ "sessionId": sid_ctrl, "paused": paused }),
+                                );
+                            }
+                            ControlMessage::SecureDesktopStatus { on_uac_or_lock_screen, capturable } => {
+                                let _ = app_ctrl.emit(
+                                    "viewer:secure-desktop",
+                                    serde_json::json!({
+                                        "sessionId": sid_ctrl,
+                                        "onUac": on_uac_or_lock_screen,
+                                        "capturable": capturable,
+                                    }),
+                                );
+                            }
+                            ControlMessage::Disconnect { reason } => {
+                                let _ = app_ctrl.emit(
+                                    "viewer:disconnected",
+                                    serde_json::json!({ "sessionId": sid_ctrl, "reason": reason }),
+                                );
+                                let _ = stop_sender.send(true);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = stop_r.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 3. Luồng gửi Input ưu tiên cao (Viewer -> Host)
+    if verified.mode == SessionMode::RemoteControl {
+        let conn_inp = conn.clone();
+        tokio::spawn(async move {
+            let Ok(mut inp_uni) = conn_inp.open_uni().await else {
+                return;
+            };
+            if inp_uni.write_u8(StreamKind::Input as u8).await.is_err() {
+                return;
+            }
+            while let Some(ev) = input_rx.recv().await {
+                if write_framed(&mut inp_uni, &ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // 4. Luồng gửi Chat (Viewer -> Host)
+    {
+        let conn_chat = conn.clone();
+        tokio::spawn(async move {
+            let Ok(mut chat_uni) = conn_chat.open_uni().await else {
+                return;
+            };
+            if chat_uni.write_u8(StreamKind::Chat as u8).await.is_err() {
+                return;
+            }
+            while let Some(pkt) = chat_rx.recv().await {
+                if write_framed(&mut chat_uni, &pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // 5. Đồng bộ Clipboard hai chiều phía Viewer (qua spawn_blocking không chặn Tokio)
+    let shared_cb = Arc::new(SyncMutex::new(ClipboardBridge::new()));
+    {
+        let conn_cb = conn.clone();
+        let cb_out = shared_cb.clone();
+        let cb_flag = clipboard_enabled.clone();
+        let mut stop_cb = stop_rx.clone();
+        tokio::spawn(async move {
+            let Ok(mut cb_uni) = conn_cb.open_uni().await else {
+                return;
+            };
+            if cb_uni.write_u8(StreamKind::Clipboard as u8).await.is_err() {
+                return;
+            }
+            let mut ticker = tokio::time::interval(Duration::from_millis(650));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if !cb_flag.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let cb_ref = cb_out.clone();
+                        let maybe_pkt = tokio::task::spawn_blocking(move || {
+                            cb_ref.lock().poll_local_change()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(pkt) = maybe_pkt {
+                            if write_framed(&mut cb_uni, &pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ = stop_cb.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 6. Luồng nhận QUIC Datagrams thời gian thực (Con trỏ chuột 120Hz & Âm thanh hệ thống Stereo 48kHz)
+    {
+        let conn_dg = conn.clone();
+        let app_dg = app.clone();
+        let sid_dg = session_id.clone();
+        let aud_sink = audio_sink.clone();
+        let mut stop_dg = stop_rx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = conn_dg.read_datagram() => {
+                        let Ok(bytes) = res else { break; };
+                        let Ok(dg) = decode_payload::<RealtimeDatagram>(&bytes) else { continue; };
+                        match dg {
+                            RealtimeDatagram::CursorPosition { x_norm, y_norm, visible, shape_hash } => {
+                                let _ = app_dg.emit(
+                                    "viewer:cursor-pos",
+                                    serde_json::json!({
+                                        "sessionId": sid_dg,
+                                        "x": x_norm,
+                                        "y": y_norm,
+                                        "visible": visible,
+                                        "shapeHash": shape_hash.to_string(),
+                                    }),
+                                );
+                            }
+                            RealtimeDatagram::AudioPacket(aud) => {
+                                let maybe_ch = aud_sink.read().clone();
+                                if let Some(ch) = maybe_ch {
+                                    let pcm_i16 = match aud.codec {
+                                        AudioCodec::ImaAdpcmStereo => decode_ima_adpcm_stereo(&aud.data),
+                                        _ => Vec::new(),
+                                    };
+                                    if !pcm_i16.is_empty() {
+                                        let frames = (pcm_i16.len() / (aud.channels.max(1) as usize)) as u16;
+                                        let mut raw = Vec::with_capacity(8 + pcm_i16.len() * 2);
+                                        raw.extend_from_slice(&aud.sample_rate.to_le_bytes());
+                                        raw.extend_from_slice(&(aud.channels as u16).to_le_bytes());
+                                        raw.extend_from_slice(&frames.to_le_bytes());
+                                        for s in pcm_i16 {
+                                            raw.extend_from_slice(&s.to_le_bytes());
+                                        }
+                                        let _ = ch.send(InvokeResponseBody::Raw(raw));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = stop_dg.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 7. Luồng phát Telemetry mỗi 1 giây lên thanh công cụ nổi
+    {
+        let app_tel = app.clone();
+        let sid_tel = session_id.clone();
+        let fc = frames_counter.clone();
+        let bc = bytes_counter.clone();
+        let rc = latest_rtt_ms.clone();
+        let cc = latest_codec.clone();
+        let dc = latest_dims.clone();
+        let mut stop_t = stop_rx.clone();
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let fps = fc.swap(0, Ordering::Relaxed);
+                        let bytes = bc.swap(0, Ordering::Relaxed);
+                        let kbps = ((bytes * 8) / 1000) as u32;
+                        let rtt_ms = rc.load(Ordering::Relaxed);
+                        let (frame_width, frame_height) = *dc.read();
+                        let codec = cc.read().clone();
+
+                        let _ = app_tel.emit(
+                            "viewer:telemetry",
+                            SessionTelemetry {
+                                session_id: sid_tel.clone(),
+                                fps,
+                                kbps,
+                                rtt_ms,
+                                codec,
+                                frame_width,
+                                frame_height,
+                            },
+                        );
+                    }
+                    _ = stop_t.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 8. Luồng nhận các Uni-Streams từ Host (Video 60 FPS, Chat, Clipboard) & giám sát đóng kết nối
+    {
+        let conn_in = conn.clone();
+        let vid_sink = video_sink.clone();
+        let app_in = app.clone();
+        let sid_in = session_id.clone();
+        let fc = frames_counter;
+        let bc = bytes_counter;
+        let cc = latest_codec;
+        let dc = latest_dims;
+        let cb_in = shared_cb;
+        let cb_flag = clipboard_enabled;
+        let stop_sender = stop_tx.clone();
+        let mut stop_main = stop_rx;
+
+        tokio::spawn(async move {
+            let uni_task = {
+                let conn_u = conn_in.clone();
+                let app_u = app_in.clone();
+                let sid_u = sid_in.clone();
+                tokio::spawn(async move {
+                    while let Ok(mut recv) = conn_u.accept_uni().await {
+                        let Ok(kind_b) = recv.read_u8().await else {
+                            continue;
+                        };
+                        match StreamKind::from_byte(kind_b) {
+                            Some(StreamKind::Video) => {
+                                let vs = vid_sink.clone();
+                                let fc_v = fc.clone();
+                                let bc_v = bc.clone();
+                                let cc_v = cc.clone();
+                                let dc_v = dc.clone();
+                                tokio::spawn(async move {
+                                    while let Ok(pkt) =
+                                        read_framed::<_, VideoFramePacket>(&mut recv).await
+                                    {
+                                        let approx_bytes = pkt.bitstream.len()
+                                            + pkt
+                                                .tiles
+                                                .iter()
+                                                .map(|t| t.payload.len())
+                                                .sum::<usize>();
+                                        fc_v.fetch_add(1, Ordering::Relaxed);
+                                        bc_v.fetch_add(approx_bytes as u64, Ordering::Relaxed);
+                                        *dc_v.write() = (pkt.frame_width, pkt.frame_height);
+                                        *cc_v.write() = match pkt.codec {
+                                            VideoCodec::H264AnnexB => "H.264 Low-Latency".into(),
+                                            _ => "4:4:4 Crisp Tiles".into(),
+                                        };
+
+                                        let maybe_ch = vs.read().clone();
+                                        if let Some(ch) = maybe_ch {
+                                            let raw_ipc = pack_raw_video_ipc_frame(&pkt);
+                                            let _ = ch.send(InvokeResponseBody::Raw(raw_ipc));
+                                        }
+                                    }
+                                });
+                            }
+                            Some(StreamKind::Chat) => {
+                                let app_c = app_u.clone();
+                                let sid_c = sid_u.clone();
+                                tokio::spawn(async move {
+                                    while let Ok(pkt) =
+                                        read_framed::<_, ChatPacket>(&mut recv).await
+                                    {
+                                        let _ = app_c.emit(
+                                            "chat:incoming",
+                                            serde_json::json!({
+                                                "sessionId": sid_c,
+                                                "packet": pkt,
+                                            }),
+                                        );
+                                    }
+                                });
+                            }
+                            Some(StreamKind::Clipboard) => {
+                                let cb_c = cb_in.clone();
+                                let flag_c = cb_flag.clone();
+                                tokio::spawn(async move {
+                                    while let Ok(pkt) =
+                                        read_framed::<_, ClipboardPacket>(&mut recv).await
+                                    {
+                                        if flag_c.load(Ordering::Relaxed) {
+                                            let cb_apply = cb_c.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                cb_apply.lock().apply_remote_packet(pkt);
+                                            })
+                                            .await;
+                                        }
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            };
+
+            tokio::select! {
+                _ = conn_in.closed() => {
+                    let _ = stop_sender.send(true);
+                }
+                _ = stop_main.changed() => {
+                    conn_in.close(0u32.into(), b"viewer-closed");
+                }
+            }
+
+            uni_task.abort();
+            info!(session_id = %sid_in, "Phiên điều khiển phía Viewer đã đóng");
+            let _ = app_in.emit(
+                "viewer:disconnected",
+                serde_json::json!({
+                    "sessionId": sid_in,
+                    "reason": "Kết nối P2P đã kết thúc",
+                }),
+            );
+            on_closed(sid_in);
+        });
+    }
+
+    handle
+}

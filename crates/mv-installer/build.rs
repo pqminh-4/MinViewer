@@ -1,0 +1,234 @@
+use flate2::{write::ZlibEncoder, Compression};
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+fn collect_files_recursive(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(root, &p, out);
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            let web_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+            out.push((web_path, p));
+        }
+    }
+}
+
+fn guess_mime(web_path: &str) -> &'static str {
+    if web_path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if web_path.ends_with(".js") || web_path.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if web_path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if web_path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if web_path.ends_with(".png") {
+        "image/png"
+    } else if web_path.ends_with(".ico") {
+        "image/x-icon"
+    } else if web_path.ends_with(".woff2") {
+        "font/woff2"
+    } else if web_path.ends_with(".woff") {
+        "font/woff"
+    } else if web_path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path) -> bool {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    let has_real = if let Some(p) = src.filter(|p| p.is_file()) {
+        if let Ok(bytes) = fs::read(p) {
+            let _ = encoder.write_all(&bytes);
+            true
+        } else {
+            let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
+            false
+        }
+    } else {
+        let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
+        false
+    };
+    let compressed = encoder.finish().unwrap_or_default();
+    fs::write(dest, compressed).expect("write compressed payload");
+    has_real
+}
+
+fn generate_ui_assets_rs(manifest_dir: &Path, out_dir: &Path) {
+    let dist_dir = manifest_dir.join("..").join("..").join("dist-installer");
+    println!("cargo:rerun-if-changed={}", dist_dir.display());
+
+    let mut files = Vec::new();
+    if dist_dir.is_dir() {
+        collect_files_recursive(&dist_dir, &dist_dir, &mut files);
+    }
+
+    let mut code = String::new();
+    code.push_str("pub fn get_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n");
+    code.push_str("    let normalized = match path {\n");
+    code.push_str("        \"\" | \"/\" | \"/index.html\" => \"/installer.html\",\n");
+    code.push_str("        other => other,\n");
+    code.push_str("    };\n");
+    code.push_str("    match normalized {\n");
+
+    if files.is_empty() {
+        code.push_str(
+            "        \"/installer.html\" => Some((\"text/html; charset=utf-8\", b\"<!doctype html><html><body>MinViewer Installer UI Placeholder</body></html>\")),\n",
+        );
+    } else {
+        for (web_path, disk_path) in &files {
+            println!("cargo:rerun-if-changed={}", disk_path.display());
+            let mime = guess_mime(web_path);
+            let abs = fs::canonicalize(disk_path)
+                .unwrap_or_else(|_| disk_path.clone())
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Strip Windows UNC prefix `//?/` for include_bytes! compatibility
+            let clean_abs = abs.strip_prefix("//?/").unwrap_or(&abs);
+            code.push_str(&format!(
+                "        {:?} => Some(({:?}, include_bytes!({:?}))),\n",
+                web_path, mime, clean_abs
+            ));
+        }
+    }
+
+    code.push_str("        _ => None,\n");
+    code.push_str("    }\n");
+    code.push_str("}\n");
+
+    fs::write(out_dir.join("ui_assets.rs"), code).expect("write ui_assets.rs");
+}
+
+fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
+    let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>"#;
+
+    let manifest_path = out_dir.join("installer.manifest");
+    fs::write(&manifest_path, manifest_xml).expect("write manifest");
+
+    let assets_dir = manifest_dir.join("assets");
+    let setup_ico = assets_dir.join("setup-icon.ico");
+    let uninstall_ico = assets_dir.join("uninstall-icon.ico");
+    println!("cargo:rerun-if-changed={}", setup_ico.display());
+    println!("cargo:rerun-if-changed={}", uninstall_ico.display());
+
+    let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
+
+    if setup_ico.is_file() {
+        let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+        let setup_rc = out_dir.join("mv_setup.rc");
+        let rc_body = format!(
+            "#pragma code_page(65001)\n1 ICON \"{setup_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n"
+        );
+        let mut f = File::create(&setup_rc).expect("create mv_setup.rc");
+        f.write_all(rc_body.as_bytes()).expect("write mv_setup.rc");
+        embed_resource::compile_for(&setup_rc, &["mv-setup"], &[] as &[&str])
+            .manifest_optional()
+            .unwrap();
+    }
+
+    if uninstall_ico.is_file() {
+        let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+        let uninst_rc = out_dir.join("mv_uninstall.rc");
+        let rc_body = format!(
+            "#pragma code_page(65001)\n1 ICON \"{uninst_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n"
+        );
+        let mut f = File::create(&uninst_rc).expect("create mv_uninstall.rc");
+        f.write_all(rc_body.as_bytes())
+            .expect("write mv_uninstall.rc");
+        embed_resource::compile_for(&uninst_rc, &["mv-uninstall"], &[] as &[&str])
+            .manifest_optional()
+            .unwrap();
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-env-changed=MV_EMBED_PAYLOADS");
+    println!("cargo:rerun-if-env-changed=MV_MAIN_EXE_PATH");
+    println!("cargo:rerun-if-env-changed=MV_UNINSTALL_EXE_PATH");
+
+    generate_ui_assets_rs(&manifest_dir, &out_dir);
+
+    let embed_real = env::var("MV_EMBED_PAYLOADS").unwrap_or_default() == "1";
+    let default_main = manifest_dir
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("release")
+        .join("minviewer.exe");
+    let default_uninst = manifest_dir
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("release")
+        .join("mv-uninstall.exe");
+
+    let main_path = env::var("MV_MAIN_EXE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or(default_main);
+    let uninst_path = env::var("MV_UNINSTALL_EXE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or(default_uninst);
+
+    let main_zz = out_dir.join("minviewer.exe.zz");
+    let uninst_zz = out_dir.join("mv-uninstall.exe.zz");
+
+    let has_main = compress_file_or_placeholder(
+        if embed_real {
+            Some(main_path.as_path())
+        } else {
+            None
+        },
+        &main_zz,
+    );
+    let has_uninst = compress_file_or_placeholder(
+        if embed_real {
+            Some(uninst_path.as_path())
+        } else {
+            None
+        },
+        &uninst_zz,
+    );
+
+    let meta_rs = format!(
+        "pub const HAS_EMBEDDED_RELEASE_PAYLOADS: bool = {};\n",
+        has_main && has_uninst
+    );
+    fs::write(out_dir.join("payload_meta.rs"), meta_rs).expect("write payload_meta.rs");
+
+    if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
+        embed_windows_resources(&manifest_dir, &out_dir);
+    }
+}

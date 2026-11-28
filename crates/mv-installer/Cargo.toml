@@ -1,0 +1,53 @@
+[package]
+name = "mv-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mv_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mv-setup"
+path = "src/bin/mv-setup.rs"
+
+[[bin]]
+name = "mv-uninstall"
+path = "src/bin/mv-uninstall.rs"
+
+[features]
+default = []
+console = []
+
+[build-dependencies]
+embed-resource = "3.0"
+flate2 = "1.1"
+
+[dependencies]
+mv-protocol = { path = "../mv-protocol" }
+mv-service = { path = "../mv-service" }
+
+flate2 = "1.1"
+http = "1.5"
+raw-window-handle = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tao = "0.37"
+wry = "0.57"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

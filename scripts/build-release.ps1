@@ -1,0 +1,91 @@
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+$PkgJson = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
+$TauriConf = Get-Content (Join-Path $Root "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
+$CargoRaw = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+if ($CargoRaw -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+    $CargoVer = $Matches[1]
+} else {
+    throw "Cannot parse version in Cargo.toml"
+}
+
+$Ver = $PkgJson.version
+if (($Ver -ne $TauriConf.version) -or ($Ver -ne $CargoVer)) {
+    throw "Version mismatch! package.json=$Ver, tauri.conf.json=$($TauriConf.version), Cargo.toml=$CargoVer. Run: pnpm run bump:version $Ver"
+}
+
+$SecretKeyFile = Join-Path $Root ".keys\updater-signing.key"
+$HasSigningKey = (![string]::IsNullOrWhiteSpace($env:MV_UPDATER_SIGNING_KEY)) -or (Test-Path $SecretKeyFile)
+
+Write-Host "==> [1/6] Generating cohesive MinViewer icon suite (App, Setup, Uninstall)..." -ForegroundColor Cyan
+node "$Root\scripts\generate-icons.mjs"
+
+if ($HasSigningKey) {
+    Write-Host "==> [1.5/6] Preparing Ed25519 release signing tool (mv-sign-release)..." -ForegroundColor Cyan
+    cargo build --release -p mv-updater --bin mv-sign-release
+    if ($LASTEXITCODE -ne 0) { throw "Failed building mv-sign-release" }
+    $SignBin = Join-Path $Root "target\release\mv-sign-release.exe"
+    if (Test-Path $SecretKeyFile) {
+        & $SignBin keygen --out-secret $SecretKeyFile --out-pub (Join-Path $Root "crates\mv-updater\updater_pubkey.txt")
+        if ($LASTEXITCODE -ne 0) { throw "Failed syncing updater_pubkey.txt" }
+    }
+}
+
+Write-Host "==> [2/6] Building main MinViewer frontend (dist/) and personalized Installer UI (dist-installer/)..." -ForegroundColor Cyan
+pnpm run build
+pnpm run build:installer-ui
+
+Write-Host "==> [3/6] Building release core binary (minviewer.exe) & companion modern uninstaller (mv-uninstall.exe)..." -ForegroundColor Cyan
+cargo build --release -p minviewer
+if ($LASTEXITCODE -ne 0) { throw "Failed building minviewer.exe" }
+cargo build --release -p mv-installer --bin mv-uninstall
+if ($LASTEXITCODE -ne 0) { throw "Failed building mv-uninstall.exe" }
+
+$MainExe = Join-Path $Root "target\release\minviewer.exe"
+$UninstExe = Join-Path $Root "target\release\mv-uninstall.exe"
+
+if (!(Test-Path $MainExe)) { throw "Missing $MainExe" }
+if (!(Test-Path $UninstExe)) { throw "Missing $UninstExe" }
+
+Write-Host "==> [4/6] Compiling personalized self-extracting installer (mv-setup.exe) with embedded Zlib payloads..." -ForegroundColor Cyan
+$env:MV_EMBED_PAYLOADS = "1"
+$env:MV_MAIN_EXE_PATH = $MainExe
+$env:MV_UNINSTALL_EXE_PATH = $UninstExe
+cargo build --release -p mv-installer --bin mv-setup
+if ($LASTEXITCODE -ne 0) { throw "Failed building mv-setup.exe" }
+Remove-Item Env:\MV_EMBED_PAYLOADS -ErrorAction SilentlyContinue
+Remove-Item Env:\MV_MAIN_EXE_PATH -ErrorAction SilentlyContinue
+Remove-Item Env:\MV_UNINSTALL_EXE_PATH -ErrorAction SilentlyContinue
+
+$SetupExe = Join-Path $Root "target\release\mv-setup.exe"
+if (!(Test-Path $SetupExe)) { throw "Missing $SetupExe" }
+
+Write-Host "==> [5/6] Publishing release artifacts to release/ directory..." -ForegroundColor Cyan
+$ReleaseDir = Join-Path $Root "release"
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+Get-ChildItem -Path $ReleaseDir -Filter "PreViewer_*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$OutSetup = Join-Path $ReleaseDir "MinViewer_${Ver}_x64-setup.exe"
+$OutPortable = Join-Path $ReleaseDir "MinViewer_${Ver}_x64_Portable.exe"
+$OutManifest = Join-Path $ReleaseDir "latest.json"
+
+Copy-Item -Force $SetupExe $OutSetup
+Copy-Item -Force $MainExe $OutPortable
+
+if ($HasSigningKey) {
+    Write-Host "==> [6/6] Signing release artifacts (BLAKE3 + Ed25519) & generating release/latest.json..." -ForegroundColor Cyan
+    $SignBin = Join-Path $Root "target\release\mv-sign-release.exe"
+    & $SignBin sign --version $Ver --setup $OutSetup --portable $OutPortable --out $OutManifest
+    if ($LASTEXITCODE -ne 0) { throw "Failed signing release artifacts" }
+} else {
+    Write-Host "==> [6/6] Skipping latest.json signature (run 'pnpm run updater:keygen' once to initialize Ed25519 signing keys)." -ForegroundColor Yellow
+}
+
+$PublishedItems = @($OutSetup, $OutPortable, $UninstExe)
+if (Test-Path $OutManifest) { $PublishedItems += $OutManifest }
+
+Get-Item $PublishedItems | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 3)}}, LastWriteTime | Format-Table -AutoSize
+Write-Host " Personalized MinViewer Setup, Portable & Signed Auto-Update artifacts built successfully!" -ForegroundColor Green

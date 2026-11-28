@@ -1,0 +1,273 @@
+use ed25519_dalek::SigningKey;
+use mv_updater::{
+    parse_signing_key_hex, sign_artifact_descriptor, PlatformArtifact, ReleaseManifest,
+    DEFAULT_GITHUB_REPO, PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
+};
+use rand::RngCore;
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn compute_file_blake3_and_size(path: &Path) -> Result<(u64, String), String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("Không thể mở tệp {}: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Lỗi đọc tệp {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, hasher.finalize().to_hex().to_string()))
+}
+
+fn get_arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|idx| args.get(idx + 1))
+        .cloned()
+}
+
+fn iso8601_utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Tính ngày tháng UTC gọn nhẹ chuẩn RFC3339 (không cần thêm crate chrono)
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    // Thuật toán Howard Hinnant civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn run_keygen(args: &[String]) -> Result<(), String> {
+    let secret_out = PathBuf::from(
+        get_arg_value(args, "--out-secret")
+            .unwrap_or_else(|| ".keys/updater-signing.key".to_string()),
+    );
+    let pub_out = PathBuf::from(
+        get_arg_value(args, "--out-pub")
+            .unwrap_or_else(|| "crates/mv-updater/updater_pubkey.txt".to_string()),
+    );
+    let force = args.iter().any(|a| a == "--force");
+
+    if secret_out.exists() && !force {
+        let existing_secret = fs::read_to_string(&secret_out)
+            .map_err(|e| format!("Không đọc được khóa bí mật hiện có: {e}"))?;
+        let sk = parse_signing_key_hex(&existing_secret)?;
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        if let Some(parent) = pub_out.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&pub_out, format!("{pk_hex}\n"))
+            .map_err(|e| format!("Lỗi ghi khóa công khai: {e}"))?;
+        println!("Đã đồng bộ khóa công khai từ {} -> {}", secret_out.display(), pub_out.display());
+        println!("Public Key (Ed25519): {pk_hex}");
+        return Ok(());
+    }
+
+    let mut secret_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret_bytes);
+    let sk = SigningKey::from_bytes(&secret_bytes);
+    let secret_hex = hex::encode(sk.to_bytes());
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+
+    if let Some(parent) = secret_out.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
+    }
+    if let Some(parent) = pub_out.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
+    }
+
+    fs::write(&secret_out, format!("{secret_hex}\n"))
+        .map_err(|e| format!("Lỗi lưu khóa bí mật {}: {e}", secret_out.display()))?;
+    fs::write(&pub_out, format!("{pub_hex}\n"))
+        .map_err(|e| format!("Lỗi lưu khóa công khai {}: {e}", pub_out.display()))?;
+
+    println!("Đã khởi tạo cặp khóa ký bản cập nhật Ed25519 thành công!");
+    println!("  - Private Key (BÍ MẬT, đưa vào GitHub Secret MV_UPDATER_SIGNING_KEY): {}", secret_out.display());
+    println!("  - Public Key  (Nhúng vào ứng dụng): {} -> {pub_hex}", pub_out.display());
+    Ok(())
+}
+
+fn load_signing_key(args: &[String]) -> Result<SigningKey, String> {
+    if let Ok(env_key) = std::env::var("MV_UPDATER_SIGNING_KEY") {
+        if !env_key.trim().is_empty() {
+            return parse_signing_key_hex(&env_key);
+        }
+    }
+    let key_file = PathBuf::from(
+        get_arg_value(args, "--key-file")
+            .unwrap_or_else(|| ".keys/updater-signing.key".to_string()),
+    );
+    let raw = fs::read_to_string(&key_file).map_err(|e| {
+        format!(
+            "Không tìm thấy khóa ký bản cập nhật tại {} (hoặc biến môi trường MV_UPDATER_SIGNING_KEY): {e}",
+            key_file.display()
+        )
+    })?;
+    parse_signing_key_hex(&raw)
+}
+
+fn run_sign(args: &[String]) -> Result<(), String> {
+    let sk = load_signing_key(args)?;
+    let version = get_arg_value(args, "--version")
+        .ok_or_else(|| "Thiếu tham số bắt buộc --version <x.y.z>".to_string())?
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+
+    let setup_path = PathBuf::from(
+        get_arg_value(args, "--setup")
+            .ok_or_else(|| "Thiếu tham số --setup <đường_dẫn_setup.exe>".to_string())?,
+    );
+    let portable_path = PathBuf::from(
+        get_arg_value(args, "--portable")
+            .ok_or_else(|| "Thiếu tham số --portable <đường_dẫn_portable.exe>".to_string())?,
+    );
+    let out_manifest = PathBuf::from(
+        get_arg_value(args, "--out").unwrap_or_else(|| "release/latest.json".to_string()),
+    );
+
+    let base_url = if let Some(custom_base) = get_arg_value(args, "--base-url") {
+        custom_base.trim_end_matches('/').to_string()
+    } else {
+        let repo = get_arg_value(args, "--repo")
+            .or_else(|| std::env::var("MV_GITHUB_REPO").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+        format!("https://github.com/{repo}/releases/download/v{version}")
+    };
+
+    let notes_vi = get_arg_value(args, "--notes-vi")
+        .or_else(|| std::env::var("MV_RELEASE_NOTES_VI").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "• Nâng cấp hiệu năng truyền hình ảnh và độ ổn định kết nối P2P trên MinViewer v{version}.\n• Cải thiện bảo mật và sửa các lỗi nhỏ."
+            )
+        });
+    let notes_en = get_arg_value(args, "--notes-en")
+        .or_else(|| std::env::var("MV_RELEASE_NOTES_EN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "• Improved P2P streaming stability and connection performance in MinViewer v{version}.\n• Security hardening and minor bug fixes."
+            )
+        });
+    let mandatory = args.iter().any(|a| a == "--mandatory");
+
+    let setup_filename = setup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Tên tệp setup không hợp lệ".to_string())?;
+    let portable_filename = portable_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Tên tệp portable không hợp lệ".to_string())?;
+
+    let (setup_size, setup_b3) = compute_file_blake3_and_size(&setup_path)?;
+    let setup_sig = sign_artifact_descriptor(
+        &sk,
+        &version,
+        PLATFORM_WINDOWS_X64_SETUP,
+        setup_size,
+        &setup_b3,
+    );
+
+    let (port_size, port_b3) = compute_file_blake3_and_size(&portable_path)?;
+    let port_sig = sign_artifact_descriptor(
+        &sk,
+        &version,
+        PLATFORM_WINDOWS_X64_PORTABLE,
+        port_size,
+        &port_b3,
+    );
+
+    let mut platforms = HashMap::new();
+    platforms.insert(
+        PLATFORM_WINDOWS_X64_SETUP.to_string(),
+        PlatformArtifact {
+            url: format!("{base_url}/{setup_filename}"),
+            size_bytes: setup_size,
+            blake3: setup_b3,
+            ed25519_sig: setup_sig,
+        },
+    );
+    platforms.insert(
+        PLATFORM_WINDOWS_X64_PORTABLE.to_string(),
+        PlatformArtifact {
+            url: format!("{base_url}/{portable_filename}"),
+            size_bytes: port_size,
+            blake3: port_b3,
+            ed25519_sig: port_sig,
+        },
+    );
+
+    let manifest = ReleaseManifest {
+        version: version.clone(),
+        pub_date: iso8601_utc_now(),
+        notes_vi,
+        notes_en,
+        mandatory,
+        platforms,
+    };
+
+    if let Some(parent) = out_manifest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Lỗi tạo JSON manifest: {e}"))?;
+    fs::write(&out_manifest, format!("{json}\n"))
+        .map_err(|e| format!("Lỗi ghi {}: {e}", out_manifest.display()))?;
+
+    println!(
+        "Đã ký số Ed25519 + BLAKE3 và xuất bản {} cho v{version} (Public Key: {})",
+        out_manifest.display(),
+        hex::encode(sk.verifying_key().to_bytes())
+    );
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let subcmd = args.get(1).map(String::as_str).unwrap_or("");
+    let res = match subcmd {
+        "keygen" => run_keygen(&args[2..]),
+        "sign" => run_sign(&args[2..]),
+        _ => Err(
+            "Cách dùng:\n  mv-sign-release keygen [--out-secret .keys/updater-signing.key] [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sign --version <x.y.z> --setup <file> --portable <file> [--repo owner/repo] [--base-url url] [--out release/latest.json]"
+                .to_string(),
+        ),
+    };
+
+    if let Err(e) = res {
+        eprintln!("Lỗi mv-sign-release: {e}");
+        std::process::exit(1);
+    }
+}

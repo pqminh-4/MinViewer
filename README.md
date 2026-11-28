@@ -1,0 +1,53 @@
+# MinViewer — Ứng dụng Điều khiển Máy tính Từ xa P2P Không Server
+
+**MinViewer** là phần mềm điều khiển máy tính từ xa hiệu năng cao kết hợp sự đơn giản trực quan của **UltraViewer**, bộ công cụ chuyên nghiệp của **TeamViewer**, và kiến trúc lõi gốc **Rust + Tauri v2** như **RustDesk**, hoạt động **100% P2P không cần thuê hay vận hành máy chủ trung gian**.
+
+## Kiến trúc Cốt lõi
+
+- **`crates/mv-protocol`**: Định danh **Partner ID 9 chữ số** (có chữ số kiểm tra Luhn chống nhập nhầm), dẫn xuất khe mã hóa `Argon2id` + `ChaCha20-Poly1305`, xác thực mật khẩu hai chiều **SPAKE2 (RFC 9382 trên Ristretto255)** gắn kết khóa kênh TLS 1.3 và giao thức phân luồng nhị phân `postcard`.
+- **`crates/mv-net`**: Kết nối **QUIC P2P (`iroh`)** kết hợp tự động phát hiện thiết bị trong **LAN (UDP Multicast/Broadcast)**, tra cứu khe mã hóa **BEP-44 trên mạng BitTorrent Mainline DHT toàn cầu** và bộ chẩn đoán **Public STUN NAT Probe**.
+- **`crates/mv-capture`**: Chụp màn hình phần cứng **DXGI Desktop Duplication API** (tự động chuyển sang **GDI BitBlt** trên máy ảo / chế độ ghép đa màn hình) và tách riêng con trỏ chuột phần cứng RGBA 120Hz.
+- **`crates/mv-codec`**: Bộ mã hóa hình ảnh kép gồm **4:4:4 Crisp Dirty-Tiles** (siêu nét cho văn bản/lập trình, 0 Kbps khi màn hình đứng yên) và **H.264 Annex-B Low-Latency (`openh264`)** kèm điều tiết băng thông thích ứng (ABR).
+- **`crates/mv-input`**: Điều khiển chuột đa màn hình chuẩn DPI (`MOUSEEVENTF_VIRTUALDESK`), bàn phím theo **Physical ScanCode** (tương thích bộ gõ Tiếng Việt Unikey/EVKey) và tự động bám theo Desktop `Winlogon` khi hiện hộp thoại UAC.
+- **`crates/mv-audio`**: Thu âm thanh hệ thống **WASAPI Loopback** 48kHz Stereo nén **IMA-ADPCM** thời gian thực.
+- **`crates/mv-transfer`**: Trình quản lý & truyền tệp song song chia khối `256 KB` kiểm tra toàn vẹn **BLAKE3** có tự động tiếp tục (**Resume**) + đồng bộ **Clipboard 2 chiều** (Văn bản & Hình ảnh PNG).
+- **`crates/mv-service`**: Dịch vụ nền Windows `MinViewerService` chạy ở `Session 0 (SYSTEM)` hỗ trợ điều khiển xuyên hộp thoại bảo mật UAC và màn hình khóa Windows.
+- **`crates/mv-installer`**: Bộ cài đặt cá nhân hóa tự giải nén không viền (`mv-setup.exe`), hỗ trợ nâng cấp ngầm `--auto-upgrade` và trình quản lý/gỡ cài đặt hiện đại (`mv-uninstall.exe`).
+- **`crates/mv-updater`**: Hệ thống tự động kiểm tra, tải luồng và cập nhật phiên bản mới qua GitHub Releases xác thực kép `BLAKE3 + Ed25519` cho cả bản Cài đặt và bản Portable.
+- **`src/` & `src-tauri/`**: Giao diện **React 19 + TypeScript + Tailwind CSS v4** hỗ trợ Dark/Light Mode, giải mã video qua kênh nhị phân `WebCodecs` / `ImageBitmap` 60 FPS, đa cửa sổ phiên, thanh công cụ nổi và khung Chat trực tiếp.
+
+## Hướng dẫn Chạy & Đóng gói
+
+### 1. Chạy chế độ phát triển (Development)
+```powershell
+pnpm install
+pnpm tauri dev
+```
+
+### 2. Chạy kiểm thử tự động toàn bộ Workspace
+```powershell
+pnpm run build
+cargo test --workspace
+```
+
+### 3. Đóng gói Bộ cài đặt Cá nhân hóa & Bản Portable (`.exe` siêu gọn)
+```powershell
+pnpm run build:installer
+```
+Bộ cài hoàn chỉnh nằm tại `release\MinViewer_<version>_x64-setup.exe`, bản chạy ngay tại `release\MinViewer_<version>_x64_Portable.exe` và tệp manifest đã ký số tại `release\latest.json`.
+
+### 4. Phát hành Phiên bản Mới (Auto-Update qua GitHub Releases)
+1. **Khởi tạo cặp khóa ký số `Ed25519` (chỉ chạy 1 lần đầu tiên)**:
+   ```powershell
+   pnpm run updater:keygen
+   ```
+   - Tệp bí mật `.keys\updater-signing.key` (đã chặn trong `.gitignore`): sao chép nội dung đưa vào **GitHub Repository Settings → Secrets and variables → Actions → `MV_UPDATER_SIGNING_KEY`**.
+   - Tệp khóa công khai `crates\mv-updater\updater_pubkey.txt`: commit cùng mã nguồn để ứng dụng đối chiếu chữ ký.
+2. **Nâng phiên bản đồng bộ & phát hành**:
+   ```powershell
+   pnpm run bump:version 0.3.0
+   git commit -am "chore: release v0.3.0"
+   git tag v0.3.0
+   git push origin main --tags
+   ```
+   GitHub Actions (`.github/workflows/release.yml`) sẽ tự động kiểm thử, biên dịch, ký số `latest.json` và xuất bản lên GitHub Releases.

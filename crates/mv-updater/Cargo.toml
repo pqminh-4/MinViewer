@@ -1,0 +1,39 @@
+[package]
+name = "mv-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mv_updater"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mv-sign-release"
+path = "src/bin/mv-sign-release.rs"
+
+[dependencies]
+blake3 = "1.8"
+ed25519-dalek = "3.0"
+hex = "0.4"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "json",
+    "charset",
+    "http2",
+    "system-proxy",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+semver = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }

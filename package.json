@@ -1,0 +1,37 @@
+{
+  "name": "minviewer",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "icons": "node scripts/generate-icons.mjs",
+    "bump:version": "node scripts/bump-version.mjs",
+    "updater:keygen": "cargo run --release -p mv-updater --bin mv-sign-release -- keygen",
+    "release:publish": "powershell -ExecutionPolicy Bypass -File scripts/publish-release.ps1",
+    "build:installer-ui": "vite build --config vite.installer.config.ts",
+    "build:installer": "powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1"
+  },
+  "dependencies": {
+    "@fontsource/be-vietnam-pro": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@tauri-apps/api": "^2.12.5",
+    "lucide-react": "^1.79.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.12.6",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

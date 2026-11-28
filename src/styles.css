@@ -1,0 +1,185 @@
+@import "@fontsource/be-vietnam-pro/latin-400.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-400.css";
+@import "@fontsource/be-vietnam-pro/latin-500.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-500.css";
+@import "@fontsource/be-vietnam-pro/latin-600.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-600.css";
+@import "@fontsource/be-vietnam-pro/latin-700.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-700.css";
+
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/vietnamese-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/vietnamese-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
+@import "@fontsource/jetbrains-mono/vietnamese-600.css";
+@import "@fontsource/jetbrains-mono/latin-700.css";
+@import "@fontsource/jetbrains-mono/vietnamese-700.css";
+
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Be Vietnam Pro", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  --color-mv-canvas: var(--mv-canvas);
+  --color-mv-panel: var(--mv-panel);
+  --color-mv-elevated: var(--mv-elevated);
+  --color-mv-recessed: var(--mv-recessed);
+  --color-mv-hover: var(--mv-hover);
+  --color-mv-input: var(--mv-input);
+  --color-mv-subtle: var(--mv-border-subtle);
+  --color-mv-strong: var(--mv-border-strong);
+
+  --color-mv-fg: var(--mv-fg);
+  --color-mv-secondary: var(--mv-fg-secondary);
+  --color-mv-muted: var(--mv-fg-muted);
+
+  --color-mv-accent: var(--mv-accent);
+  --color-mv-accent-hover: var(--mv-accent-hover);
+  --color-mv-accent-soft: var(--mv-accent-soft);
+  --color-mv-accent-fg: var(--mv-accent-fg);
+  --color-mv-accent-border: var(--mv-accent-border);
+
+  --color-mv-emerald: var(--mv-emerald);
+  --color-mv-emerald-soft: var(--mv-emerald-soft);
+  --color-mv-emerald-fg: var(--mv-emerald-fg);
+  --color-mv-emerald-border: var(--mv-emerald-border);
+
+  --color-mv-amber: var(--mv-amber);
+  --color-mv-amber-soft: var(--mv-amber-soft);
+  --color-mv-amber-fg: var(--mv-amber-fg);
+  --color-mv-amber-border: var(--mv-amber-border);
+
+  --color-mv-danger: var(--mv-danger);
+  --color-mv-danger-hover: var(--mv-danger-hover);
+  --color-mv-danger-soft: var(--mv-danger-soft);
+  --color-mv-danger-fg: var(--mv-danger-fg);
+  --color-mv-danger-border: var(--mv-danger-border);
+}
+
+:root {
+  color-scheme: dark;
+  --mv-canvas: #090c10;
+  --mv-panel: #0e1218;
+  --mv-elevated: #141a23;
+  --mv-recessed: #0a0d12;
+  --mv-hover: #1b222e;
+  --mv-input: #0a0d12;
+  --mv-border-subtle: rgba(255, 255, 255, 0.08);
+  --mv-border-strong: rgba(255, 255, 255, 0.16);
+
+  --mv-fg: #f1f5f9;
+  --mv-fg-secondary: #94a3b8;
+  --mv-fg-muted: #64748b;
+
+  --mv-accent: #2563eb;
+  --mv-accent-hover: #1d4ed8;
+  --mv-accent-soft: rgba(37, 99, 235, 0.14);
+  --mv-accent-fg: #60a5fa;
+  --mv-accent-border: rgba(59, 130, 246, 0.4);
+
+  --mv-emerald: #10b981;
+  --mv-emerald-soft: rgba(16, 185, 129, 0.12);
+  --mv-emerald-fg: #34d399;
+  --mv-emerald-border: rgba(16, 185, 129, 0.32);
+
+  --mv-amber: #f59e0b;
+  --mv-amber-soft: rgba(245, 158, 11, 0.12);
+  --mv-amber-fg: #fbbf24;
+  --mv-amber-border: rgba(245, 158, 11, 0.34);
+
+  --mv-danger: #e11d48;
+  --mv-danger-hover: #be123c;
+  --mv-danger-soft: rgba(225, 29, 72, 0.12);
+  --mv-danger-fg: #fb7185;
+  --mv-danger-border: rgba(244, 63, 94, 0.35);
+
+  --mv-scrollbar: rgba(148, 163, 184, 0.22);
+  --mv-scrollbar-hover: rgba(148, 163, 184, 0.42);
+}
+
+html.light {
+  color-scheme: light;
+  --mv-canvas: #f3f5f8;
+  --mv-panel: #ffffff;
+  --mv-elevated: #f8fafc;
+  --mv-recessed: #f1f5f9;
+  --mv-hover: #e9eef5;
+  --mv-input: #ffffff;
+  --mv-border-subtle: #e2e8f0;
+  --mv-border-strong: #cbd5e1;
+
+  --mv-fg: #0f172a;
+  --mv-fg-secondary: #475569;
+  --mv-fg-muted: #64748b;
+
+  --mv-accent: #2563eb;
+  --mv-accent-hover: #1d4ed8;
+  --mv-accent-soft: #eff6ff;
+  --mv-accent-fg: #1d4ed8;
+  --mv-accent-border: #93c5fd;
+
+  --mv-emerald: #059669;
+  --mv-emerald-soft: #ecfdf5;
+  --mv-emerald-fg: #047857;
+  --mv-emerald-border: #a7f3d0;
+
+  --mv-amber: #d97706;
+  --mv-amber-soft: #fffbeb;
+  --mv-amber-fg: #b45309;
+  --mv-amber-border: #fde68a;
+
+  --mv-danger: #e11d48;
+  --mv-danger-hover: #be123c;
+  --mv-danger-soft: #fff1f2;
+  --mv-danger-fg: #be123c;
+  --mv-danger-border: #fecdd3;
+
+  --mv-scrollbar: rgba(100, 116, 139, 0.28);
+  --mv-scrollbar-hover: rgba(100, 116, 139, 0.48);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+html.mv-theme-switching,
+html.mv-theme-switching *,
+html.mv-theme-switching *::before,
+html.mv-theme-switching *::after {
+  transition: none !important;
+}
+
+/* Precision thin scrollbars (Dark & Light adaptive) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--mv-scrollbar);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--mv-scrollbar-hover);
+}

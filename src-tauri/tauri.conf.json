@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MinViewer",
+  "version": "0.2.0",
+  "identifier": "com.minviewer.remotedesktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "MinViewer — Điều khiển Từ xa P2P",
+        "width": 1060,
+        "height": 700,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": false,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost blob: data:; media-src 'self' blob: data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "MinViewer P2P",
+    "category": "Utility",
+    "shortDescription": "Ứng dụng điều khiển máy tính từ xa P2P không cần máy chủ trung gian",
+    "longDescription": "MinViewer kết nối điều khiển máy tính từ xa trực tiếp P2P mã hóa đầu-cuối (QUIC TLS 1.3 + SPAKE2), tích hợp truyền tệp song song BLAKE3, đồng bộ Clipboard, Chat trực tiếp, âm thanh hệ thống và dịch vụ Windows UAC.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "both",
+        "languages": ["Vietnamese", "English"],
+        "displayLanguageSelector": true
+      }
+    }
+  }
+}

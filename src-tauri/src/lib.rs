@@ -1,0 +1,1009 @@
+pub mod config;
+pub mod session_host;
+pub mod session_viewer;
+pub mod updater_service;
+
+use config::{
+    decrypt_unattended_material_dpapi, encrypt_unattended_material_dpapi, identity_key_file_path,
+    load_settings_with_secret, push_audit_log, save_settings_with_secret, AppSettings,
+    SavedPeerEntry,
+};
+use parking_lot::RwLock;
+use mv_capture::list_system_monitors;
+use mv_input::is_process_elevated;
+use mv_net::{NetworkDiagnostics, NodeConfig, P2pNode};
+use mv_protocol::{
+    derive_password_material, format_partner_id, generate_session_password, normalize_partner_id,
+    normalize_password, ChatPacket, DerivedPasswordMaterial, FileRpcRequest, FileRpcResponse,
+    HostPermissions, HostSystemInfo, InputEvent, LanPeerAnnouncement, QualityPreset,
+    RemoteFileEntry, SessionMode,
+};
+use mv_service::{
+    detect_os_version_string, query_system_service_state, relaunch_as_administrator,
+    relaunch_as_administrator_and_wait, SystemServiceState,
+};
+use mv_transfer::list_local_directory;
+use serde::Serialize;
+use session_host::{
+    spawn_verified_host_session, ActiveHostSessionHandle, IncomingHostSessionInfo,
+};
+use session_viewer::{
+    spawn_verified_viewer_session, ActiveViewerSessionHandle, ViewerSessionSummary,
+};
+use updater_service::{
+    cancel_update_download_cmd, check_for_updates_cmd, download_and_apply_update_cmd,
+    get_update_status_cmd, skip_update_version_cmd, spawn_background_update_checker,
+    UpdaterRuntimeState,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+/// Trạng thái tổng thể của nút MinViewer trả về cho màn hình Dashboard chính
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatusSnapshot {
+    pub app_version: String,
+    pub install_flavor: String,
+    pub partner_id: String,
+    pub formatted_partner_id: String,
+    pub session_password: String,
+    pub endpoint_id_hex: String,
+    pub dht_published: bool,
+    pub is_elevated_admin: bool,
+    pub service_state: SystemServiceState,
+    pub diagnostics: Option<NetworkDiagnostics>,
+    pub settings: AppSettings,
+    pub active_host_sessions: Vec<IncomingHostSessionInfo>,
+    pub active_viewer_sessions_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryListingDto {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<RemoteFileEntry>,
+}
+
+/// Bộ nhớ trạng thái toàn cục an toàn đa luồng của ứng dụng Tauri
+pub struct AppSharedState {
+    pub os_version: String,
+    pub settings: Arc<RwLock<AppSettings>>,
+    pub encrypted_unattended_b64: Arc<RwLock<String>>,
+    pub session_password: Arc<RwLock<String>>,
+    pub session_material: Arc<RwLock<Option<DerivedPasswordMaterial>>>,
+    pub unattended_material: Arc<RwLock<Option<DerivedPasswordMaterial>>>,
+    pub dht_published: Arc<RwLock<bool>>,
+    pub diagnostics: Arc<RwLock<Option<NetworkDiagnostics>>>,
+    pub node: Arc<tokio::sync::RwLock<Option<P2pNode>>>,
+    pub engine_stop_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    pub host_sessions: Arc<RwLock<HashMap<String, Arc<ActiveHostSessionHandle>>>>,
+    pub viewer_sessions: Arc<RwLock<HashMap<String, Arc<ActiveViewerSessionHandle>>>>,
+    pub updater: Arc<UpdaterRuntimeState>,
+}
+
+impl AppSharedState {
+    pub fn new() -> Self {
+        let (cfg, enc_b64) = load_settings_with_secret();
+        let unatt_mat = decrypt_unattended_material_dpapi(&enc_b64);
+        Self {
+            os_version: detect_os_version_string(),
+            settings: Arc::new(RwLock::new(cfg)),
+            encrypted_unattended_b64: Arc::new(RwLock::new(enc_b64)),
+            session_password: Arc::new(RwLock::new(generate_session_password())),
+            session_material: Arc::new(RwLock::new(None)),
+            unattended_material: Arc::new(RwLock::new(unatt_mat)),
+            dht_published: Arc::new(RwLock::new(false)),
+            diagnostics: Arc::new(RwLock::new(None)),
+            node: Arc::new(tokio::sync::RwLock::new(None)),
+            engine_stop_tx: Arc::new(RwLock::new(None)),
+            host_sessions: Arc::new(RwLock::new(HashMap::new())),
+            viewer_sessions: Arc::new(RwLock::new(HashMap::new())),
+            updater: Arc::new(UpdaterRuntimeState::new()),
+        }
+    }
+
+    fn active_unattended_material(&self) -> Option<DerivedPasswordMaterial> {
+        if self.settings.read().unattended_enabled {
+            self.unattended_material.read().clone()
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for AppSharedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSharedState>) {
+    // Dừng sạch sẽ phiên bản P2pNode cũ nếu đang khởi động lại nóng (Hot-Reload)
+    if let Some(prev_stop) = state.engine_stop_tx.write().take() {
+        let _ = prev_stop.send(true);
+    }
+    if let Some(old_node) = state.node.write().await.take() {
+        old_node.close().await;
+    }
+    *state.dht_published.write() = false;
+
+    let cfg_snapshot = state.settings.read().clone();
+    let node_cfg = NodeConfig {
+        identity_key_path: Some(identity_key_file_path()),
+        hostname: cfg_snapshot.device_name.clone(),
+        os_name: state.os_version.clone(),
+        enable_fallback_relay: cfg_snapshot.enable_fallback_relay,
+        enable_lan_discovery: cfg_snapshot.enable_lan_discovery,
+        custom_dht_bootstrap: None,
+    };
+
+    let node = match P2pNode::bind(node_cfg).await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!("Lỗi khởi tạo P2pNode: {e}");
+            return;
+        }
+    };
+
+    let partner_id = node.partner_id().to_string();
+    let sess_pw = state.session_password.read().clone();
+    if state.session_material.read().is_none() {
+        if let Ok(mat) = derive_password_material(&partner_id, &sess_pw) {
+            *state.session_material.write() = Some(mat);
+        }
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    *state.engine_stop_tx.write() = Some(stop_tx);
+    *state.node.write().await = Some(node.clone());
+    let _ = app.emit("node:ready", &partner_id);
+
+    // 1. Chẩn đoán NAT & Xuất bản khe mã hóa lên Mainline DHT định kỳ (cập nhật lại mạng mỗi chu kỳ)
+    {
+        let node_pub = node.clone();
+        let state_pub = state.clone();
+        let app_pub = app.clone();
+        let mut stop_pub = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut republish_ticker = tokio::time::interval(Duration::from_secs(20 * 60));
+            loop {
+                tokio::select! {
+                    _ = republish_ticker.tick() => {
+                        let diag = node_pub.diagnose_network().await;
+                        *state_pub.diagnostics.write() = Some(diag.clone());
+                        let _ = app_pub.emit("node:diagnostics", &diag);
+
+                        let Some(sess_mat) = state_pub.session_material.read().clone() else {
+                            continue;
+                        };
+                        let unatt_mat = state_pub.active_unattended_material();
+                        match node_pub
+                            .publish_host_materials(&sess_mat, unatt_mat.as_ref())
+                            .await
+                        {
+                            Ok(()) => {
+                                *state_pub.dht_published.write() = true;
+                                let _ = app_pub.emit("node:dht-status", true);
+                            }
+                            Err(e) => {
+                                warn!("Chưa xuất bản xong khe DHT: {e}");
+                            }
+                        }
+                    }
+                    _ = stop_pub.changed() => break,
+                }
+            }
+        });
+    }
+
+    // 2. Vòng lặp lắng nghe các phiên kết nối đến (Host Accept Loop)
+    {
+        let node_acc = node;
+        let state_acc = state;
+        let app_acc = app;
+        let mut stop_acc = stop_rx;
+        tokio::spawn(async move {
+            loop {
+                let mut valid_materials = Vec::with_capacity(2);
+                if let Some(sm) = state_acc.session_material.read().clone() {
+                    valid_materials.push(sm);
+                }
+                if let Some(um) = state_acc.active_unattended_material() {
+                    valid_materials.push(um);
+                }
+
+                let (hostname, perms, codec) = {
+                    let s = state_acc.settings.read();
+                    (s.device_name.clone(), s.permissions, s.preferred_codec)
+                };
+
+                let username = std::env::var("USERNAME")
+                    .or_else(|_| std::env::var("USER"))
+                    .unwrap_or_else(|_| "User".into());
+
+                let host_info = HostSystemInfo {
+                    partner_id: node_acc.partner_id().to_string(),
+                    hostname,
+                    username,
+                    os_version: state_acc.os_version.clone(),
+                    monitors: list_system_monitors(),
+                    permissions: perms,
+                    is_elevated_admin: is_process_elevated(),
+                    is_uac_service_running: query_system_service_state()
+                        == SystemServiceState::Running,
+                };
+
+                let accept_res = tokio::select! {
+                    res = node_acc.accept_incoming_session_with_materials(&valid_materials, host_info) => res,
+                    _ = stop_acc.changed() => break,
+                };
+
+                match accept_res {
+                    Ok(Some(verified)) => {
+                        {
+                            let enc = state_acc.encrypted_unattended_b64.read().clone();
+                            let mut cfg = state_acc.settings.write();
+                            push_audit_log(
+                                &mut cfg,
+                                &enc,
+                                "INCOMING_CONNECTED",
+                                &verified.viewer_name,
+                                &format_partner_id(&verified.viewer_partner_id),
+                                &format!(
+                                    "Phiên đến đã xác thực E2EE ({})",
+                                    verified.session_fingerprint
+                                ),
+                            );
+                        }
+
+                        let map_remove = state_acc.host_sessions.clone();
+                        let handle = spawn_verified_host_session(
+                            app_acc.clone(),
+                            verified,
+                            perms,
+                            codec,
+                            move |closed_id| {
+                                map_remove.write().remove(&closed_id);
+                            },
+                        );
+                        let sid = handle.info.read().session_id.clone();
+                        state_acc.host_sessions.write().insert(sid, handle);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        warn!("Từ chối kết nối đến không hợp lệ: {e}");
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn trigger_dht_republish(app: AppHandle, state: Arc<AppSharedState>) {
+    let Some(node) = state.node.read().await.clone() else {
+        return;
+    };
+    let Some(sess_mat) = state.session_material.read().clone() else {
+        return;
+    };
+    let unatt_mat = state.active_unattended_material();
+    tokio::spawn(async move {
+        if node
+            .publish_host_materials(&sess_mat, unatt_mat.as_ref())
+            .await
+            .is_ok()
+        {
+            *state.dht_published.write() = true;
+            let _ = app.emit("node:dht-status", true);
+        }
+    });
+}
+
+// ======================= TAURI IPC COMMANDS =======================
+
+#[tauri::command]
+async fn get_node_snapshot(
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<NodeStatusSnapshot, String> {
+    let node_opt = state.node.read().await.clone();
+    let (partner_id, endpoint_id_hex) = match node_opt {
+        Some(n) => (
+            n.partner_id().to_string(),
+            hex::encode(n.endpoint_id().as_bytes()),
+        ),
+        None => ("---------".into(), String::new()),
+    };
+
+    let active_host_sessions = state
+        .host_sessions
+        .read()
+        .values()
+        .map(|h| h.info.read().clone())
+        .collect();
+
+    let active_viewer_sessions_count = state.viewer_sessions.read().len();
+
+    Ok(NodeStatusSnapshot {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        install_flavor: state.updater.flavor.label_code().to_string(),
+        formatted_partner_id: format_partner_id(&partner_id),
+        partner_id,
+        session_password: state.session_password.read().clone(),
+        endpoint_id_hex,
+        dht_published: *state.dht_published.read(),
+        is_elevated_admin: is_process_elevated(),
+        service_state: query_system_service_state(),
+        diagnostics: state.diagnostics.read().clone(),
+        settings: state.settings.read().clone(),
+        active_host_sessions,
+        active_viewer_sessions_count,
+    })
+}
+
+#[tauri::command]
+async fn regenerate_password(
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<String, String> {
+    let new_pw = generate_session_password();
+    *state.session_password.write() = new_pw.clone();
+
+    if let Some(node) = state.node.read().await.clone() {
+        let pid = node.partner_id().to_string();
+        let new_pw_clone = new_pw.clone();
+        let mat = tokio::task::spawn_blocking(move || derive_password_material(&pid, &new_pw_clone))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        *state.session_material.write() = Some(mat);
+        trigger_dht_republish(app, state.inner().clone()).await;
+    }
+
+    Ok(new_pw)
+}
+
+#[tauri::command]
+async fn set_unattended_password_cmd(
+    password: Option<String>,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<AppSettings, String> {
+    let Some(node) = state.node.read().await.clone() else {
+        return Err("Nút mạng P2P đang khởi động, vui lòng thử lại sau giây lát".into());
+    };
+    let partner_id = node.partner_id().to_string();
+
+    match password {
+        Some(raw_pw) if !raw_pw.trim().is_empty() => {
+            let norm_pw = normalize_password(&raw_pw).map_err(|e| e.to_string())?;
+            if norm_pw.len() < 6 {
+                return Err("Mật khẩu truy cập cố định phải có tối thiểu 6 ký tự".into());
+            }
+            let mat = tokio::task::spawn_blocking(move || {
+                derive_password_material(&partner_id, &norm_pw)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+
+            let encrypted_b64 = encrypt_unattended_material_dpapi(&mat)?;
+            *state.unattended_material.write() = Some(mat);
+            *state.encrypted_unattended_b64.write() = encrypted_b64.clone();
+
+            let out_cfg = {
+                let mut cfg = state.settings.write();
+                cfg.has_unattended_password = true;
+                cfg.unattended_enabled = true;
+                save_settings_with_secret(&cfg, &encrypted_b64);
+                cfg.clone()
+            };
+
+            trigger_dht_republish(app, state.inner().clone()).await;
+            Ok(out_cfg)
+        }
+        _ => {
+            *state.unattended_material.write() = None;
+            *state.encrypted_unattended_b64.write() = String::new();
+            let out_cfg = {
+                let mut cfg = state.settings.write();
+                cfg.has_unattended_password = false;
+                cfg.unattended_enabled = false;
+                save_settings_with_secret(&cfg, "");
+                cfg.clone()
+            };
+            trigger_dht_republish(app, state.inner().clone()).await;
+            Ok(out_cfg)
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_lan_devices(
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<Vec<LanPeerAnnouncement>, String> {
+    let Some(node) = state.node.read().await.clone() else {
+        return Ok(Vec::new());
+    };
+    Ok(node.list_lan_peers())
+}
+
+#[tauri::command]
+async fn refresh_network_diagnostics(
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<NetworkDiagnostics, String> {
+    let Some(node) = state.node.read().await.clone() else {
+        return Err("Nút mạng P2P đang khởi động, vui lòng đợi giây lát".into());
+    };
+    let diag = node.diagnose_network().await;
+    *state.diagnostics.write() = Some(diag.clone());
+    Ok(diag)
+}
+
+#[tauri::command]
+async fn update_host_permissions(
+    permissions: HostPermissions,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    {
+        let enc = state.encrypted_unattended_b64.read().clone();
+        let mut cfg = state.settings.write();
+        cfg.permissions = permissions;
+        save_settings_with_secret(&cfg, &enc);
+    }
+    for sess in state.host_sessions.read().values() {
+        sess.set_permissions(permissions);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_app_settings(
+    mut new_settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let (restart_net, hostname_changed, republish_dht) = {
+        let enc = state.encrypted_unattended_b64.read().clone();
+        let has_pw = !enc.is_empty();
+        new_settings.has_unattended_password = has_pw;
+        if !has_pw {
+            new_settings.unattended_enabled = false;
+        }
+
+        let mut cfg = state.settings.write();
+        let restart_net = cfg.enable_fallback_relay != new_settings.enable_fallback_relay
+            || cfg.enable_lan_discovery != new_settings.enable_lan_discovery;
+        let hostname_changed = cfg.device_name != new_settings.device_name;
+        let unattended_toggled = cfg.unattended_enabled != new_settings.unattended_enabled;
+        *cfg = new_settings.clone();
+        save_settings_with_secret(&cfg, &enc);
+        (
+            restart_net,
+            hostname_changed,
+            hostname_changed || unattended_toggled,
+        )
+    };
+
+    if restart_net {
+        let st = state.inner().clone();
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            start_or_restart_p2p_engine(app_clone, st).await;
+        });
+    } else {
+        if hostname_changed {
+            if let Some(node) = state.node.read().await.clone() {
+                node.set_hostname(new_settings.device_name);
+            }
+        }
+        if republish_dht {
+            trigger_dht_republish(app, state.inner().clone()).await;
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_favorite_peer(
+    partner_id: String,
+    alias: Option<String>,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<Vec<SavedPeerEntry>, String> {
+    let norm = normalize_partner_id(&partner_id).map_err(|e| e.to_string())?;
+    let enc = state.encrypted_unattended_b64.read().clone();
+    let mut cfg = state.settings.write();
+    if let Some(existing) = cfg.saved_peers.iter_mut().find(|p| p.partner_id == norm) {
+        existing.is_favorite = !existing.is_favorite;
+        if let Some(a) = alias {
+            if !a.trim().is_empty() {
+                existing.alias = a;
+            }
+        }
+    } else {
+        cfg.saved_peers.insert(
+            0,
+            SavedPeerEntry {
+                partner_id: norm.clone(),
+                alias: alias.unwrap_or_else(|| format_partner_id(&norm)),
+                hostname: "Thiết bị đã lưu".into(),
+                os_name: "Windows".into(),
+                is_favorite: true,
+                last_connected_unix_ms: 0,
+            },
+        );
+    }
+    save_settings_with_secret(&cfg, &enc);
+    Ok(cfg.saved_peers.clone())
+}
+
+#[tauri::command]
+async fn remove_saved_peer(
+    partner_id: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<Vec<SavedPeerEntry>, String> {
+    let enc = state.encrypted_unattended_b64.read().clone();
+    let mut cfg = state.settings.write();
+    cfg.saved_peers.retain(|p| p.partner_id != partner_id);
+    save_settings_with_secret(&cfg, &enc);
+    Ok(cfg.saved_peers.clone())
+}
+
+#[tauri::command]
+async fn connect_to_partner_cmd(
+    partner_id: String,
+    password: String,
+    mode: SessionMode,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<ViewerSessionSummary, String> {
+    let Some(node) = state.node.read().await.clone() else {
+        return Err("Nút mạng P2P chưa khởi tạo xong, vui lòng thử lại sau 1 giây".into());
+    };
+
+    let verified = node
+        .connect_to_partner(&partner_id, &password, mode)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    {
+        let enc = state.encrypted_unattended_b64.read().clone();
+        let mut cfg = state.settings.write();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let host_id = verified.host_info.partner_id.clone();
+        if let Some(entry) = cfg.saved_peers.iter_mut().find(|p| p.partner_id == host_id) {
+            entry.hostname = verified.host_info.hostname.clone();
+            entry.os_name = verified.host_info.os_version.clone();
+            entry.last_connected_unix_ms = now;
+        } else {
+            cfg.saved_peers.insert(
+                0,
+                SavedPeerEntry {
+                    partner_id: host_id.clone(),
+                    alias: verified.host_info.hostname.clone(),
+                    hostname: verified.host_info.hostname.clone(),
+                    os_name: verified.host_info.os_version.clone(),
+                    is_favorite: false,
+                    last_connected_unix_ms: now,
+                },
+            );
+        }
+        push_audit_log(
+            &mut cfg,
+            &enc,
+            "OUTGOING_CONNECTED",
+            &verified.host_info.hostname,
+            &format_partner_id(&host_id),
+            &format!(
+                "Đã kết nối điều khiển P2P mã hóa E2EE ({})",
+                verified.session_fingerprint
+            ),
+        );
+    }
+
+    let viewer_map = state.viewer_sessions.clone();
+    let handle = spawn_verified_viewer_session(app, verified, move |closed_sid| {
+        viewer_map.write().remove(&closed_sid);
+    })
+    .await;
+
+    let summary = handle.summary.read().clone();
+    state
+        .viewer_sessions
+        .write()
+        .insert(summary.session_id.clone(), handle);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn get_viewer_session_info(
+    session_id: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<ViewerSessionSummary, String> {
+    let map = state.viewer_sessions.read();
+    let handle = map
+        .get(&session_id)
+        .ok_or_else(|| "Phiên làm việc không tồn tại hoặc đã đóng".to_string())?;
+    let summary = handle.summary.read().clone();
+    Ok(summary)
+}
+
+#[tauri::command]
+fn attach_session_streams(
+    session_id: String,
+    video_channel: Channel<InvokeResponseBody>,
+    audio_channel: Channel<InvokeResponseBody>,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let map = state.viewer_sessions.read();
+    let handle = map
+        .get(&session_id)
+        .ok_or_else(|| "Không tìm thấy phiên điều khiển".to_string())?;
+    handle.attach_video_channel(video_channel, &app);
+    handle.attach_audio_channel(audio_channel);
+    Ok(())
+}
+
+#[tauri::command]
+fn send_remote_input(
+    session_id: String,
+    event: InputEvent,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.send_input(event);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_select_monitor(
+    session_id: String,
+    monitor_index: Option<u8>,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.select_monitor(monitor_index);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_set_quality(
+    session_id: String,
+    preset: QualityPreset,
+    target_fps: u8,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.set_quality(preset, target_fps);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_request_keyframe(
+    session_id: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.request_keyframe();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_set_audio_muted(
+    session_id: String,
+    muted: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.set_audio_muted(muted);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_set_clipboard_sync(
+    session_id: String,
+    enabled: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.set_clipboard_sync(enabled);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn send_session_chat(
+    session_id: String,
+    body: String,
+    as_host: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<ChatPacket, String> {
+    let my_name = state.settings.read().device_name.clone();
+    if as_host {
+        let map = state.host_sessions.read();
+        let h = map
+            .get(&session_id)
+            .ok_or_else(|| "Phiên Host đã ngắt kết nối".to_string())?;
+        Ok(h.send_chat(my_name, body))
+    } else {
+        let map = state.viewer_sessions.read();
+        let v = map
+            .get(&session_id)
+            .ok_or_else(|| "Phiên Viewer đã ngắt kết nối".to_string())?;
+        Ok(v.send_chat(my_name, body))
+    }
+}
+
+#[tauri::command]
+fn host_pause_screen(
+    session_id: String,
+    paused: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(h) = state.host_sessions.read().get(&session_id) {
+        h.set_paused_screen(paused);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn disconnect_session_cmd(
+    session_id: String,
+    as_host: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if as_host {
+        if let Some(h) = state.host_sessions.write().remove(&session_id) {
+            h.disconnect();
+        }
+    } else if let Some(v) = state.viewer_sessions.write().remove(&session_id) {
+        v.disconnect();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_local_dir_cmd(path: String) -> Result<DirectoryListingDto, String> {
+    let (current_path, parent_path, entries) = list_local_directory(&path).await?;
+    Ok(DirectoryListingDto {
+        current_path,
+        parent_path,
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn list_remote_dir_cmd(
+    session_id: String,
+    path: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<DirectoryListingDto, String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    let (current_path, parent_path, entries) = handle.list_remote_dir(path).await?;
+    Ok(DirectoryListingDto {
+        current_path,
+        parent_path,
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn create_remote_dir_cmd(
+    session_id: String,
+    path: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    match handle
+        .file_rpc_call(FileRpcRequest::CreateDirectory { path })
+        .await?
+    {
+        FileRpcResponse::OperationOk { .. } => Ok(()),
+        FileRpcResponse::Error { error, .. } => Err(error),
+        _ => Err("Phản hồi không hợp lệ".into()),
+    }
+}
+
+#[tauri::command]
+async fn delete_remote_entry_cmd(
+    session_id: String,
+    path: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    match handle
+        .file_rpc_call(FileRpcRequest::DeleteEntry { path })
+        .await?
+    {
+        FileRpcResponse::OperationOk { .. } => Ok(()),
+        FileRpcResponse::Error { error, .. } => Err(error),
+        _ => Err("Phản hồi không hợp lệ".into()),
+    }
+}
+
+#[tauri::command]
+async fn upload_file_to_remote_cmd(
+    session_id: String,
+    local_path: String,
+    remote_dir: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<String, String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    handle.upload_file(app, local_path, remote_dir).await
+}
+
+#[tauri::command]
+async fn download_file_from_remote_cmd(
+    session_id: String,
+    remote_path: String,
+    local_dir: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<String, String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    handle.download_file(app, remote_path, local_dir).await
+}
+
+#[tauri::command]
+fn cancel_file_transfer_cmd(
+    session_id: String,
+    transfer_id: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.cancel_transfer(&transfer_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn manage_uac_service_cmd(install: bool) -> Result<SystemServiceState, String> {
+    tokio::task::spawn_blocking(move || {
+        if is_process_elevated() {
+            if install {
+                mv_service::install_and_start_service()?;
+            } else {
+                mv_service::uninstall_service()?;
+            }
+        } else {
+            let flag = if install {
+                "--install-service"
+            } else {
+                "--uninstall-service"
+            };
+            relaunch_as_administrator_and_wait(&[flag])?;
+        }
+        Ok(query_system_service_state())
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ quản lý dịch vụ: {e}"))?
+}
+
+#[tauri::command]
+fn elevate_current_app_cmd(app: AppHandle) -> Result<(), String> {
+    if is_process_elevated() {
+        return Ok(());
+    }
+    relaunch_as_administrator(&[])?;
+    app.exit(0);
+    Ok(())
+}
+
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,mainline=error,iroh=error,noq=error,netwatch=error,portmapper=error".into()
+            }),
+        )
+        .try_init();
+
+    let shared_state = Arc::new(AppSharedState::new());
+    let state_for_setup = shared_state.clone();
+
+    tauri::Builder::default()
+        .manage(shared_state)
+        .on_window_event(|window, event| {
+            // Tự động ngắt sạch phiên điều khiển P2P nếu cửa sổ phiên bị đóng bằng Alt+F4 hoặc từ Taskbar
+            if matches!(event, WindowEvent::Destroyed) {
+                let label = window.label().to_string();
+                if let Some(sid) = label.strip_prefix("session-") {
+                    let st = window.app_handle().state::<Arc<AppSharedState>>();
+                    let removed = st.viewer_sessions.write().remove(sid);
+                    if let Some(handle) = removed {
+                        handle.disconnect();
+                    }
+                }
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let st = state_for_setup.clone();
+            spawn_background_update_checker(handle.clone(), st.clone());
+            tauri::async_runtime::spawn(async move {
+                start_or_restart_p2p_engine(handle, st).await;
+            });
+            info!("Ứng dụng MinViewer đã khởi chạy giao diện chính");
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_node_snapshot,
+            regenerate_password,
+            set_unattended_password_cmd,
+            list_lan_devices,
+            refresh_network_diagnostics,
+            update_host_permissions,
+            update_app_settings,
+            toggle_favorite_peer,
+            remove_saved_peer,
+            connect_to_partner_cmd,
+            get_viewer_session_info,
+            attach_session_streams,
+            send_remote_input,
+            viewer_select_monitor,
+            viewer_set_quality,
+            viewer_request_keyframe,
+            viewer_set_audio_muted,
+            viewer_set_clipboard_sync,
+            send_session_chat,
+            host_pause_screen,
+            disconnect_session_cmd,
+            list_local_dir_cmd,
+            list_remote_dir_cmd,
+            create_remote_dir_cmd,
+            delete_remote_entry_cmd,
+            upload_file_to_remote_cmd,
+            download_file_from_remote_cmd,
+            cancel_file_transfer_cmd,
+            manage_uac_service_cmd,
+            elevate_current_app_cmd,
+            get_update_status_cmd,
+            check_for_updates_cmd,
+            skip_update_version_cmd,
+            cancel_update_download_cmd,
+            download_and_apply_update_cmd,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MinViewer Tauri application");
+}
