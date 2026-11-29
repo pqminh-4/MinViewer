@@ -38,10 +38,9 @@ pub fn ensure_webview2_runtime() -> Result<(), String> {
     }
 
     let bootstrapper: PathBuf = std::env::temp_dir().join("MicrosoftEdgeWebview2Setup.exe");
+    let escaped_out = bootstrapper.to_string_lossy().replace('\'', "''");
     let ps_download = format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-        BOOTSTRAPPER_URL,
-        bootstrapper.display()
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{BOOTSTRAPPER_URL}' -OutFile '{escaped_out}' -UseBasicParsing"
     );
 
     let dl_status = Command::new("powershell")

@@ -52,8 +52,12 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
   );
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
 
+  const isExistingMachineInstall = boot.existingScope === "perMachine";
+
   // Personalization State
-  const [mode, setMode] = useState<SetupPresetMode>("personal");
+  const [mode, setMode] = useState<SetupPresetMode>(
+    isExistingMachineInstall ? "office247" : "personal"
+  );
   const [deviceName, setDeviceName] = useState<string>(
     boot.existingSettings?.deviceName || boot.defaultDeviceName || "MinViewer-PC"
   );
@@ -62,16 +66,25 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
   );
 
   // System & Location State
-  const [scope, setScope] = useState<InstallScope>("currentUser");
+  const [scope, setScope] = useState<InstallScope>(
+    isExistingMachineInstall ? "perMachine" : "currentUser"
+  );
   const [installDir, setInstallDir] = useState<string>(
-    boot.existingInstallDir || boot.userInstallDir
+    boot.existingInstallDir ||
+      (isExistingMachineInstall ? boot.machineInstallDir : boot.userInstallDir)
   );
   const [freeSpaceBytes, setFreeSpaceBytes] = useState<number>(
     boot.freeSpaceBytes
   );
-  const [installService, setInstallService] = useState<boolean>(false);
-  const [configureFirewall, setConfigureFirewall] = useState<boolean>(false);
-  const [launchAtStartup, setLaunchAtStartup] = useState<boolean>(false);
+  const [installService, setInstallService] = useState<boolean>(
+    isExistingMachineInstall ? boot.serviceState !== "NotInstalled" : false
+  );
+  const [configureFirewall, setConfigureFirewall] = useState<boolean>(
+    isExistingMachineInstall ? (boot.firewallConfigured ?? true) : false
+  );
+  const [launchAtStartup, setLaunchAtStartup] = useState<boolean>(
+    boot.autostartEnabled ?? false
+  );
   const [createDesktopShortcut, setCreateDesktopShortcut] =
     useState<boolean>(true);
   const [createStartMenuShortcut, setCreateStartMenuShortcut] =
@@ -128,7 +141,10 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
     setMode(nextMode);
     if (nextMode === "personal") {
       setScope("currentUser");
-      const target = boot.existingInstallDir || boot.userInstallDir;
+      const target =
+        boot.existingScope === "currentUser" && boot.existingInstallDir
+          ? boot.existingInstallDir
+          : boot.userInstallDir;
       setInstallDir(target);
       installerBridge.queryDiskSpace(target);
       setInstallService(false);
@@ -138,7 +154,10 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
       setCreateStartMenuShortcut(true);
     } else if (nextMode === "office247") {
       setScope("perMachine");
-      const target = boot.machineInstallDir;
+      const target =
+        boot.existingScope === "perMachine" && boot.existingInstallDir
+          ? boot.existingInstallDir
+          : boot.machineInstallDir;
       setInstallDir(target);
       installerBridge.queryDiskSpace(target);
       setInstallService(true);
@@ -163,11 +182,23 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
   const requiresAdmin = useMemo(() => {
     if (mode === "portable") return false;
+    const switchingDownFromMachine =
+      scope === "currentUser" && boot.existingScope === "perMachine";
     return (
       !boot.isElevated &&
-      (scope === "perMachine" || installService || configureFirewall)
+      (scope === "perMachine" ||
+        switchingDownFromMachine ||
+        installService ||
+        configureFirewall)
     );
-  }, [boot.isElevated, mode, scope, installService, configureFirewall]);
+  }, [
+    boot.isElevated,
+    boot.existingScope,
+    mode,
+    scope,
+    installService,
+    configureFirewall,
+  ]);
 
   const buildPlan = (): SetupPlanPayload => ({
     mode,
@@ -204,6 +235,20 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
   );
   const reqMb = reqMbNum.toString();
   const freeGb = (freeSpaceBytes / (1024 * 1024 * 1024)).toFixed(1);
+  const insufficientDisk =
+    mode !== "portable" &&
+    freeSpaceBytes > 0 &&
+    freeSpaceBytes < boot.estimatedRequiredBytes;
+  const diskBarPercent =
+    freeSpaceBytes > 0
+      ? Math.min(
+          100,
+          Math.max(
+            6,
+            Math.round((boot.estimatedRequiredBytes / freeSpaceBytes) * 100)
+          )
+        )
+      : 12;
 
   return (
     <div className="w-screen h-screen rounded-xl border border-mv-strong bg-mv-canvas text-mv-fg flex flex-col overflow-hidden transition-colors duration-150">
@@ -537,8 +582,9 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                   </span>
                   <button
                     type="button"
+                    disabled={insufficientDisk}
                     onClick={triggerExecution}
-                    className="px-4 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
                   >
                     {requiresAdmin && <Shield className="w-3.5 h-3.5" />}
                     <span>
@@ -811,7 +857,13 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     <span className="font-semibold text-mv-secondary">
                       {t.installDirLabel}:
                     </span>
-                    <span className="font-mono text-mv-emerald-fg">
+                    <span
+                      className={`font-mono ${
+                        insufficientDisk
+                          ? "text-mv-danger-fg font-semibold"
+                          : "text-mv-emerald-fg"
+                      }`}
+                    >
                       {t.diskSpaceInfo(reqMb, freeGb)}
                     </span>
                   </div>
@@ -836,10 +888,18 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
                   <div className="h-1 rounded-full bg-mv-recessed overflow-hidden">
                     <div
-                      className="h-full bg-mv-emerald rounded-full"
-                      style={{ width: "22%" }}
+                      className={`h-full rounded-full transition-all ${
+                        insufficientDisk ? "bg-mv-danger" : "bg-mv-emerald"
+                      }`}
+                      style={{ width: `${diskBarPercent}%` }}
                     />
                   </div>
+
+                  {insufficientDisk && (
+                    <div className="text-[10.5px] text-mv-danger-fg font-medium">
+                      {t.insufficientDiskWarn(reqMb)}
+                    </div>
+                  )}
                 </div>
 
                 {/* System Integration Fluent Switches */}
@@ -934,8 +994,9 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
                 <button
                   type="button"
+                  disabled={insufficientDisk}
                   onClick={triggerExecution}
-                  className="px-5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
+                  className="px-5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
                 >
                   {requiresAdmin && <Shield className="w-3.5 h-3.5" />}
                   <span>{t.installNowBtn}</span>
@@ -1077,7 +1138,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                   {errorMsg && !installing && (
                     <button
                       type="button"
-                      onClick={() => setStep(2)}
+                      onClick={() => setStep(mode === "portable" ? 1 : 2)}
                       className="px-4 py-2 rounded-lg border border-mv-strong bg-mv-panel hover:bg-mv-hover text-mv-fg text-xs font-semibold cursor-pointer"
                     >
                       {t.retryBtn}

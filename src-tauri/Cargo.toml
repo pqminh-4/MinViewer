@@ -7,7 +7,7 @@ default-run = "minviewer"
 
 [lib]
 name = "minviewer_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["custom-protocol"]

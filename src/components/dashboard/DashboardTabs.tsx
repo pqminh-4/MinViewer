@@ -701,11 +701,15 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                 className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                   snapshot.service_state === "Running"
                     ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                    : snapshot.service_state === "Stopped"
+                    ? "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
                     : "bg-mv-elevated border-mv-subtle text-mv-secondary"
                 }`}
               >
                 {snapshot.service_state === "Running"
                   ? "Đang hoạt động"
+                  : snapshot.service_state === "Stopped"
+                  ? "Đã cài • Đang dừng"
                   : "Chưa cài đặt"}
               </span>
             </div>
@@ -716,16 +720,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {snapshot.service_state === "Running" ? (
-            <button
-              type="button"
-              disabled={serviceBusy}
-              onClick={() => onManageService(false)}
-              className="px-3.5 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-xs font-semibold transition-colors cursor-pointer"
-            >
-              Gỡ Dịch vụ Hệ thống
-            </button>
-          ) : (
+          {snapshot.service_state !== "Running" && (
             <button
               type="button"
               disabled={serviceBusy}
@@ -733,7 +728,23 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               className="px-3.5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Shield className="w-3.5 h-3.5" />
-              <span>Cài đặt & Chạy Dịch vụ UAC</span>
+              <span>
+                {snapshot.service_state === "Stopped"
+                  ? "Khởi động Dịch vụ UAC"
+                  : "Cài đặt & Chạy Dịch vụ UAC"}
+              </span>
+            </button>
+          )}
+
+          {(snapshot.service_state === "Running" ||
+            snapshot.service_state === "Stopped") && (
+            <button
+              type="button"
+              disabled={serviceBusy}
+              onClick={() => onManageService(false)}
+              className="px-3.5 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-xs font-semibold transition-colors cursor-pointer"
+            >
+              Gỡ Dịch vụ Hệ thống
             </button>
           )}
 

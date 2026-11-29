@@ -313,66 +313,86 @@ pub fn spawn_verified_host_session(
                             continue;
                         }
 
-                        let (on_secure, mut accessible) = sync_current_thread_desktop();
-
-                        if on_secure && !accessible {
-                            if let Some(AgentIpcResponse::CapturedFrame {
-                                width,
-                                height,
-                                stride,
-                                monitor_index,
-                                has_changes,
-                                bgra,
-                                cursor_x_norm,
-                                cursor_y_norm,
-                                cursor_visible,
-                                cursor_shape_hash,
-                                cursor_new_shape,
-                            }) = uac_agent.request(&AgentIpcRequest::CaptureFrame)
-                            {
-                                accessible = true;
-                                if let Some(shape) = cursor_new_shape {
-                                    let _ = ctrl_out_vid.send(ControlMessage::CursorShape(shape));
-                                }
-                                let dgram = RealtimeDatagram::CursorPosition {
-                                    x_norm: cursor_x_norm,
-                                    y_norm: cursor_y_norm,
-                                    visible: cursor_visible,
-                                    shape_hash: cursor_shape_hash,
-                                };
-                                if let Ok(raw) = postcard::to_allocvec(&dgram) {
-                                    let _ = conn_dgram.send_datagram(Bytes::from(raw));
-                                }
-                                if has_changes && frame_tx.capacity() > 0 && !bgra.is_empty() {
-                                    let now_us = SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_micros() as u64;
-                                    if let Ok(Some(pkt)) = encoder.encode_bgra_frame(
-                                        &bgra,
-                                        width,
-                                        height,
-                                        stride,
-                                        monitor_index,
-                                        now_us,
-                                    ) {
-                                        if let Ok(framed) = encode_framed(&pkt) {
-                                            let _ = frame_tx.try_send(framed);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let (on_secure, thread_desktop_ok) = sync_current_thread_desktop();
+                        let mut accessible = thread_desktop_ok;
 
                         if on_secure != last_secure_state {
+                            let returning_to_normal = last_secure_state && !on_secure;
                             last_secure_state = on_secure;
+                            encoder.request_keyframe();
+                            if returning_to_normal {
+                                let _ = capturer.refresh_monitors();
+                            } else if on_secure && !thread_desktop_ok {
+                                if let Some(AgentIpcResponse::Pong {
+                                    accessible: agent_ok,
+                                    ..
+                                }) = uac_agent.request(&AgentIpcRequest::Ping)
+                                {
+                                    accessible = agent_ok;
+                                }
+                            }
                             let _ = ctrl_out_vid.send(ControlMessage::SecureDesktopStatus {
                                 on_uac_or_lock_screen: on_secure,
                                 capturable: accessible,
                             });
                         }
 
-                        if !on_secure || (on_secure && sync_current_thread_desktop().1) {
+                        if on_secure && !thread_desktop_ok {
+                            if frame_tx.capacity() > 0 {
+                                if let Some(AgentIpcResponse::CapturedFrame {
+                                    width,
+                                    height,
+                                    stride,
+                                    monitor_index,
+                                    has_changes,
+                                    bgra,
+                                    cursor_x_norm,
+                                    cursor_y_norm,
+                                    cursor_visible,
+                                    cursor_shape_hash,
+                                    cursor_new_shape,
+                                }) = uac_agent.request(&AgentIpcRequest::CaptureFrame)
+                                {
+                                    if !accessible {
+                                        let _ =
+                                            ctrl_out_vid.send(ControlMessage::SecureDesktopStatus {
+                                                on_uac_or_lock_screen: true,
+                                                capturable: true,
+                                            });
+                                    }
+                                    if let Some(shape) = cursor_new_shape {
+                                        let _ = ctrl_out_vid.send(ControlMessage::CursorShape(shape));
+                                    }
+                                    let dgram = RealtimeDatagram::CursorPosition {
+                                        x_norm: cursor_x_norm,
+                                        y_norm: cursor_y_norm,
+                                        visible: cursor_visible,
+                                        shape_hash: cursor_shape_hash,
+                                    };
+                                    if let Ok(raw) = postcard::to_allocvec(&dgram) {
+                                        let _ = conn_dgram.send_datagram(Bytes::from(raw));
+                                    }
+                                    if has_changes && !bgra.is_empty() {
+                                        let now_us = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_micros() as u64;
+                                        if let Ok(Some(pkt)) = encoder.encode_bgra_frame(
+                                            &bgra,
+                                            width,
+                                            height,
+                                            stride,
+                                            monitor_index,
+                                            now_us,
+                                        ) {
+                                            if let Ok(framed) = encode_framed(&pkt) {
+                                                let _ = frame_tx.try_send(framed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
                             if let Some(cur) = capturer.capture_cursor() {
                                 if let Some(shape) = cur.new_shape {
                                     let _ = ctrl_out_vid.send(ControlMessage::CursorShape(shape));

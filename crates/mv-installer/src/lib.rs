@@ -48,8 +48,11 @@ pub struct BootEnvironmentInfo {
     pub machine_install_dir: String,
     pub existing_install_dir: Option<String>,
     pub existing_version: Option<String>,
+    pub existing_scope: Option<String>,
     pub existing_settings: Option<ExistingUserSettingsSummary>,
     pub service_state: String,
+    pub firewall_configured: bool,
+    pub autostart_enabled: bool,
     pub free_space_bytes: u64,
     pub estimated_required_bytes: u64,
 }

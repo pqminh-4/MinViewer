@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   BookUser,
@@ -94,6 +94,7 @@ export const HomeDashboard: React.FC = () => {
   // Form cài đặt Tên thiết bị & Mật khẩu cố định (DPAPI)
   const [deviceNameDraft, setDeviceNameDraft] = useState("");
   const [deviceNameDirty, setDeviceNameDirty] = useState(false);
+  const deviceNameDirtyRef = useRef(false);
   const [unattendedPwInput, setUnattendedPwInput] = useState("");
   const [unattendedStatusMsg, setUnattendedStatusMsg] = useState<string | null>(
     null
@@ -128,7 +129,7 @@ export const HomeDashboard: React.FC = () => {
       const snap = await mvApi.getNodeSnapshot();
       setSnapshot(snap);
       setDeviceNameDraft((prev) =>
-        deviceNameDirty ? prev : snap.settings.device_name
+        deviceNameDirtyRef.current ? prev : snap.settings.device_name
       );
       const peers = await mvApi.listLanDevices();
       setLanPeers(peers);
@@ -250,6 +251,7 @@ export const HomeDashboard: React.FC = () => {
   const handleCommitDeviceName = async () => {
     const trimmed = deviceNameDraft.trim();
     if (!snapshot || !trimmed) return;
+    deviceNameDirtyRef.current = false;
     setDeviceNameDirty(false);
     if (trimmed !== snapshot.settings.device_name) {
       await handleSaveSettings({ device_name: trimmed });
@@ -526,6 +528,8 @@ export const HomeDashboard: React.FC = () => {
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
                   snapshot?.service_state === "Running"
                     ? "bg-mv-emerald-soft text-mv-emerald-fg"
+                    : snapshot?.service_state === "Stopped"
+                    ? "bg-mv-amber-soft text-mv-amber-fg"
                     : snapshot?.is_elevated_admin
                     ? "bg-mv-accent-soft text-mv-accent-fg"
                     : "bg-mv-amber-soft text-mv-amber-fg"
@@ -533,6 +537,8 @@ export const HomeDashboard: React.FC = () => {
               >
                 {snapshot?.service_state === "Running"
                   ? "Hoạt động"
+                  : snapshot?.service_state === "Stopped"
+                  ? "Đang dừng"
                   : snapshot?.is_elevated_admin
                   ? "Admin"
                   : "Chuẩn"}
@@ -541,6 +547,8 @@ export const HomeDashboard: React.FC = () => {
             <p className="text-[10.5px] leading-snug text-mv-muted font-mono">
               {snapshot?.service_state === "Running"
                 ? "Session 0 • Xuyên UAC & Win+L"
+                : snapshot?.service_state === "Stopped"
+                ? "Dịch vụ đã cài nhưng đang dừng."
                 : "Bật dịch vụ nền để điều khiển hộp thoại UAC."}
             </p>
             {snapshot?.service_state !== "Running" && (
@@ -550,7 +558,11 @@ export const HomeDashboard: React.FC = () => {
                 onClick={() => void handleManageService(true)}
                 className="w-full py-1.5 rounded-md bg-mv-accent hover:bg-mv-accent-hover text-[11px] font-semibold text-white transition-colors cursor-pointer"
               >
-                {serviceBusy ? "Đang xử lý..." : "Bật Dịch vụ UAC"}
+                {serviceBusy
+                  ? "Đang xử lý..."
+                  : snapshot?.service_state === "Stopped"
+                  ? "Khởi động lại Dịch vụ UAC"
+                  : "Bật Dịch vụ UAC"}
               </button>
             )}
           </div>
@@ -584,10 +596,20 @@ export const HomeDashboard: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-bold text-mv-fg">
-                        Mạng P2P Trực Tuyến
+                        {snapshot && snapshot.partner_id !== "---------"
+                          ? "Mạng P2P Trực Tuyến"
+                          : "Đang Khởi Tạo Nút P2P..."}
                       </span>
-                      <span className="font-mono text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg uppercase">
-                        READY
+                      <span
+                        className={`font-mono text-[9.5px] font-bold px-1.5 py-0.5 rounded border uppercase ${
+                          snapshot && snapshot.partner_id !== "---------"
+                            ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                            : "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
+                        }`}
+                      >
+                        {snapshot && snapshot.partner_id !== "---------"
+                          ? "READY"
+                          : "INIT"}
                       </span>
                     </div>
                     <div className="text-[11px] font-mono text-mv-muted truncate mt-0.5">
@@ -613,7 +635,9 @@ export const HomeDashboard: React.FC = () => {
                     <div className="font-mono font-bold text-mv-fg tabular-nums">
                       {snapshot?.diagnostics?.stun_rtt_ms != null
                         ? `${snapshot.diagnostics.stun_rtt_ms} ms`
-                        : "< 15 ms"}
+                        : snapshot?.diagnostics
+                        ? "Nội bộ LAN"
+                        : "Đang đo..."}
                     </div>
                   </div>
                   <div className="hidden lg:block text-right">
@@ -1083,6 +1107,7 @@ export const HomeDashboard: React.FC = () => {
               deviceNameDirty={deviceNameDirty}
               onChangeDeviceName={(val) => {
                 setDeviceNameDraft(val);
+                deviceNameDirtyRef.current = true;
                 setDeviceNameDirty(true);
               }}
               onCommitDeviceName={() => void handleCommitDeviceName()}

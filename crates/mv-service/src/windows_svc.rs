@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Security::{
             DuplicateTokenEx, SecurityIdentification, SecurityImpersonation, SetTokenInformation,
             TokenPrimary, TokenSessionId, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
@@ -176,12 +176,18 @@ pub fn shell_execute_runas(extra_args: &[&str], wait_completion: bool) -> Result
             "Người dùng đã hủy hộp thoại cấp quyền UAC hoặc hệ thống từ chối".to_string()
         })?;
 
-        if wait_completion && !sei.hProcess.is_invalid() {
-            let _ = WaitForSingleObject(sei.hProcess, 25_000);
-            let mut exit_code = 0u32;
-            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        if wait_completion {
+            if sei.hProcess.is_invalid() {
+                return Err("Không lấy được handle tiến trình quản trị dịch vụ".into());
+            }
+            let wait_res = WaitForSingleObject(sei.hProcess, 25_000);
+            let mut exit_code = u32::MAX;
+            let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
             let _ = CloseHandle(sei.hProcess);
-            if exit_code != 0 {
+            if wait_res != WAIT_OBJECT_0 {
+                return Err("Tác vụ quản trị dịch vụ quá thời gian chờ phản hồi (timeout)".into());
+            }
+            if !got_code || exit_code != 0 {
                 return Err(format!(
                     "Tác vụ quản trị dịch vụ kết thúc với mã lỗi {exit_code}"
                 ));
@@ -337,6 +343,7 @@ fn minviewer_service_main(_arguments: Vec<OsString>) {
             if let Some(old_h) = child_proc_handle.take() {
                 unsafe {
                     let _ = TerminateProcess(old_h, 0);
+                    let _ = WaitForSingleObject(old_h, 3_000);
                     let _ = CloseHandle(old_h);
                 }
             }
@@ -362,6 +369,7 @@ fn minviewer_service_main(_arguments: Vec<OsString>) {
     if let Some(h) = child_proc_handle.take() {
         unsafe {
             let _ = TerminateProcess(h, 0);
+            let _ = WaitForSingleObject(h, 3_000);
             let _ = CloseHandle(h);
         }
     }

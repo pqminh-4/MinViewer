@@ -1,7 +1,7 @@
 use crate::system_ops::{
-    apply_firewall_rules, cleanup_legacy_previewer_machine_artifacts, delete_reg_tree,
-    terminate_running_app_processes, to_wide_nul, write_uninstall_registry, PRODUCT_REG_SUBKEY,
-    UNINSTALL_REG_SUBKEY,
+    apply_firewall_rules, cleanup_legacy_previewer_machine_artifacts,
+    cleanup_stale_minviewer_scope_artifacts, delete_reg_tree, terminate_running_app_processes,
+    to_wide_nul, write_uninstall_registry, PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
 };
 use mv_service::{query_system_service_state, SystemServiceState};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub enum ElevatedTaskSpec {
         staged_uninstall_exe: String,
         target_install_dir: String,
         per_machine_registry: bool,
+        #[serde(default)]
+        clean_hklm_uninstall: bool,
         install_service: bool,
         configure_firewall: bool,
     },
@@ -64,15 +66,21 @@ pub fn execute_privileged_spec(spec: &ElevatedTaskSpec) -> Result<(), String> {
             staged_uninstall_exe,
             target_install_dir,
             per_machine_registry,
+            clean_hklm_uninstall,
             install_service,
             configure_firewall,
         } => {
-            terminate_running_app_processes();
             let target_dir = PathBuf::from(target_install_dir);
-            cleanup_legacy_previewer_machine_artifacts(&target_dir);
 
+            // 1. Bắt buộc dừng & gỡ MinViewerService TRƯỚC khi quét đóng tiến trình để dịch vụ không tự bật lại --elevated-agent
             if query_system_service_state() != SystemServiceState::NotInstalled {
                 let _ = mv_service::uninstall_service();
+            }
+            cleanup_legacy_previewer_machine_artifacts(&target_dir);
+            terminate_running_app_processes();
+
+            if *clean_hklm_uninstall && !*per_machine_registry {
+                cleanup_stale_minviewer_scope_artifacts(true, &target_dir);
             }
 
             fs::create_dir_all(&target_dir).map_err(|e| {
@@ -130,20 +138,35 @@ pub fn execute_privileged_spec(spec: &ElevatedTaskSpec) -> Result<(), String> {
         } => {
             let dir = PathBuf::from(install_dir);
             let main_exe = dir.join("minviewer.exe");
-            if *configure_firewall && main_exe.is_file() {
+            if !main_exe.is_file() {
+                return Err(format!(
+                    "Không tìm thấy tệp thực thi MinViewer tại {}",
+                    main_exe.display()
+                ));
+            }
+            if *configure_firewall {
                 apply_firewall_rules(true, Some(&main_exe))?;
             }
-            if *install_service && main_exe.is_file() {
-                let _ = Command::new(&main_exe).arg("--install-service").status();
+            if *install_service {
+                let st = Command::new(&main_exe)
+                    .arg("--install-service")
+                    .status()
+                    .map_err(|e| format!("Không thể khởi chạy --install-service: {e}"))?;
+                if !st.success() {
+                    return Err(format!(
+                        "Khôi phục dịch vụ MinViewerService thất bại (mã {:?})",
+                        st.code()
+                    ));
+                }
             }
             Ok(())
         }
 
         ElevatedTaskSpec::Uninstall { install_dir } => {
-            terminate_running_app_processes();
             if query_system_service_state() != SystemServiceState::NotInstalled {
                 let _ = mv_service::uninstall_service();
             }
+            terminate_running_app_processes();
             let _ = apply_firewall_rules(false, None);
 
             #[cfg(windows)]
@@ -176,7 +199,7 @@ pub fn run_spec_with_single_uac_if_needed(
     use windows::{
         core::PCWSTR,
         Win32::{
-            Foundation::CloseHandle,
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
             System::Threading::{GetExitCodeProcess, WaitForSingleObject},
             UI::{
                 Shell::{
@@ -209,20 +232,23 @@ pub fn run_spec_with_single_uac_if_needed(
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
-            nShow: SW_HIDE.0 as i32,
+            nShow: SW_HIDE.0,
             ..Default::default()
         };
 
         if ShellExecuteExW(&mut sei).is_err() {
             Err("Đã hủy xác nhận quyền Administrator (UAC). Hãy chọn chế độ 'Tài khoản hiện tại' nếu bạn muốn cài không cần quyền Admin.".to_string())
+        } else if sei.hProcess.is_invalid() {
+            Err("Không lấy được handle tiến trình nâng quyền Administrator.".to_string())
         } else {
-            let mut exit_code = 0u32;
-            if !sei.hProcess.is_invalid() {
-                let _ = WaitForSingleObject(sei.hProcess, 120_000);
-                let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-                let _ = CloseHandle(sei.hProcess);
-            }
-            if exit_code == 0 {
+            let wait_res = WaitForSingleObject(sei.hProcess, 120_000);
+            let mut exit_code = u32::MAX;
+            let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
+            let _ = CloseHandle(sei.hProcess);
+
+            if wait_res != WAIT_OBJECT_0 {
+                Err("Tác vụ cấu hình hệ thống quá thời gian chờ phản hồi (120 giây).".to_string())
+            } else if got_code && exit_code == 0 {
                 Ok(())
             } else {
                 Err(format!(

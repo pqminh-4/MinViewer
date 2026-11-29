@@ -51,9 +51,10 @@ git push origin $Tag
 if ($LASTEXITCODE -ne 0) { throw "Failed pushing tag $Tag" }
 
 Write-Host "==> Uploading signed artifacts & latest.json to GitHub Release $Tag..." -ForegroundColor Cyan
+$ReleaseNotesMd = "**MinViewer $Tag** — Bộ cài đặt cá nhân hóa (``x64-setup.exe``), Bản chạy ngay (``x64_Portable.exe``) và gói tự động cập nhật ký số ``Ed25519 v2 + BLAKE3`` (``latest.json``)."
 gh release create $Tag $SetupFile $PortableFile $ManifestFile `
     --title "MinViewer $Tag" `
-    --notes "**MinViewer $Tag** — Bộ cài đặt cá nhân hóa (`x64-setup.exe`), Bản chạy ngay (`x64_Portable.exe`) và gói tự động cập nhật ký số `Ed25519 + BLAKE3` (`latest.json`)."
+    --notes $ReleaseNotesMd
 
 if ($LASTEXITCODE -ne 0) { throw "Failed creating GitHub Release $Tag" }
 Write-Host "✓ Published GitHub Release $Tag successfully!" -ForegroundColor Green

@@ -7,6 +7,7 @@ import { FloatingToolbar } from "../components/session/FloatingToolbar";
 import { FileTransferDrawer } from "../components/transfer/FileTransferDrawer";
 import { ChatWidget } from "../components/chat/ChatWidget";
 import type {
+  AppSettings,
   ChatTextMessage,
   HostPermissions,
   MonitorDescriptor,
@@ -91,6 +92,10 @@ export const RemoteSessionWindow: React.FC<Props> = ({
       });
 
     const unsubs: Array<() => void> = [
+      mvApi.subscribeEvent<AppSettings>("settings:updated", (cfg) => {
+        applyThemeDom(cfg.theme === "light");
+      }),
+
       mvApi.subscribeEvent<SessionTelemetry>("viewer:telemetry", (t) => {
         if (t.session_id === sessionId) setTelemetry(t);
       }),
@@ -126,6 +131,9 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         setPermissions(ev.permissions);
         if (!ev.permissions.allow_input) {
           setViewOnly(true);
+        }
+        if (!ev.permissions.allow_file_transfer) {
+          setFileDrawerOpen(false);
         }
       }),
 
@@ -266,6 +274,9 @@ export const RemoteSessionWindow: React.FC<Props> = ({
           viewOnly={viewOnly}
           canControlInput={Boolean(canControlInput)}
           canSystemActions={permissions.allow_system_actions}
+          canAudio={permissions.allow_audio}
+          canClipboard={permissions.allow_clipboard}
+          canFileTransfer={permissions.allow_file_transfer}
           onToggleViewOnly={() => {
             if (canControlInput) setViewOnly((v) => !v);
           }}
@@ -279,7 +290,11 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             setChatOpen((v) => !v);
             setUnreadChat(0);
           }}
-          onOpenFileTransfer={() => setFileDrawerOpen((v) => !v)}
+          onOpenFileTransfer={() => {
+            if (permissions.allow_file_transfer) {
+              setFileDrawerOpen((v) => !v);
+            }
+          }}
           onSpecialAction={handleSpecialAction}
           telemetry={telemetry}
           onDisconnect={() => void handleDisconnect()}

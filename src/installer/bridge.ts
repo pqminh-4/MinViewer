@@ -15,6 +15,7 @@ export interface BootEnvironmentInfo {
   machineInstallDir: string;
   existingInstallDir: string | null;
   existingVersion: string | null;
+  existingScope?: InstallScope | null;
   existingSettings: {
     deviceName?: string;
     theme?: "dark" | "light";
@@ -22,6 +23,8 @@ export interface BootEnvironmentInfo {
     preferredCodec?: PreferredCodecChoice;
   } | null;
   serviceState: "Running" | "Stopped" | "NotInstalled";
+  firewallConfigured?: boolean;
+  autostartEnabled?: boolean;
   freeSpaceBytes: number;
   estimatedRequiredBytes: number;
 }
@@ -115,7 +118,7 @@ export function getBootInfo(): BootEnvironmentInfo {
   const modeParam = params.get("mode") === "uninstall" ? "uninstall" : "setup";
   return {
     appMode: modeParam,
-    version: "0.2.0",
+    version: "0.2.1",
     defaultDeviceName: "DESKTOP-MINVIEWER",
     osVersion: "Windows 11 (24H2)",
     osLang: "vi",
@@ -126,11 +129,14 @@ export function getBootInfo(): BootEnvironmentInfo {
       modeParam === "uninstall"
         ? "C:\\Users\\User\\AppData\\Local\\Programs\\MinViewer"
         : null,
-    existingVersion: modeParam === "uninstall" ? "0.2.0" : null,
+    existingVersion: modeParam === "uninstall" ? "0.2.1" : null,
+    existingScope: modeParam === "uninstall" ? "currentUser" : null,
     existingSettings: null,
     serviceState: modeParam === "uninstall" ? "Running" : "NotInstalled",
+    firewallConfigured: false,
+    autostartEnabled: false,
     freeSpaceBytes: 128 * 1024 * 1024 * 1024,
-    estimatedRequiredBytes: 27 * 1024 * 1024,
+    estimatedRequiredBytes: 28 * 1024 * 1024,
   };
 }
 

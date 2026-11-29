@@ -79,6 +79,8 @@ export const INSTALLER_TEXT = {
     browseBtn: "Duyệt...",
     diskSpaceInfo: (reqMb: string, freeGb: string) =>
       `Cần: ~${reqMb} MB • Trống: ${freeGb} GB`,
+    insufficientDiskWarn: (reqMb: string) =>
+      `Ổ đĩa đích không đủ dung lượng trống (cần tối thiểu ~${reqMb} MB). Vui lòng chọn thư mục khác.`,
     adminBadge: "Session 0 Admin",
     uacNotice:
       "Windows sẽ chỉ hiển thị 1 hộp thoại xác nhận Administrator duy nhất khi bắt đầu cài đặt.",
@@ -139,6 +141,8 @@ export const INSTALLER_TEXT = {
       workingRepair: "Đang khôi phục cấu hình MinViewer...",
       workingUninstall: "Đang gỡ cài đặt và dọn dẹp hệ thống...",
       doneRepairTitle: "Đã khôi phục cài đặt thành công!",
+      doneRepairSub:
+        "Lối tắt, quy tắc tường lửa và dịch vụ hệ thống MinViewer đã được khôi phục nguyên vẹn.",
       doneUninstallTitle: "Đã gỡ cài đặt MinViewer hoàn tất",
       doneUninstallSub:
         "Cảm ơn bạn đã sử dụng MinViewer. Mọi tiến trình và dịch vụ liên quan đã được dọn sạch.",
@@ -224,6 +228,8 @@ export const INSTALLER_TEXT = {
     browseBtn: "Browse...",
     diskSpaceInfo: (reqMb: string, freeGb: string) =>
       `Required: ~${reqMb} MB • Free: ${freeGb} GB`,
+    insufficientDiskWarn: (reqMb: string) =>
+      `Insufficient free disk space on the target drive (requires at least ~${reqMb} MB).`,
     adminBadge: "Session 0 Admin",
     uacNotice:
       "Windows will display at most one single UAC confirmation prompt when installation starts.",
@@ -284,6 +290,8 @@ export const INSTALLER_TEXT = {
       workingRepair: "Restoring MinViewer system components...",
       workingUninstall: "Uninstalling and cleaning up Windows hooks...",
       doneRepairTitle: "Installation Repaired Successfully!",
+      doneRepairSub:
+        "Shortcuts, firewall rules, and MinViewer background services have been restored cleanly.",
       doneUninstallTitle: "MinViewer Uninstalled Cleanly",
       doneUninstallSub:
         "Thank you for using MinViewer. All background services and program files have been removed.",

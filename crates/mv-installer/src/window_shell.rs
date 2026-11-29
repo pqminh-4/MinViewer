@@ -3,12 +3,13 @@ use crate::{
     elevated_worker::{run_spec_with_single_uac_if_needed, ElevatedTaskSpec},
     get_ui_asset,
     system_ops::{
-        cleanup_legacy_previewer_user_artifacts, collect_boot_info, configure_user_autostart,
-        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path,
-        inspect_existing_installation_for_upgrade, is_current_process_elevated, pick_folder_dialog,
-        query_disk_free_bytes, start_menu_shortcut_path, terminate_running_app_processes,
-        user_appdata_minviewer_dir, wait_for_process_exit, write_personalized_settings_to_dir,
-        write_uninstall_registry, PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
+        cleanup_legacy_previewer_user_artifacts, cleanup_stale_minviewer_scope_artifacts,
+        collect_boot_info, configure_user_autostart, create_windows_shortcut, delete_reg_tree,
+        desktop_shortcut_path, has_hklm_uninstall_entry, inspect_existing_installation_for_upgrade,
+        is_current_process_elevated, pick_folder_dialog, query_disk_free_bytes,
+        start_menu_shortcut_path, terminate_running_app_processes, user_appdata_minviewer_dir,
+        wait_for_process_exit, write_personalized_settings_to_dir, write_uninstall_registry,
+        PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
     },
     webview_guard::ensure_webview2_runtime,
     AppMode, EmbeddedPayloads, ExecutionSummary, SetupPlanPayload, APP_BUNDLE_ID,
@@ -153,6 +154,36 @@ fn write_bytes_with_retry(dst: &Path, bytes: &[u8]) -> Result<(), std::io::Error
     Err(last_err.unwrap())
 }
 
+pub fn ensure_real_embedded_payloads(has_real: bool) -> Result<(), String> {
+    if !has_real {
+        return Err(
+            "Bộ cài đang chạy là bản biên dịch thử nghiệm (chưa nhúng gói nhị phân thực tế qua MV_EMBED_PAYLOADS=1). Hãy đóng gói bằng 'pnpm run build:installer'."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn schedule_temp_dir_cleanup_on_exit(dir: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!(
+            "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"",
+            dir.display()
+        );
+        let _ = Command::new("cmd")
+            .args(["/C", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// Quy trình nâng cấp tự động không giao diện (`--auto-upgrade`), bảo toàn 100% cấu hình,
 /// khóa định danh Partner ID, mật khẩu DPAPI, lối tắt và trạng thái dịch vụ `MinViewerService`.
 pub fn execute_auto_upgrade_headless(
@@ -161,6 +192,8 @@ pub fn execute_auto_upgrade_headless(
     wait_pid: Option<u32>,
     relaunch: bool,
 ) -> Result<ExecutionSummary, String> {
+    ensure_real_embedded_payloads(crate::HAS_EMBEDDED_RELEASE_PAYLOADS)?;
+
     if let Some(pid) = wait_pid {
         wait_for_process_exit(pid, 6000);
     }
@@ -192,6 +225,7 @@ pub fn execute_auto_upgrade_headless(
             staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
             target_install_dir: snap.target_dir.to_string_lossy().to_string(),
             per_machine_registry: snap.per_machine,
+            clean_hklm_uninstall: false,
             install_service: snap.service_installed,
             configure_firewall: snap.firewall_configured,
         };
@@ -264,6 +298,8 @@ pub fn execute_setup_plan_headless_or_gui(
     payloads: &EmbeddedPayloads,
     proxy: Option<&EventLoopProxy<UserLoopEvent>>,
 ) -> Result<ExecutionSummary, String> {
+    ensure_real_embedded_payloads(crate::HAS_EMBEDDED_RELEASE_PAYLOADS)?;
+
     if let Some(p) = proxy {
         emit_progress(
             p,
@@ -320,7 +356,9 @@ pub fn execute_setup_plan_headless_or_gui(
     let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
     let target_dir = PathBuf::from(plan.install_dir.trim());
     let per_machine = plan.scope == "perMachine";
-    let needs_admin = per_machine || plan.install_service || plan.configure_firewall;
+    let clean_hklm_uninstall = !per_machine && has_hklm_uninstall_entry();
+    let needs_admin =
+        per_machine || clean_hklm_uninstall || plan.install_service || plan.configure_firewall;
 
     if let Some(p) = proxy {
         emit_progress(
@@ -332,9 +370,12 @@ pub fn execute_setup_plan_headless_or_gui(
         );
     }
 
-    // Dừng tiến trình đang chạy và dọn sạch tàn dư bản PreViewer cũ trong không gian người dùng
+    // Dừng tiến trình đang chạy và dọn sạch tàn dư bản PreViewer cũ hoặc scope HKCU cũ (nếu nâng lên perMachine)
     terminate_running_app_processes();
     cleanup_legacy_previewer_user_artifacts(&target_dir);
+    if per_machine {
+        cleanup_stale_minviewer_scope_artifacts(false, &target_dir);
+    }
 
     // Luôn ghi cấu hình cá nhân hóa vào %APPDATA%\MinViewer dưới quyền User thực
     let user_data_dir = user_appdata_minviewer_dir();
@@ -369,6 +410,7 @@ pub fn execute_setup_plan_headless_or_gui(
             staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
             target_install_dir: target_dir.to_string_lossy().to_string(),
             per_machine_registry: per_machine,
+            clean_hklm_uninstall,
             install_service: plan.install_service,
             configure_firewall: plan.configure_firewall,
         };
@@ -583,13 +625,15 @@ pub fn run_gui_window(
     #[cfg(windows)]
     apply_win11_rounded_corners(&window);
 
+    let mode_slug = match app_mode {
+        AppMode::Setup => "setup",
+        AppMode::Uninstall => "uninstall",
+    };
     let wv2_data_dir = std::env::temp_dir()
         .join("MinViewer-Installer-WV2")
-        .join(match app_mode {
-            AppMode::Setup => "setup",
-            AppMode::Uninstall => "uninstall",
-        });
+        .join(format!("{mode_slug}-{}", std::process::id()));
     let _ = fs::create_dir_all(&wv2_data_dir);
+    let wv2_cleanup_dir = wv2_data_dir.clone();
     let mut web_context = WebContext::new(Some(wv2_data_dir));
 
     let shared_payloads = payloads.map(Arc::new);
@@ -819,6 +863,7 @@ pub fn run_gui_window(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                schedule_temp_dir_cleanup_on_exit(&wv2_cleanup_dir);
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(ue) => match ue {
@@ -832,10 +877,22 @@ pub fn run_gui_window(
                     window.set_minimized(true);
                 }
                 UserLoopEvent::CloseWindow => {
+                    schedule_temp_dir_cleanup_on_exit(&wv2_cleanup_dir);
                     *control_flow = ControlFlow::Exit;
                 }
             },
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_payload_guard_blocks_unbundled_builds() {
+        assert!(ensure_real_embedded_payloads(false).is_err());
+        assert!(ensure_real_embedded_payloads(true).is_ok());
+    }
 }

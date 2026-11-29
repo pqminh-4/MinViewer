@@ -1,7 +1,8 @@
 use ed25519_dalek::SigningKey;
 use mv_updater::{
-    parse_signing_key_hex, sign_artifact_descriptor, PlatformArtifact, ReleaseManifest,
-    DEFAULT_GITHUB_REPO, PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
+    parse_signing_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor,
+    ManifestSigningContext, PlatformArtifact, ReleaseManifest, DEFAULT_GITHUB_REPO,
+    PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
 };
 use rand::RngCore;
 use std::collections::HashMap;
@@ -134,8 +135,28 @@ fn load_signing_key(args: &[String]) -> Result<SigningKey, String> {
     parse_signing_key_hex(&raw)
 }
 
+fn run_sync_pubkey(args: &[String]) -> Result<(), String> {
+    let sk = load_signing_key(args)?;
+    let pub_out = PathBuf::from(
+        get_arg_value(args, "--out-pub")
+            .unwrap_or_else(|| "crates/mv-updater/updater_pubkey.txt".to_string()),
+    );
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    if let Some(parent) = pub_out.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&pub_out, format!("{pk_hex}\n"))
+        .map_err(|e| format!("Lỗi ghi khóa công khai {}: {e}", pub_out.display()))?;
+    println!(
+        "Đã đồng bộ khóa công khai Ed25519 -> {} ({pk_hex})",
+        pub_out.display()
+    );
+    Ok(())
+}
+
 fn run_sign(args: &[String]) -> Result<(), String> {
     let sk = load_signing_key(args)?;
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
     let version = get_arg_value(args, "--version")
         .ok_or_else(|| "Thiếu tham số bắt buộc --version <x.y.z>".to_string())?
         .trim()
@@ -164,12 +185,13 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         format!("https://github.com/{repo}/releases/download/v{version}")
     };
 
+    let pub_date = iso8601_utc_now();
     let notes_vi = get_arg_value(args, "--notes-vi")
         .or_else(|| std::env::var("MV_RELEASE_NOTES_VI").ok())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             format!(
-                "• Nâng cấp hiệu năng truyền hình ảnh và độ ổn định kết nối P2P trên MinViewer v{version}.\n• Cải thiện bảo mật và sửa các lỗi nhỏ."
+                "• Nâng cấp hiệu năng truyền hình ảnh và độ ổn định kết nối P2P trên MinViewer v{version}.\n• Cải thiện bảo mật chữ ký số Ed25519 v2 và sửa các lỗi hệ thống."
             )
         });
     let notes_en = get_arg_value(args, "--notes-en")
@@ -177,7 +199,7 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             format!(
-                "• Improved P2P streaming stability and connection performance in MinViewer v{version}.\n• Security hardening and minor bug fixes."
+                "• Improved P2P streaming stability and connection performance in MinViewer v{version}.\n• Ed25519 v2 manifest signature hardening and system bug fixes."
             )
         });
     let mandatory = args.iter().any(|a| a == "--mandatory");
@@ -191,29 +213,44 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Tên tệp portable không hợp lệ".to_string())?;
 
+    let setup_url = format!("{base_url}/{setup_filename}");
+    let portable_url = format!("{base_url}/{portable_filename}");
+
     let (setup_size, setup_b3) = compute_file_blake3_and_size(&setup_path)?;
-    let setup_sig = sign_artifact_descriptor(
-        &sk,
-        &version,
-        PLATFORM_WINDOWS_X64_SETUP,
-        setup_size,
-        &setup_b3,
-    );
+    let setup_ctx = ManifestSigningContext {
+        version: &version,
+        pub_date: &pub_date,
+        notes_vi: &notes_vi,
+        notes_en: &notes_en,
+        mandatory,
+        platform_key: PLATFORM_WINDOWS_X64_SETUP,
+        download_url: &setup_url,
+        size_bytes: setup_size,
+        blake3_hex: &setup_b3,
+    };
+    let setup_sig = sign_artifact_descriptor(&sk, &setup_ctx);
+    preverify_manifest_entry_signature(&pk_hex, &setup_ctx, &setup_sig)?;
 
     let (port_size, port_b3) = compute_file_blake3_and_size(&portable_path)?;
-    let port_sig = sign_artifact_descriptor(
-        &sk,
-        &version,
-        PLATFORM_WINDOWS_X64_PORTABLE,
-        port_size,
-        &port_b3,
-    );
+    let port_ctx = ManifestSigningContext {
+        version: &version,
+        pub_date: &pub_date,
+        notes_vi: &notes_vi,
+        notes_en: &notes_en,
+        mandatory,
+        platform_key: PLATFORM_WINDOWS_X64_PORTABLE,
+        download_url: &portable_url,
+        size_bytes: port_size,
+        blake3_hex: &port_b3,
+    };
+    let port_sig = sign_artifact_descriptor(&sk, &port_ctx);
+    preverify_manifest_entry_signature(&pk_hex, &port_ctx, &port_sig)?;
 
     let mut platforms = HashMap::new();
     platforms.insert(
         PLATFORM_WINDOWS_X64_SETUP.to_string(),
         PlatformArtifact {
-            url: format!("{base_url}/{setup_filename}"),
+            url: setup_url,
             size_bytes: setup_size,
             blake3: setup_b3,
             ed25519_sig: setup_sig,
@@ -222,7 +259,7 @@ fn run_sign(args: &[String]) -> Result<(), String> {
     platforms.insert(
         PLATFORM_WINDOWS_X64_PORTABLE.to_string(),
         PlatformArtifact {
-            url: format!("{base_url}/{portable_filename}"),
+            url: portable_url,
             size_bytes: port_size,
             blake3: port_b3,
             ed25519_sig: port_sig,
@@ -231,7 +268,7 @@ fn run_sign(args: &[String]) -> Result<(), String> {
 
     let manifest = ReleaseManifest {
         version: version.clone(),
-        pub_date: iso8601_utc_now(),
+        pub_date,
         notes_vi,
         notes_en,
         mandatory,
@@ -247,9 +284,8 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Lỗi ghi {}: {e}", out_manifest.display()))?;
 
     println!(
-        "Đã ký số Ed25519 + BLAKE3 và xuất bản {} cho v{version} (Public Key: {})",
+        "Đã ký số Ed25519 v2 + BLAKE3 và xuất bản {} cho v{version} (Public Key: {pk_hex})",
         out_manifest.display(),
-        hex::encode(sk.verifying_key().to_bytes())
     );
     Ok(())
 }
@@ -259,9 +295,10 @@ fn main() {
     let subcmd = args.get(1).map(String::as_str).unwrap_or("");
     let res = match subcmd {
         "keygen" => run_keygen(&args[2..]),
+        "sync-pubkey" => run_sync_pubkey(&args[2..]),
         "sign" => run_sign(&args[2..]),
         _ => Err(
-            "Cách dùng:\n  mv-sign-release keygen [--out-secret .keys/updater-signing.key] [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sign --version <x.y.z> --setup <file> --portable <file> [--repo owner/repo] [--base-url url] [--out release/latest.json]"
+            "Cách dùng:\n  mv-sign-release keygen [--out-secret .keys/updater-signing.key] [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sync-pubkey [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sign --version <x.y.z> --setup <file> --portable <file> [--repo owner/repo] [--base-url url] [--out release/latest.json]"
                 .to_string(),
         ),
     };

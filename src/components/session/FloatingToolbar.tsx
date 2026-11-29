@@ -38,6 +38,9 @@ interface Props {
   viewOnly: boolean;
   canControlInput: boolean;
   canSystemActions: boolean;
+  canAudio?: boolean;
+  canClipboard?: boolean;
+  canFileTransfer?: boolean;
   onToggleViewOnly: () => void;
   audioMuted: boolean;
   onToggleAudio: () => void;
@@ -67,6 +70,9 @@ export const FloatingToolbar: React.FC<Props> = ({
   viewOnly,
   canControlInput,
   canSystemActions,
+  canAudio = true,
+  canClipboard = true,
+  canFileTransfer = true,
   onToggleViewOnly,
   audioMuted,
   onToggleAudio,
@@ -301,15 +307,22 @@ export const FloatingToolbar: React.FC<Props> = ({
 
           <button
             type="button"
+            disabled={!canAudio}
             onClick={onToggleAudio}
-            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
-              !audioMuted
+            className={`p-1.5 rounded-lg border transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+              canAudio && !audioMuted
                 ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                 : "border-mv-subtle hover:bg-mv-hover text-mv-muted"
             }`}
-            title={audioMuted ? "Bật âm thanh từ xa" : "Tắt tiếng máy từ xa"}
+            title={
+              !canAudio
+                ? "Chủ máy đã tắt quyền nghe âm thanh hệ thống"
+                : audioMuted
+                ? "Bật âm thanh từ xa"
+                : "Tắt tiếng máy từ xa"
+            }
           >
-            {audioMuted ? (
+            {!canAudio || audioMuted ? (
               <VolumeX className="w-3.5 h-3.5" />
             ) : (
               <Volume2 className="w-3.5 h-3.5" />
@@ -318,14 +331,17 @@ export const FloatingToolbar: React.FC<Props> = ({
 
           <button
             type="button"
+            disabled={!canClipboard}
             onClick={onToggleClipboard}
-            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
-              clipboardEnabled
+            className={`p-1.5 rounded-lg border transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+              canClipboard && clipboardEnabled
                 ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                 : "border-mv-subtle hover:bg-mv-hover text-mv-muted"
             }`}
             title={
-              clipboardEnabled
+              !canClipboard
+                ? "Chủ máy đã tắt quyền đồng bộ Clipboard"
+                : clipboardEnabled
                 ? "Đang tự động đồng bộ Clipboard 2 chiều"
                 : "Đã tắt đồng bộ Clipboard"
             }
@@ -411,13 +427,18 @@ export const FloatingToolbar: React.FC<Props> = ({
           {/* File Transfer, Chat, Pin & Disconnect */}
           <button
             type="button"
+            disabled={!canFileTransfer}
             onClick={onOpenFileTransfer}
-            className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
-              fileDrawerOpen
+            className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+              fileDrawerOpen && canFileTransfer
                 ? "bg-mv-accent text-white"
                 : "border border-mv-subtle bg-mv-elevated hover:bg-mv-hover text-mv-fg"
             }`}
-            title="Mở Trình quản lý & Truyền File 2 chiều"
+            title={
+              !canFileTransfer
+                ? "Chủ máy đã tắt quyền truyền tệp tin trong phiên này"
+                : "Mở Trình quản lý & Truyền File 2 chiều"
+            }
           >
             <FolderSync className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Tệp tin</span>

@@ -114,6 +114,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <ShieldCheck className="w-3 h-3" />
                   Ed25519 + BLAKE3
                 </span>
+                {update.mandatory && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
+                    Bắt buộc
+                  </span>
+                )}
               </div>
               <p className="text-xs text-mv-secondary mt-0.5">
                 {isPortable

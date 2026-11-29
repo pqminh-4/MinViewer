@@ -151,7 +151,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         );
         let mut f = File::create(&setup_rc).expect("create mv_setup.rc");
         f.write_all(rc_body.as_bytes()).expect("write mv_setup.rc");
-        embed_resource::compile_for(&setup_rc, &["mv-setup"], &[] as &[&str])
+        embed_resource::compile_for(&setup_rc, ["mv-setup"], &[] as &[&str])
             .manifest_optional()
             .unwrap();
     }
@@ -165,7 +165,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         let mut f = File::create(&uninst_rc).expect("create mv_uninstall.rc");
         f.write_all(rc_body.as_bytes())
             .expect("write mv_uninstall.rc");
-        embed_resource::compile_for(&uninst_rc, &["mv-uninstall"], &[] as &[&str])
+        embed_resource::compile_for(&uninst_rc, ["mv-uninstall"], &[] as &[&str])
             .manifest_optional()
             .unwrap();
     }

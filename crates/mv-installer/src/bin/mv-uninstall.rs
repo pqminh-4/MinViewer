@@ -2,7 +2,7 @@
 
 use mv_installer::{
     elevated_worker::run_elevated_worker_from_file,
-    system_ops::detect_existing_install,
+    system_ops::{detect_existing_install, normalize_path_key},
     window_shell::{execute_uninstall_workflow, run_gui_window, show_native_error_box},
     AppMode,
 };
@@ -11,6 +11,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+fn is_path_inside_temp(target: &Path) -> bool {
+    let norm_target = normalize_path_key(target);
+    let norm_temp = normalize_path_key(&std::env::temp_dir());
+    norm_target == norm_temp || norm_target.starts_with(&format!("{norm_temp}\\"))
+}
 
 /// Nếu `uninstall.exe` được gọi trực tiếp từ thư mục cài đặt (`$INSTDIR\uninstall.exe`),
 /// tự động nhân bản sang `%TEMP%` rồi chạy từ `%TEMP%` để không khóa thư mục gốc khi xóa.
@@ -21,18 +27,11 @@ fn relaunch_from_temp_if_needed(args: &[String]) -> Option<PathBuf> {
         }
     }
 
-    let Ok(cur_exe) = std::env::current_exe() else {
-        return None;
-    };
-    let Some(cur_dir) = cur_exe.parent() else {
-        return None;
-    };
+    let cur_exe = std::env::current_exe().ok()?;
+    let cur_dir = cur_exe.parent()?;
 
     let temp_root = std::env::temp_dir();
-    let in_temp = cur_dir
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .starts_with(&temp_root.to_string_lossy().to_ascii_lowercase());
+    let in_temp = is_path_inside_temp(cur_dir);
 
     if !in_temp && cur_dir.join("minviewer.exe").exists() {
         let temp_runner = temp_root.join(format!("MinViewer-Maint-{}.exe", std::process::id()));
@@ -57,12 +56,7 @@ fn schedule_self_cleanup_if_in_temp() {
     let Ok(cur_exe) = std::env::current_exe() else {
         return;
     };
-    let temp_root = std::env::temp_dir();
-    if cur_exe
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .starts_with(&temp_root.to_string_lossy().to_ascii_lowercase())
-    {
+    if is_path_inside_temp(&cur_exe) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

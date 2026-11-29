@@ -1,10 +1,11 @@
 use crate::{
     config::{push_audit_log, save_settings_with_secret},
-    AppSharedState,
+    start_or_restart_p2p_engine, AppSharedState,
 };
 use mv_updater::{
     apply_verified_update, check_for_update, detect_install_flavor, download_and_verify_update,
-    InstallFlavor, UpdateAvailableInfo, UpdateDownloadProgress, UpdateProgressPhase,
+    preflight_apply_update, InstallFlavor, UpdateAvailableInfo, UpdateDownloadProgress,
+    UpdateProgressPhase,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -108,9 +109,11 @@ pub async fn perform_update_check(
 
     match check_res {
         Ok(found_opt) => {
-            // Nếu người dùng bấm kiểm tra thủ công và có bản mới từng bấm "Bỏ qua", mở khóa lại ngay để họ cập nhật
+            // Bản cập nhật bắt buộc (mandatory) không bao giờ bị ẩn bởi cờ bỏ qua trước đó
             let is_skipped = match (&found_opt, &skipped_ver) {
-                (Some(info), Some(skipped)) if !manual => skipped.trim() == info.version.trim(),
+                (Some(info), Some(skipped)) if !manual && !info.mandatory => {
+                    skipped.trim() == info.version.trim()
+                }
                 _ => false,
             };
 
@@ -198,6 +201,12 @@ pub fn skip_update_version_cmd(
     app: AppHandle,
     state: State<'_, Arc<AppSharedState>>,
 ) -> Result<UpdaterUiSnapshot, String> {
+    if let Some(avail) = state.updater.snapshot.read().available.as_ref() {
+        if avail.mandatory && version.is_some() {
+            return Err("Bản cập nhật bảo mật bắt buộc không thể bỏ qua.".into());
+        }
+    }
+
     let clean_ver = version
         .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|v| !v.is_empty());
@@ -212,7 +221,7 @@ pub fn skip_update_version_cmd(
     let out = {
         let mut snap = state.updater.snapshot.write();
         snap.is_skipped_by_user = match (&snap.available, &clean_ver) {
-            (Some(avail), Some(sk)) => avail.version == *sk,
+            (Some(avail), Some(sk)) if !avail.mandatory => avail.version == *sk,
             _ => false,
         };
         snap.clone()
@@ -297,6 +306,16 @@ pub async fn download_and_apply_update_cmd(
         }
     };
 
+    // Kiểm tra quyền ghi/tệp đích trước khi ngắt các kết nối P2P hiện tại
+    if let Err(err) = preflight_apply_update(&staged_exe_path, &state.updater.flavor) {
+        let mut snap = state.updater.snapshot.write();
+        snap.downloading = false;
+        snap.progress = None;
+        snap.last_error = Some(err.clone());
+        let _ = app.emit("updater:status-changed", snap.clone());
+        return Err(err);
+    }
+
     // Báo giao diện chuyển sang bước kích hoạt nâng cấp
     let apply_prog = UpdateDownloadProgress {
         phase: UpdateProgressPhase::Applying,
@@ -338,6 +357,23 @@ pub async fn download_and_apply_update_cmd(
         node.close().await;
     }
 
+    if let Err(err) = apply_verified_update(&staged_exe_path, &state.updater.flavor) {
+        {
+            let mut snap = state.updater.snapshot.write();
+            snap.downloading = false;
+            snap.progress = None;
+            snap.last_error = Some(err.clone());
+            let _ = app.emit("updater:status-changed", snap.clone());
+        }
+        // Tự động khôi phục lại nút mạng P2P nếu bước kích hoạt nâng cấp gặp sự cố
+        let recover_app = app.clone();
+        let recover_state = state.inner().clone();
+        tokio::spawn(async move {
+            start_or_restart_p2p_engine(recover_app, recover_state).await;
+        });
+        return Err(err);
+    }
+
     {
         let enc = state.encrypted_unattended_b64.read().clone();
         let mut cfg = state.settings.write();
@@ -348,20 +384,11 @@ pub async fn download_and_apply_update_cmd(
             "MinViewer Updater",
             &format!("v{}", update_info.version),
             &format!(
-                "Đã xác thực Ed25519 + BLAKE3 và nâng cấp từ v{} lên v{}",
+                "Đã xác thực Ed25519 v2 + BLAKE3 và nâng cấp từ v{} lên v{}",
                 env!("CARGO_PKG_VERSION"),
                 update_info.version
             ),
         );
-    }
-
-    if let Err(err) = apply_verified_update(&staged_exe_path, &state.updater.flavor) {
-        let mut snap = state.updater.snapshot.write();
-        snap.downloading = false;
-        snap.progress = None;
-        snap.last_error = Some(err.clone());
-        let _ = app.emit("updater:status-changed", snap.clone());
-        return Err(err);
     }
 
     info!(

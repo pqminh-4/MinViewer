@@ -35,6 +35,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
             <span className="text-xs font-bold text-mv-fg">
               Phiên bản mới MinViewer v{update.version} đã sẵn sàng!
             </span>
+            {update.mandatory && (
+              <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
+                Bản cập nhật bắt buộc
+              </span>
+            )}
             <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-mv-panel border border-mv-subtle text-mv-secondary">
               {formatFileSizeMb(update.size_bytes)} •{" "}
               {isPortable ? "Portable tự động" : "Setup tự động"}
@@ -60,7 +65,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         >
           {downloading ? "Xem tiến trình" : "Xem & Cập nhật"}
         </button>
-        {!downloading && (
+        {!downloading && !update.mandatory && (
           <button
             type="button"
             onClick={onDismissSession}

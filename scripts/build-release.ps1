@@ -24,14 +24,12 @@ Write-Host "==> [1/6] Generating cohesive MinViewer icon suite (App, Setup, Unin
 node "$Root\scripts\generate-icons.mjs"
 
 if ($HasSigningKey) {
-    Write-Host "==> [1.5/6] Preparing Ed25519 release signing tool (mv-sign-release)..." -ForegroundColor Cyan
+    Write-Host "==> [1.5/6] Preparing Ed25519 release signing tool (mv-sign-release) & syncing updater_pubkey.txt..." -ForegroundColor Cyan
     cargo build --release -p mv-updater --bin mv-sign-release
     if ($LASTEXITCODE -ne 0) { throw "Failed building mv-sign-release" }
     $SignBin = Join-Path $Root "target\release\mv-sign-release.exe"
-    if (Test-Path $SecretKeyFile) {
-        & $SignBin keygen --out-secret $SecretKeyFile --out-pub (Join-Path $Root "crates\mv-updater\updater_pubkey.txt")
-        if ($LASTEXITCODE -ne 0) { throw "Failed syncing updater_pubkey.txt" }
-    }
+    & $SignBin sync-pubkey --out-pub (Join-Path $Root "crates\mv-updater\updater_pubkey.txt")
+    if ($LASTEXITCODE -ne 0) { throw "Failed syncing updater_pubkey.txt" }
 }
 
 Write-Host "==> [2/6] Building main MinViewer frontend (dist/) and personalized Installer UI (dist-installer/)..." -ForegroundColor Cyan
@@ -67,6 +65,7 @@ Write-Host "==> [5/6] Publishing release artifacts to release/ directory..." -Fo
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 Get-ChildItem -Path $ReleaseDir -Filter "PreViewer_*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $ReleaseDir -Filter "MinViewer_*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "MinViewer_${Ver}_*" } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $OutSetup = Join-Path $ReleaseDir "MinViewer_${Ver}_x64-setup.exe"
 $OutPortable = Join-Path $ReleaseDir "MinViewer_${Ver}_x64_Portable.exe"

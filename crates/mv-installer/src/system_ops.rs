@@ -83,19 +83,7 @@ pub fn is_current_process_elevated() -> bool {
     false
 }
 
-#[cfg(windows)]
-pub fn detect_os_ui_language() -> String {
-    use windows::Win32::Globalization::GetUserDefaultUILanguage;
-    let lang_id = unsafe { GetUserDefaultUILanguage() };
-    // Primary language ID 0x2a = Vietnamese
-    if (lang_id & 0x3ff) == 0x2a {
-        "vi".into()
-    } else {
-        "vi".into() // Mặc định ưu tiên Tiếng Việt cho người dùng MinViewer, vẫn cho phép chuyển 1 chạm sang EN
-    }
-}
-
-#[cfg(not(windows))]
+/// Ngôn ngữ mặc định của bộ cài (ưu tiên Tiếng Việt theo định hướng sản phẩm, cho phép chuyển nhanh VI | EN trên thanh tiêu đề)
 pub fn detect_os_ui_language() -> String {
     "vi".into()
 }
@@ -328,30 +316,123 @@ pub fn default_machine_install_dir() -> PathBuf {
         .join(APP_PRODUCT_NAME)
 }
 
-pub fn detect_existing_install(explicit_origin: Option<&Path>) -> (Option<String>, Option<String>) {
+pub fn detect_existing_install_with_scope(
+    explicit_origin: Option<&Path>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    #[cfg(windows)]
+    let (hklm_loc, hklm_ver, hkcu_loc, hkcu_ver) = {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let lm_loc = read_reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "InstallLocation")
+            .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, PRODUCT_REG_SUBKEY, ""));
+        let lm_ver = read_reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "DisplayVersion");
+        let cu_loc = read_reg_string(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "InstallLocation")
+            .or_else(|| read_reg_string(HKEY_CURRENT_USER, PRODUCT_REG_SUBKEY, ""));
+        let cu_ver = read_reg_string(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "DisplayVersion");
+        (lm_loc, lm_ver, cu_loc, cu_ver)
+    };
+
+    #[cfg(not(windows))]
+    let (hklm_loc, hklm_ver, hkcu_loc, hkcu_ver): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = (None, None, None, None);
+
     if let Some(origin) = explicit_origin {
         if origin.exists() {
+            let norm_org = normalize_path_key(origin);
+            let is_machine = hklm_loc
+                .as_deref()
+                .map(|d| normalize_path_key(Path::new(d)) == norm_org)
+                .unwrap_or(false)
+                || norm_org.contains("program files");
+            let ver = if is_machine { hklm_ver } else { hkcu_ver }
+                .or_else(|| Some(APP_VERSION.to_string()));
+            let scope = if is_machine {
+                "perMachine"
+            } else {
+                "currentUser"
+            };
             return (
                 Some(origin.to_string_lossy().to_string()),
-                Some(APP_VERSION.to_string()),
+                ver,
+                Some(scope.to_string()),
             );
         }
     }
 
+    // Ưu tiên kiểm tra cài đặt toàn hệ thống (HKLM) trước cài đặt người dùng (HKCU)
+    if let Some(dir) = hklm_loc.filter(|d| Path::new(d).exists()) {
+        return (Some(dir), hklm_ver, Some("perMachine".into()));
+    }
+    if let Some(dir) = hkcu_loc.filter(|d| Path::new(d).exists()) {
+        return (Some(dir), hkcu_ver, Some("currentUser".into()));
+    }
+
+    (None, None, None)
+}
+
+pub fn detect_existing_install(explicit_origin: Option<&Path>) -> (Option<String>, Option<String>) {
+    let (dir, ver, _) = detect_existing_install_with_scope(explicit_origin);
+    (dir, ver)
+}
+
+pub fn has_hklm_uninstall_entry() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        read_reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "DisplayName").is_some()
+            || read_reg_string(HKEY_LOCAL_MACHINE, PRODUCT_REG_SUBKEY, "").is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn is_user_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        read_reg_string(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_PRODUCT_NAME).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Dọn khóa Registry Uninstall và thư mục nhị phân cũ khi người dùng chuyển đổi phạm vi cài đặt (`currentUser` <-> `perMachine`)
+pub fn cleanup_stale_minviewer_scope_artifacts(clean_hklm: bool, new_target_dir: &Path) {
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-            let loc = read_reg_string(root, UNINSTALL_REG_SUBKEY, "InstallLocation")
-                .or_else(|| read_reg_string(root, PRODUCT_REG_SUBKEY, ""));
-            let ver = read_reg_string(root, UNINSTALL_REG_SUBKEY, "DisplayVersion");
-            if let Some(dir) = loc.filter(|d| Path::new(d).exists()) {
-                return (Some(dir), ver);
+        let root = if clean_hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        if let Some(old_loc) = read_reg_string(root, UNINSTALL_REG_SUBKEY, "InstallLocation")
+            .or_else(|| read_reg_string(root, PRODUCT_REG_SUBKEY, ""))
+        {
+            let old_path = Path::new(&old_loc);
+            if old_path.is_dir()
+                && normalize_path_key(old_path) != normalize_path_key(new_target_dir)
+                && old_path.join("minviewer.exe").is_file()
+            {
+                let _ = fs::remove_file(old_path.join("minviewer.exe"));
+                let _ = fs::remove_file(old_path.join("uninstall.exe"));
+                let _ = fs::remove_dir(old_path);
             }
         }
+        delete_reg_tree(root, UNINSTALL_REG_SUBKEY);
+        delete_reg_tree(root, PRODUCT_REG_SUBKEY);
     }
-
-    (None, None)
+    #[cfg(not(windows))]
+    {
+        let _ = (clean_hklm, new_target_dir);
+    }
 }
 
 pub fn read_existing_user_settings() -> Option<ExistingUserSettingsSummary> {
@@ -377,7 +458,8 @@ pub fn collect_boot_info(app_mode: AppMode, explicit_origin: Option<&Path>) -> B
 
     let user_dir = default_user_install_dir();
     let machine_dir = default_machine_install_dir();
-    let (existing_dir, existing_ver) = detect_existing_install(explicit_origin);
+    let (existing_dir, existing_ver, existing_scope) =
+        detect_existing_install_with_scope(explicit_origin);
 
     let probe_dir = existing_dir
         .as_deref()
@@ -402,8 +484,11 @@ pub fn collect_boot_info(app_mode: AppMode, explicit_origin: Option<&Path>) -> B
         machine_install_dir: machine_dir.to_string_lossy().to_string(),
         existing_install_dir: existing_dir,
         existing_version: existing_ver,
+        existing_scope,
         existing_settings: read_existing_user_settings(),
         service_state: svc_str.to_string(),
+        firewall_configured: is_firewall_rule_configured(),
+        autostart_enabled: is_user_autostart_enabled(),
         free_space_bytes: free_bytes,
         estimated_required_bytes: 28 * 1024 * 1024,
     }
@@ -476,7 +561,7 @@ pub struct ExistingInstallUpgradeSnapshot {
     pub has_start_menu_shortcut: bool,
 }
 
-fn normalize_path_key(p: &Path) -> String {
+pub fn normalize_path_key(p: &Path) -> String {
     let raw = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = raw.to_string_lossy().replace('/', "\\");
     s.strip_prefix(r"\\?\")

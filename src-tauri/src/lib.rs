@@ -123,7 +123,7 @@ impl Default for AppSharedState {
     }
 }
 
-async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSharedState>) {
+pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSharedState>) {
     // Dừng sạch sẽ phiên bản P2pNode cũ nếu đang khởi động lại nóng (Hot-Reload)
     if let Some(prev_stop) = state.engine_stop_tx.write().take() {
         let _ = prev_stop.send(true);
@@ -468,6 +468,15 @@ async fn update_app_settings(
     app: AppHandle,
     state: State<'_, Arc<AppSharedState>>,
 ) -> Result<(), String> {
+    new_settings.update_manifest_url = match new_settings.update_manifest_url {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            mv_updater::validate_allowed_update_url(&trimmed)?;
+            Some(trimmed)
+        }
+        _ => None,
+    };
+
     let (restart_net, hostname_changed, republish_dht) = {
         let enc = state.encrypted_unattended_b64.read().clone();
         let has_pw = !enc.is_empty();
@@ -489,6 +498,8 @@ async fn update_app_settings(
             hostname_changed || unattended_toggled,
         )
     };
+
+    let _ = app.emit("settings:updated", &new_settings);
 
     if restart_net {
         let st = state.inner().clone();

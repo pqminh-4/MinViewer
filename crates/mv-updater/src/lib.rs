@@ -3,17 +3,17 @@ pub mod manifest;
 
 pub use detector::{detect_install_flavor, InstallFlavor};
 pub use manifest::{
-    canonical_signing_payload, parse_signing_key_hex, parse_verifying_key_hex,
-    preverify_manifest_entry_signature, sign_artifact_descriptor,
-    verify_downloaded_artifact_with_key, PlatformArtifact, ReleaseManifest,
-    PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
+    canonical_signing_payload, compute_manifest_metadata_hash, parse_signing_key_hex,
+    parse_verifying_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor,
+    verify_downloaded_artifact_with_key, ManifestSigningContext, PlatformArtifact,
+    ReleaseManifest, PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
 };
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -97,18 +97,37 @@ pub fn resolve_manifest_url(custom_setting_url: Option<&str>) -> Result<String, 
     Ok(candidate)
 }
 
-pub fn validate_allowed_update_url(url: &str) -> Result<(), String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1:")
+fn is_loopback_http_url(lower: &str) -> bool {
+    lower.starts_with("http://127.0.0.1:")
         || lower.starts_with("http://127.0.0.1/")
         || lower.starts_with("http://localhost:")
         || lower.starts_with("http://localhost/")
-    {
-        Ok(())
-    } else {
-        Err(" Đường dẫn cập nhật bắt buộc sử dụng giao thức bảo mật HTTPS.".into())
+}
+
+fn is_local_http_update_allowed(using_custom_test_key: bool) -> bool {
+    cfg!(test)
+        || using_custom_test_key
+        || std::env::var("MINVIEWER_ALLOW_LOCAL_HTTP_UPDATE")
+            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
+pub fn validate_allowed_update_url(url: &str) -> Result<(), String> {
+    validate_allowed_update_url_with_mode(url, false)
+}
+
+fn validate_allowed_update_url_with_mode(
+    url: &str,
+    using_custom_test_key: bool,
+) -> Result<(), String> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
     }
+    if is_loopback_http_url(&lower) && is_local_http_update_allowed(using_custom_test_key) {
+        return Ok(());
+    }
+    Err("Đường dẫn cập nhật bắt buộc sử dụng giao thức bảo mật HTTPS.".into())
 }
 
 pub fn parse_clean_semver(raw: &str) -> Result<Version, String> {
@@ -126,7 +145,8 @@ pub fn updates_staging_dir() -> PathBuf {
     std::env::temp_dir().join("MinViewer-Updates")
 }
 
-/// Dọn dẹp tệp `<current_exe>.old` (sau khi bản Portable tự nâng cấp) và rác bộ cài cũ trong `%TEMP%\MinViewer-Updates`
+/// Dọn dẹp tệp `<current_exe>.old` (sau khi bản Portable tự nâng cấp) và rác bộ cài cũ (> 2 giờ)
+/// trong `%TEMP%\MinViewer-Updates` mà không xóa nhầm gói đang tải/chạy của tiến trình khác.
 pub fn cleanup_updater_artifacts_on_startup() {
     if let Ok(exe) = std::env::current_exe() {
         let old_exe = PathBuf::from(format!("{}.old", exe.display()));
@@ -151,9 +171,20 @@ pub fn cleanup_updater_artifacts_on_startup() {
 
     let staging = updates_staging_dir();
     if staging.is_dir() {
+        let now = SystemTime::now();
+        let stale_threshold = Duration::from_secs(2 * 3600);
         if let Ok(entries) = std::fs::read_dir(&staging) {
             for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+                let is_stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .map(|age| age >= stale_threshold)
+                    .unwrap_or(false);
+                if is_stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -175,7 +206,8 @@ pub async fn check_for_update_with_pubkey(
     flavor: &InstallFlavor,
     pubkey_hex: &str,
 ) -> Result<Option<UpdateAvailableInfo>, String> {
-    validate_allowed_update_url(manifest_url)?;
+    let custom_test_key = pubkey_hex.trim() != PINNED_UPDATER_PUBKEY_HEX.trim();
+    validate_allowed_update_url_with_mode(manifest_url, custom_test_key)?;
     let client = build_http_client(Duration::from_secs(12))?;
 
     let resp = client
@@ -215,10 +247,21 @@ pub async fn check_for_update_with_pubkey(
         format!("Bản phát hành v{clean_remote_ver} chưa có gói cài đặt cho nền tảng {platform_key}")
     })?;
 
-    validate_allowed_update_url(&artifact.url)?;
+    validate_allowed_update_url_with_mode(&artifact.url, custom_test_key)?;
 
-    // Xác thực chữ ký số Ed25519 ngay từ manifest trước khi thông báo cho người dùng
-    preverify_manifest_entry_signature(pubkey_hex, &clean_remote_ver, platform_key, artifact)?;
+    // Xác thực chữ ký số Ed25519 v2 toàn diện ngay từ manifest trước khi thông báo cho người dùng
+    let sig_ctx = ManifestSigningContext {
+        version: &clean_remote_ver,
+        pub_date: &manifest.pub_date,
+        notes_vi: &manifest.notes_vi,
+        notes_en: &manifest.notes_en,
+        mandatory: manifest.mandatory,
+        platform_key,
+        download_url: &artifact.url,
+        size_bytes: artifact.size_bytes,
+        blake3_hex: &artifact.blake3,
+    };
+    preverify_manifest_entry_signature(pubkey_hex, &sig_ctx, &artifact.ed25519_sig)?;
 
     Ok(Some(UpdateAvailableInfo {
         version: clean_remote_ver,
@@ -258,15 +301,21 @@ pub async fn download_and_verify_update_with_pubkey<F>(
 where
     F: FnMut(UpdateDownloadProgress),
 {
-    validate_allowed_update_url(&info.download_url)?;
+    let custom_test_key = pubkey_hex.trim() != PINNED_UPDATER_PUBKEY_HEX.trim();
+    validate_allowed_update_url_with_mode(&info.download_url, custom_test_key)?;
 
-    let artifact = PlatformArtifact {
-        url: info.download_url.clone(),
+    let sig_ctx = ManifestSigningContext {
+        version: &info.version,
+        pub_date: &info.pub_date,
+        notes_vi: &info.notes_vi,
+        notes_en: &info.notes_en,
+        mandatory: info.mandatory,
+        platform_key: &info.platform_key,
+        download_url: &info.download_url,
         size_bytes: info.size_bytes,
-        blake3: info.blake3.clone(),
-        ed25519_sig: info.ed25519_sig.clone(),
+        blake3_hex: &info.blake3,
     };
-    preverify_manifest_entry_signature(pubkey_hex, &info.version, &info.platform_key, &artifact)?;
+    preverify_manifest_entry_signature(pubkey_hex, &sig_ctx, &info.ed25519_sig)?;
 
     let staging_dir = updates_staging_dir();
     tokio::fs::create_dir_all(&staging_dir)
@@ -395,9 +444,8 @@ where
     let actual_blake3 = hasher.finalize().to_hex().to_string();
     if let Err(verify_err) = verify_downloaded_artifact_with_key(
         pubkey_hex,
-        &info.version,
-        &info.platform_key,
-        &artifact,
+        &sig_ctx,
+        &info.ed25519_sig,
         downloaded,
         &actual_blake3,
     ) {
@@ -465,6 +513,31 @@ pub fn replace_portable_binary_on_disk(
     }
 
     let _ = std::fs::remove_file(verified_staged_exe);
+    Ok(())
+}
+
+/// Kiểm tra nhanh khả năng ghi/khởi chạy trước khi đóng phiên P2P hiện tại
+pub fn preflight_apply_update(staged_exe: &Path, flavor: &InstallFlavor) -> Result<(), String> {
+    if !staged_exe.is_file() {
+        return Err(format!(
+            "Không tìm thấy tệp cập nhật đã xác thực tại {}",
+            staged_exe.display()
+        ));
+    }
+    if let InstallFlavor::Portable { exe_path, .. } = flavor {
+        let target_exe = PathBuf::from(exe_path);
+        let exe_dir = target_exe
+            .parent()
+            .ok_or_else(|| "Không xác định được thư mục chứa tệp Portable".to_string())?;
+        let probe = exe_dir.join(format!(".mv_write_probe_{}.tmp", std::process::id()));
+        std::fs::write(&probe, b"ok").map_err(|e| {
+            format!(
+                "Thư mục chứa bản Portable ({}) hiện không có quyền ghi để tự nâng cấp: {e}",
+                exe_dir.display()
+            )
+        })?;
+        let _ = std::fs::remove_file(&probe);
+    }
     Ok(())
 }
 
@@ -541,64 +614,75 @@ mod tests {
         let fake_payload = b"MinViewer 0.3.0 Fake Binary Content";
         let hash = blake3::hash(fake_payload).to_hex().to_string();
         let size = fake_payload.len() as u64;
+        let url = "https://github.com/pqminh-4/MinViewer/releases/download/v0.3.0/setup.exe";
 
-        let sig = sign_artifact_descriptor(
-            &sk,
-            "0.3.0",
-            PLATFORM_WINDOWS_X64_SETUP,
-            size,
-            &hash,
-        );
-
-        let artifact = PlatformArtifact {
-            url: "https://github.com/minviewer/MinViewer/releases/download/v0.3.0/setup.exe".into(),
+        let base_ctx = ManifestSigningContext {
+            version: "0.3.0",
+            pub_date: "2026-11-29T00:00:00Z",
+            notes_vi: "Bản cập nhật bảo mật",
+            notes_en: "Security update",
+            mandatory: false,
+            platform_key: PLATFORM_WINDOWS_X64_SETUP,
+            download_url: url,
             size_bytes: size,
-            blake3: hash.clone(),
-            ed25519_sig: sig,
+            blake3_hex: &hash,
         };
 
+        let sig = sign_artifact_descriptor(&sk, &base_ctx);
+
         // 1. Hợp lệ hoàn toàn
-        verify_downloaded_artifact_with_key(
-            &pk_hex,
-            "0.3.0",
-            PLATFORM_WINDOWS_X64_SETUP,
-            &artifact,
-            size,
-            &hash,
-        )
-        .expect("valid signature must pass");
+        verify_downloaded_artifact_with_key(&pk_hex, &base_ctx, &sig, size, &hash)
+            .expect("valid v2 signature must pass");
 
-        // 2. Giả mạo phiên bản (tấn công replay/downgrade sang 0.4.0) -> phải bị chặn!
-        assert!(verify_downloaded_artifact_with_key(
-            &pk_hex,
-            "0.4.0",
-            PLATFORM_WINDOWS_X64_SETUP,
-            &artifact,
-            size,
-            &hash,
-        )
-        .is_err());
+        // 2. Giả mạo phiên bản -> phải bị chặn!
+        let bad_ver = ManifestSigningContext {
+            version: "0.4.0",
+            ..base_ctx
+        };
+        assert!(verify_downloaded_artifact_with_key(&pk_hex, &bad_ver, &sig, size, &hash).is_err());
 
-        // 3. Đánh tráo nền tảng (lấy gói Setup gắn vào khe Portable) -> phải bị chặn!
-        assert!(verify_downloaded_artifact_with_key(
-            &pk_hex,
-            "0.3.0",
-            PLATFORM_WINDOWS_X64_PORTABLE,
-            &artifact,
-            size,
-            &hash,
-        )
-        .is_err());
+        // 3. Đánh tráo nền tảng -> phải bị chặn!
+        let bad_plat = ManifestSigningContext {
+            platform_key: PLATFORM_WINDOWS_X64_PORTABLE,
+            ..base_ctx
+        };
+        assert!(
+            verify_downloaded_artifact_with_key(&pk_hex, &bad_plat, &sig, size, &hash).is_err()
+        );
 
-        // 4. Thay đổi 1 byte nội dung tải về -> phải bị chặn!
+        // 4. Đánh tráo URL tải về (tấn công SSRF / chuyển hướng máy chủ lạ) -> phải bị chặn!
+        let bad_url = ManifestSigningContext {
+            download_url: "https://evil.example.com/setup.exe",
+            ..base_ctx
+        };
+        assert!(verify_downloaded_artifact_with_key(&pk_hex, &bad_url, &sig, size, &hash).is_err());
+
+        // 5. Giả mạo cờ bắt buộc (mandatory: false -> true) hoặc ghi chú phát hành -> phải bị chặn!
+        let bad_mandatory = ManifestSigningContext {
+            mandatory: true,
+            ..base_ctx
+        };
+        assert!(
+            verify_downloaded_artifact_with_key(&pk_hex, &bad_mandatory, &sig, size, &hash)
+                .is_err()
+        );
+
+        let bad_notes = ManifestSigningContext {
+            notes_vi: "Nhấn vào đường dẫn lừa đảo tại đây",
+            ..base_ctx
+        };
+        assert!(
+            verify_downloaded_artifact_with_key(&pk_hex, &bad_notes, &sig, size, &hash).is_err()
+        );
+
+        // 6. Thay đổi 1 byte nội dung tải về -> phải bị chặn!
         let tampered_hash = blake3::hash(b"MinViewer 0.3.0 Fake Binary ContenX")
             .to_hex()
             .to_string();
         assert!(verify_downloaded_artifact_with_key(
             &pk_hex,
-            "0.3.0",
-            PLATFORM_WINDOWS_X64_SETUP,
-            &artifact,
+            &base_ctx,
+            &sig,
             size,
             &tampered_hash,
         )
@@ -646,12 +730,22 @@ mod tests {
         let bin_url = format!("http://127.0.0.1:{}/MinViewer_0.3.0_x64_Portable.exe", addr.port());
         let manifest_url = format!("http://127.0.0.1:{}/latest.json", addr.port());
 
+        let pub_date = "2026-11-29T00:00:00Z";
+        let notes_vi = "Bản cập nhật thử nghiệm";
+        let notes_en = "Test update";
         let sig = sign_artifact_descriptor(
             &sk,
-            "0.3.0",
-            PLATFORM_WINDOWS_X64_PORTABLE,
-            binary_payload.len() as u64,
-            &b3,
+            &ManifestSigningContext {
+                version: "0.3.0",
+                pub_date,
+                notes_vi,
+                notes_en,
+                mandatory: false,
+                platform_key: PLATFORM_WINDOWS_X64_PORTABLE,
+                download_url: &bin_url,
+                size_bytes: binary_payload.len() as u64,
+                blake3_hex: &b3,
+            },
         );
 
         let mut platforms = HashMap::new();
@@ -666,9 +760,9 @@ mod tests {
         );
         let manifest = ReleaseManifest {
             version: "0.3.0".into(),
-            pub_date: "2026-11-29T00:00:00Z".into(),
-            notes_vi: "Bản cập nhật thử nghiệm".into(),
-            notes_en: "Test update".into(),
+            pub_date: pub_date.into(),
+            notes_vi: notes_vi.into(),
+            notes_en: notes_en.into(),
             mandatory: false,
             platforms,
         };

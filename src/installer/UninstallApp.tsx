@@ -358,7 +358,9 @@ export const UninstallApp: React.FC<Props> = ({ boot }) => {
                   ? u.doneRepairTitle
                   : u.doneUninstallTitle}
               </h2>
-              <p className="text-xs text-mv-secondary">{u.doneUninstallSub}</p>
+              <p className="text-xs text-mv-secondary">
+                {doneAction === "repair" ? u.doneRepairSub : u.doneUninstallSub}
+              </p>
             </div>
 
             <div className="flex items-center justify-center gap-2.5 pt-1">
