@@ -3,10 +3,11 @@ pub mod manifest;
 
 pub use detector::{detect_install_flavor, InstallFlavor};
 pub use manifest::{
-    canonical_signing_payload, compute_manifest_metadata_hash, parse_signing_key_hex,
-    parse_verifying_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor,
-    verify_downloaded_artifact_with_key, ManifestSigningContext, PlatformArtifact,
-    ReleaseManifest, PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
+    canonical_signing_payload, canonical_signing_payload_v1, compute_manifest_metadata_hash,
+    parse_signing_key_hex, parse_verifying_key_hex, preverify_manifest_entry_signature,
+    sign_artifact_descriptor, sign_artifact_descriptor_dual, verify_downloaded_artifact_with_key,
+    ManifestSigningContext, PlatformArtifact, ReleaseManifest, PLATFORM_WINDOWS_X64_PORTABLE,
+    PLATFORM_WINDOWS_X64_SETUP,
 };
 
 use semver::Version;
@@ -38,6 +39,8 @@ pub struct UpdateAvailableInfo {
     pub size_bytes: u64,
     pub blake3: String,
     pub ed25519_sig: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_sig_v2: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +264,12 @@ pub async fn check_for_update_with_pubkey(
         size_bytes: artifact.size_bytes,
         blake3_hex: &artifact.blake3,
     };
-    preverify_manifest_entry_signature(pubkey_hex, &sig_ctx, &artifact.ed25519_sig)?;
+    preverify_manifest_entry_signature(
+        pubkey_hex,
+        &sig_ctx,
+        &artifact.ed25519_sig,
+        artifact.ed25519_sig_v2.as_deref(),
+    )?;
 
     Ok(Some(UpdateAvailableInfo {
         version: clean_remote_ver,
@@ -276,6 +284,7 @@ pub async fn check_for_update_with_pubkey(
         size_bytes: artifact.size_bytes,
         blake3: artifact.blake3.clone(),
         ed25519_sig: artifact.ed25519_sig.clone(),
+        ed25519_sig_v2: artifact.ed25519_sig_v2.clone(),
     }))
 }
 
@@ -315,7 +324,12 @@ where
         size_bytes: info.size_bytes,
         blake3_hex: &info.blake3,
     };
-    preverify_manifest_entry_signature(pubkey_hex, &sig_ctx, &info.ed25519_sig)?;
+    preverify_manifest_entry_signature(
+        pubkey_hex,
+        &sig_ctx,
+        &info.ed25519_sig,
+        info.ed25519_sig_v2.as_deref(),
+    )?;
 
     let staging_dir = updates_staging_dir();
     tokio::fs::create_dir_all(&staging_dir)
@@ -446,6 +460,7 @@ where
         pubkey_hex,
         &sig_ctx,
         &info.ed25519_sig,
+        info.ed25519_sig_v2.as_deref(),
         downloaded,
         &actual_blake3,
     ) {
@@ -628,52 +643,112 @@ mod tests {
             blake3_hex: &hash,
         };
 
-        let sig = sign_artifact_descriptor(&sk, &base_ctx);
+        let (sig_v1, sig_v2) = sign_artifact_descriptor_dual(&sk, &base_ctx);
 
-        // 1. Hợp lệ hoàn toàn
-        verify_downloaded_artifact_with_key(&pk_hex, &base_ctx, &sig, size, &hash)
-            .expect("valid v2 signature must pass");
+        // 0. Tương thích ngược 100% với bộ xác thực của MinViewer v0.2.0 (`MinViewer-Update-v1`)
+        let vk = parse_verifying_key_hex(&pk_hex).unwrap();
+        let v020_payload =
+            canonical_signing_payload_v1("0.3.0", PLATFORM_WINDOWS_X64_SETUP, size, &hash);
+        let v1_bytes: [u8; 64] = hex::decode(&sig_v1).unwrap().try_into().unwrap();
+        let v1_sig = ed25519_dalek::Signature::from_bytes(&v1_bytes);
+        vk.verify_strict(v020_payload.as_bytes(), &v1_sig)
+            .expect("v0.2.0 client must accept ed25519_sig (v1) seamlessly");
+
+        // 1. Hợp lệ hoàn toàn trên v0.2.1+
+        verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &base_ctx,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash,
+        )
+        .expect("valid dual v1+v2 signature must pass");
+
+        // 1b. Tấn công xóa trường ed25519_sig_v2 (downgrade stripping) -> phải bị chặn trên v0.2.1+!
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &base_ctx,
+            &sig_v1,
+            None,
+            size,
+            &hash,
+        )
+        .is_err());
 
         // 2. Giả mạo phiên bản -> phải bị chặn!
         let bad_ver = ManifestSigningContext {
             version: "0.4.0",
             ..base_ctx
         };
-        assert!(verify_downloaded_artifact_with_key(&pk_hex, &bad_ver, &sig, size, &hash).is_err());
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &bad_ver,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash
+        )
+        .is_err());
 
         // 3. Đánh tráo nền tảng -> phải bị chặn!
         let bad_plat = ManifestSigningContext {
             platform_key: PLATFORM_WINDOWS_X64_PORTABLE,
             ..base_ctx
         };
-        assert!(
-            verify_downloaded_artifact_with_key(&pk_hex, &bad_plat, &sig, size, &hash).is_err()
-        );
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &bad_plat,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash
+        )
+        .is_err());
 
         // 4. Đánh tráo URL tải về (tấn công SSRF / chuyển hướng máy chủ lạ) -> phải bị chặn!
         let bad_url = ManifestSigningContext {
             download_url: "https://evil.example.com/setup.exe",
             ..base_ctx
         };
-        assert!(verify_downloaded_artifact_with_key(&pk_hex, &bad_url, &sig, size, &hash).is_err());
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &bad_url,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash
+        )
+        .is_err());
 
         // 5. Giả mạo cờ bắt buộc (mandatory: false -> true) hoặc ghi chú phát hành -> phải bị chặn!
         let bad_mandatory = ManifestSigningContext {
             mandatory: true,
             ..base_ctx
         };
-        assert!(
-            verify_downloaded_artifact_with_key(&pk_hex, &bad_mandatory, &sig, size, &hash)
-                .is_err()
-        );
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &bad_mandatory,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash
+        )
+        .is_err());
 
         let bad_notes = ManifestSigningContext {
             notes_vi: "Nhấn vào đường dẫn lừa đảo tại đây",
             ..base_ctx
         };
-        assert!(
-            verify_downloaded_artifact_with_key(&pk_hex, &bad_notes, &sig, size, &hash).is_err()
-        );
+        assert!(verify_downloaded_artifact_with_key(
+            &pk_hex,
+            &bad_notes,
+            &sig_v1,
+            Some(&sig_v2),
+            size,
+            &hash
+        )
+        .is_err());
 
         // 6. Thay đổi 1 byte nội dung tải về -> phải bị chặn!
         let tampered_hash = blake3::hash(b"MinViewer 0.3.0 Fake Binary ContenX")
@@ -682,7 +757,8 @@ mod tests {
         assert!(verify_downloaded_artifact_with_key(
             &pk_hex,
             &base_ctx,
-            &sig,
+            &sig_v1,
+            Some(&sig_v2),
             size,
             &tampered_hash,
         )
@@ -733,7 +809,7 @@ mod tests {
         let pub_date = "2026-11-29T00:00:00Z";
         let notes_vi = "Bản cập nhật thử nghiệm";
         let notes_en = "Test update";
-        let sig = sign_artifact_descriptor(
+        let (sig_v1, sig_v2) = sign_artifact_descriptor_dual(
             &sk,
             &ManifestSigningContext {
                 version: "0.3.0",
@@ -755,7 +831,8 @@ mod tests {
                 url: bin_url,
                 size_bytes: binary_payload.len() as u64,
                 blake3: b3.clone(),
-                ed25519_sig: sig,
+                ed25519_sig: sig_v1,
+                ed25519_sig_v2: Some(sig_v2),
             },
         );
         let manifest = ReleaseManifest {

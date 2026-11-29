@@ -1,6 +1,6 @@
 use ed25519_dalek::SigningKey;
 use mv_updater::{
-    parse_signing_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor,
+    parse_signing_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor_dual,
     ManifestSigningContext, PlatformArtifact, ReleaseManifest, DEFAULT_GITHUB_REPO,
     PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
 };
@@ -228,8 +228,13 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         size_bytes: setup_size,
         blake3_hex: &setup_b3,
     };
-    let setup_sig = sign_artifact_descriptor(&sk, &setup_ctx);
-    preverify_manifest_entry_signature(&pk_hex, &setup_ctx, &setup_sig)?;
+    let (setup_sig_v1, setup_sig_v2) = sign_artifact_descriptor_dual(&sk, &setup_ctx);
+    preverify_manifest_entry_signature(
+        &pk_hex,
+        &setup_ctx,
+        &setup_sig_v1,
+        Some(&setup_sig_v2),
+    )?;
 
     let (port_size, port_b3) = compute_file_blake3_and_size(&portable_path)?;
     let port_ctx = ManifestSigningContext {
@@ -243,8 +248,8 @@ fn run_sign(args: &[String]) -> Result<(), String> {
         size_bytes: port_size,
         blake3_hex: &port_b3,
     };
-    let port_sig = sign_artifact_descriptor(&sk, &port_ctx);
-    preverify_manifest_entry_signature(&pk_hex, &port_ctx, &port_sig)?;
+    let (port_sig_v1, port_sig_v2) = sign_artifact_descriptor_dual(&sk, &port_ctx);
+    preverify_manifest_entry_signature(&pk_hex, &port_ctx, &port_sig_v1, Some(&port_sig_v2))?;
 
     let mut platforms = HashMap::new();
     platforms.insert(
@@ -253,7 +258,8 @@ fn run_sign(args: &[String]) -> Result<(), String> {
             url: setup_url,
             size_bytes: setup_size,
             blake3: setup_b3,
-            ed25519_sig: setup_sig,
+            ed25519_sig: setup_sig_v1,
+            ed25519_sig_v2: Some(setup_sig_v2),
         },
     );
     platforms.insert(
@@ -262,7 +268,8 @@ fn run_sign(args: &[String]) -> Result<(), String> {
             url: portable_url,
             size_bytes: port_size,
             blake3: port_b3,
-            ed25519_sig: port_sig,
+            ed25519_sig: port_sig_v1,
+            ed25519_sig_v2: Some(port_sig_v2),
         },
     );
 

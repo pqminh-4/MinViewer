@@ -61,10 +61,37 @@ jobs:
           "version=$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+      - name: Build frontend bundles (dist & dist-installer)
+        run: |
+          pnpm run build
+          pnpm run build:installer-ui
+
       - name: Run automated test suite
         run: cargo test --workspace
 
+      - name: Check if signed release assets are already published
+        id: check_rel
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $Raw = gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and ![string]::IsNullOrWhiteSpace($Raw)) {
+            $Parsed = $Raw | ConvertFrom-Json
+            if (@($Parsed.assets | Where-Object { $_.name -eq "latest.json" }).Count -gt 0) {
+              Write-Host "Release ${{ steps.meta.outputs.tag }} already contains signed latest.json; skipping duplicate CI build."
+              "skip_upload=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              exit 0
+            }
+          }
+          "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Build Setup, Portable & Ed25519-signed latest.json
+        if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
         env:
           MV_UPDATER_SIGNING_KEY: ${{ secrets.MV_UPDATER_SIGNING_KEY }}
@@ -78,6 +105,7 @@ jobs:
           pnpm run build:installer
 
       - name: Publish artifacts & latest.json to GitHub Releases
+        if: steps.check_rel.outputs.skip_upload != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}

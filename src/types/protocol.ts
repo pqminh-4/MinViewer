@@ -128,6 +128,7 @@ export interface UpdateAvailableInfo {
   size_bytes: number;
   blake3: string;
   ed25519_sig: string;
+  ed25519_sig_v2?: string | null;
 }
 
 export type UpdateProgressPhase = "downloading" | "verifying" | "applying";
