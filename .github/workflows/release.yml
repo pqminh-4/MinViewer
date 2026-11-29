@@ -1,0 +1,88 @@
+name: Build & Publish MinViewer Auto-Update Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      notes_vi:
+        description: "Ghi chú phát hành (Tiếng Việt)"
+        required: false
+        default: ""
+      notes_en:
+        description: "Release notes (English)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build, Sign (Ed25519) & Upload GitHub Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm & Node.js 22
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve & validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $Pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $Ver = $Pkg.version.Trim()
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ExpectedTag = "v$Ver"
+            if ("${{ github.ref_name }}" -ne $ExpectedTag) {
+              throw "Git tag '${{ github.ref_name }}' does not match package.json/Cargo.toml version '$ExpectedTag'!"
+            }
+          }
+          "version=$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run automated test suite
+        run: cargo test --workspace
+
+      - name: Build Setup, Portable & Ed25519-signed latest.json
+        shell: pwsh
+        env:
+          MV_UPDATER_SIGNING_KEY: ${{ secrets.MV_UPDATER_SIGNING_KEY }}
+          MV_GITHUB_REPO: ${{ github.repository }}
+          MV_RELEASE_NOTES_VI: ${{ inputs.notes_vi }}
+          MV_RELEASE_NOTES_EN: ${{ inputs.notes_en }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MV_UPDATER_SIGNING_KEY)) {
+            throw "Missing repository secret MV_UPDATER_SIGNING_KEY! Generate one locally via 'pnpm run updater:keygen' and add .keys/updater-signing.key to GitHub Actions Secrets."
+          }
+          pnpm run build:installer
+
+      - name: Publish artifacts & latest.json to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release/MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe
+            release/MinViewer_${{ steps.meta.outputs.version }}_x64_Portable.exe
+            release/latest.json
