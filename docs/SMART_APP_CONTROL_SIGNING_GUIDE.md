@@ -24,13 +24,16 @@ Khác với **SmartScreen** (cho phép bấm *More info → Run anyway* hoặc c
 - Không commit sẵn bất kỳ tệp `.exe` đóng gói kín nào vào Git.
 
 ### Bước 2.2 — Nộp đơn đăng ký dự án Open Source
-1. Truy cập `https://about.signpath.io/product/open-source` và nhấn **Apply now**.
+1. Truy cập trực tiếp biểu mẫu đăng ký: `https://signpath.org/apply` (điều khoản chi tiết tại `https://signpath.org/terms`).
 2. Điền thông tin dự án:
    - **Project Name**: `MinViewer`
-   - **Source Code Repository URL**: `https://github.com/pqminh-4/MinViewer`
-   - **License**: `MIT License`
-   - **Project Description**: *Open-source peer-to-peer remote desktop application for Windows built in Rust and Tauri v2 with end-to-end SPAKE2 + QUIC TLS 1.3 encryption.*
-3. Thời gian xét duyệt của SignPath Foundation thường từ **3–7 ngày làm việc**.
+   - **Repository URL**: `https://github.com/pqminh-4/MinViewer`
+   - **Homepage URL**: `https://github.com/pqminh-4/MinViewer`
+   - **Download URL**: `https://github.com/pqminh-4/MinViewer/releases`
+   - **Tagline**: `Open-source serverless P2P remote desktop tool for Windows built with Rust and Tauri v2.`
+   - **Description**: `MinViewer is an open-source peer-to-peer remote desktop application for Windows designed for secure remote support without central servers. It provides end-to-end encrypted screen sharing, input control, file transfer, clipboard sync, audio streaming, and a Windows service for UAC interaction.`
+   - **Build System**: `GitHub Actions`
+3. Xác nhận 2 ô điều khoản (Code of Conduct & xử lý dữ liệu cá nhân) và bấm gửi (biểu mẫu có tích hợp Google reCAPTCHA Enterprise nên cần thao tác trực tiếp trên trình duyệt). Thời gian xét duyệt thường từ **3–7 ngày làm việc**.
 
 ### Bước 2.3 — Cấu hình Project & 2 Artifact Configurations trên SignPath Portal
 Sau khi nhận email kích hoạt Organization trên `app.signpath.io`:

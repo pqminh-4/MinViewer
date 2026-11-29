@@ -49,3 +49,17 @@ Bộ cài hoàn chỉnh nằm tại `release\MinViewer_<version>_x64-setup.exe`,
    ```
    GitHub Actions (`.github/workflows/release.yml`) sẽ tự động kiểm thử, biên dịch sạch, ký số **Windows Authenticode 2 tầng** (qua SignPath Cloud HSM khi đã cấu hình `SIGNPATH_ORGANIZATION_ID` + `SIGNPATH_API_TOKEN`), ký `Ed25519 + BLAKE3` lên `latest.json`, kiểm định 6 tiêu chí bảo mật (`pnpm run verify:security`) và xuất bản lên GitHub Releases.
    - Xem hướng dẫn chi tiết xử lý **Windows 11 Smart App Control**, đăng ký chứng chỉ miễn phí **SignPath Foundation** và nộp mẫu **Microsoft WDSI** tại: [`docs/SMART_APP_CONTROL_SIGNING_GUIDE.md`](docs/SMART_APP_CONTROL_SIGNING_GUIDE.md).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Team roles
+- **Committers & Reviewers**: [@pqminh-4](https://github.com/pqminh-4)
+- **Approvers**: [@pqminh-4](https://github.com/pqminh-4)
+
+### Privacy policy
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+- MinViewer does not collect analytics, telemetry, or personal user data.
+- Peer-to-peer remote desktop connections (using encrypted QUIC/iroh, optional LAN discovery, optional BitTorrent Mainline DHT BEP-44 lookup, and STUN/relay fallback) and update checks against GitHub Releases (`https://github.com/pqminh-4/MinViewer/releases`) only transmit network traffic required for user-initiated functionality and can be configured or disabled in application settings.
