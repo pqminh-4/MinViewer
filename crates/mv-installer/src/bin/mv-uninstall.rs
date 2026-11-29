@@ -2,7 +2,10 @@
 
 use mv_installer::{
     elevated_worker::run_elevated_worker_from_file,
-    system_ops::{detect_existing_install, normalize_path_key},
+    system_ops::{
+        cleanup_stale_installer_temp_artifacts, detect_existing_install, normalize_path_key,
+        register_deferred_temp_delete,
+    },
     window_shell::{execute_uninstall_workflow, run_gui_window, show_native_error_box},
     AppMode,
 };
@@ -57,23 +60,12 @@ fn schedule_self_cleanup_if_in_temp() {
         return;
     };
     if is_path_inside_temp(&cur_exe) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let script = format!(
-                "ping 127.0.0.1 -n 2 > nul & del /f /q \"{}\"",
-                cur_exe.display()
-            );
-            let _ = Command::new("cmd")
-                .args(["/C", &script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
+        register_deferred_temp_delete(&cur_exe);
     }
 }
 
 fn main() {
+    cleanup_stale_installer_temp_artifacts();
     let args: Vec<String> = std::env::args().collect();
 
     // 1. Tiến trình con nâng quyền Administrator chạy ngầm

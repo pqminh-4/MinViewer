@@ -109,7 +109,58 @@ fn generate_ui_assets_rs(manifest_dir: &Path, out_dir: &Path) {
     fs::write(out_dir.join("ui_assets.rs"), code).expect("write ui_assets.rs");
 }
 
+fn parse_semver_tuple(ver: &str) -> (u16, u16, u16) {
+    let clean = ver.split('-').next().unwrap_or(ver);
+    let mut parts = clean.split('.').filter_map(|p| p.parse::<u16>().ok());
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(1);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn build_versioninfo_rc_block(
+    pkg_version: &str,
+    file_description: &str,
+    internal_name: &str,
+    original_filename: &str,
+) -> String {
+    let (major, minor, patch) = parse_semver_tuple(pkg_version);
+    let file_ver_str = format!("{major}.{minor}.{patch}.0");
+    format!(
+        r#"1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "MinViewer P2P\0"
+            VALUE "FileDescription", "{file_description}\0"
+            VALUE "FileVersion", "{file_ver_str}\0"
+            VALUE "InternalName", "{internal_name}\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 MinViewer Contributors (MIT License)\0"
+            VALUE "OriginalFilename", "{original_filename}\0"
+            VALUE "ProductName", "MinViewer\0"
+            VALUE "ProductVersion", "{pkg_version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    )
+}
+
 fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -124,6 +175,14 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
       </requestedPrivileges>
     </security>
   </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}" />
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}" />
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}" />
+    </application>
+  </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
@@ -145,9 +204,15 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
 
     if setup_ico.is_file() {
         let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+        let setup_ver_rc = build_versioninfo_rc_block(
+            &pkg_version,
+            "MinViewer Setup Installer",
+            "mv-setup",
+            "mv-setup.exe",
+        );
         let setup_rc = out_dir.join("mv_setup.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{setup_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n"
+            "#pragma code_page(65001)\n1 ICON \"{setup_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{setup_ver_rc}"
         );
         let mut f = File::create(&setup_rc).expect("create mv_setup.rc");
         f.write_all(rc_body.as_bytes()).expect("write mv_setup.rc");
@@ -158,9 +223,15 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
 
     if uninstall_ico.is_file() {
         let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+        let uninst_ver_rc = build_versioninfo_rc_block(
+            &pkg_version,
+            "MinViewer Maintenance & Uninstaller",
+            "mv-uninstall",
+            "mv-uninstall.exe",
+        );
         let uninst_rc = out_dir.join("mv_uninstall.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{uninst_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n"
+            "#pragma code_page(65001)\n1 ICON \"{uninst_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{uninst_ver_rc}"
         );
         let mut f = File::create(&uninst_rc).expect("create mv_uninstall.rc");
         f.write_all(rc_body.as_bytes())
@@ -201,6 +272,11 @@ fn main() {
     let uninst_path = env::var("MV_UNINSTALL_EXE_PATH")
         .map(PathBuf::from)
         .unwrap_or(default_uninst);
+
+    if embed_real {
+        println!("cargo:rerun-if-changed={}", main_path.display());
+        println!("cargo:rerun-if-changed={}", uninst_path.display());
+    }
 
     let main_zz = out_dir.join("minviewer.exe.zz");
     let uninst_zz = out_dir.join("mv-uninstall.exe.zz");

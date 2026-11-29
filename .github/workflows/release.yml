@@ -17,10 +17,11 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   release-windows:
-    name: Build, Sign (Ed25519) & Upload GitHub Release
+    name: Build, Sign (SignPath Authenticode + Ed25519) & Upload GitHub Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -46,9 +47,12 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Resolve & validate release version
+      - name: Resolve release metadata & SignPath status
         id: meta
         shell: pwsh
+        env:
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         run: |
           $Pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
           $Ver = $Pkg.version.Trim()
@@ -58,8 +62,15 @@ jobs:
               throw "Git tag '${{ github.ref_name }}' does not match package.json/Cargo.toml version '$ExpectedTag'!"
             }
           }
+          $HasSignPath = (![string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID)) -and (![string]::IsNullOrWhiteSpace($env:SIGNPATH_TOKEN))
           "version=$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "has_signpath=$($HasSignPath.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ($HasSignPath) {
+            Write-Host "SignPath Cloud HSM Authenticode signing is ENABLED (Org: $env:SIGNPATH_ORG_ID)." -ForegroundColor Green
+          } else {
+            Write-Warning "SignPath variables (SIGNPATH_ORGANIZATION_ID / SIGNPATH_API_TOKEN) are not set yet. Building without Authenticode HSM signature."
+          }
 
       - name: Build frontend bundles (dist & dist-installer)
         run: |
@@ -90,7 +101,97 @@ jobs:
           }
           "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Build Setup, Portable & Ed25519-signed latest.json
+      - name: "[Stage 1/3] Build inner binaries (minviewer.exe & mv-uninstall.exe)"
+        if: steps.check_rel.outputs.skip_upload != 'true'
+        shell: pwsh
+        env:
+          MV_UPDATER_SIGNING_KEY: ${{ secrets.MV_UPDATER_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MV_UPDATER_SIGNING_KEY)) {
+            throw "Missing repository secret MV_UPDATER_SIGNING_KEY! Generate one locally via 'pnpm run updater:keygen' and add .keys/updater-signing.key to GitHub Actions Secrets."
+          }
+          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildInner -SkipFrontendBuild
+
+      - name: Upload unsigned inner binaries for SignPath Pass 1
+        id: upload_inner
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-inner-binaries
+          path: |
+            target/release/minviewer.exe
+            target/release/mv-uninstall.exe
+          retention-days: 1
+
+      - name: "SignPath Pass 1: Authenticode-sign inner binaries (minviewer.exe & mv-uninstall.exe)"
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
+          organization-id: "${{ vars.SIGNPATH_ORGANIZATION_ID }}"
+          project-slug: "${{ vars.SIGNPATH_PROJECT_SLUG || 'minviewer' }}"
+          signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
+          artifact-configuration-slug: "inner-binaries"
+          github-artifact-id: "${{ steps.upload_inner.outputs.artifact-id }}"
+          wait-for-completion: true
+          output-artifact-directory: "${{ runner.temp }}/signed-inner"
+
+      - name: Restore signed inner binaries into target/release
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        shell: pwsh
+        run: |
+          $OutDir = "${{ runner.temp }}/signed-inner"
+          Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
+          }
+          foreach ($binName in @("minviewer.exe", "mv-uninstall.exe")) {
+            $found = Get-ChildItem -Path $OutDir -Recurse -Filter $binName | Select-Object -First 1
+            if ($null -eq $found) { throw "Signed $binName not found in SignPath output directory!" }
+            Copy-Item -Force $found.FullName "target/release/$binName"
+          }
+
+      - name: "[Stage 2/3] Build outer self-extracting Setup & Portable binaries"
+        if: steps.check_rel.outputs.skip_upload != 'true'
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildOuter -SkipFrontendBuild
+
+      - name: Upload unsigned Setup installer for SignPath Pass 2
+        id: upload_setup
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-setup-installer
+          path: release/MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe
+          retention-days: 1
+
+      - name: "SignPath Pass 2: Authenticode-sign outer Setup installer"
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
+          organization-id: "${{ vars.SIGNPATH_ORGANIZATION_ID }}"
+          project-slug: "${{ vars.SIGNPATH_PROJECT_SLUG || 'minviewer' }}"
+          signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
+          artifact-configuration-slug: "setup-installer"
+          github-artifact-id: "${{ steps.upload_setup.outputs.artifact-id }}"
+          wait-for-completion: true
+          output-artifact-directory: "${{ runner.temp }}/signed-setup"
+
+      - name: Restore signed Setup installer into release/
+        if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
+        shell: pwsh
+        run: |
+          $OutDir = "${{ runner.temp }}/signed-setup"
+          Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
+          }
+          $SetupName = "MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe"
+          $found = Get-ChildItem -Path $OutDir -Recurse -Filter $SetupName | Select-Object -First 1
+          if ($null -eq $found) { throw "Signed $SetupName not found in SignPath output directory!" }
+          Copy-Item -Force $found.FullName "release/$SetupName"
+
+      - name: "[Stage 3/3] Generate Ed25519 + BLAKE3 latest.json over final signed binaries"
         if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
         env:
@@ -99,10 +200,17 @@ jobs:
           MV_RELEASE_NOTES_VI: ${{ inputs.notes_vi }}
           MV_RELEASE_NOTES_EN: ${{ inputs.notes_en }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:MV_UPDATER_SIGNING_KEY)) {
-            throw "Missing repository secret MV_UPDATER_SIGNING_KEY! Generate one locally via 'pnpm run updater:keygen' and add .keys/updater-signing.key to GitHub Actions Secrets."
+          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage SignManifest
+
+      - name: Verify Smart App Control & Release Security Gate
+        if: steps.check_rel.outputs.skip_upload != 'true'
+        shell: pwsh
+        run: |
+          if ("${{ steps.meta.outputs.has_signpath }}" -eq "true") {
+            powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1 -StrictAuthenticode
+          } else {
+            powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1
           }
-          pnpm run build:installer
 
       - name: Publish artifacts & latest.json to GitHub Releases
         if: steps.check_rel.outputs.skip_upload != 'true'

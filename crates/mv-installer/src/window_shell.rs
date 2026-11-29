@@ -3,13 +3,14 @@ use crate::{
     elevated_worker::{run_spec_with_single_uac_if_needed, ElevatedTaskSpec},
     get_ui_asset,
     system_ops::{
-        cleanup_legacy_previewer_user_artifacts, cleanup_stale_minviewer_scope_artifacts,
-        collect_boot_info, configure_user_autostart, create_windows_shortcut, delete_reg_tree,
-        desktop_shortcut_path, has_hklm_uninstall_entry, inspect_existing_installation_for_upgrade,
-        is_current_process_elevated, pick_folder_dialog, query_disk_free_bytes,
-        start_menu_shortcut_path, terminate_running_app_processes, user_appdata_minviewer_dir,
-        wait_for_process_exit, write_personalized_settings_to_dir, write_uninstall_registry,
-        PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
+        cleanup_legacy_previewer_user_artifacts, cleanup_stale_installer_temp_artifacts,
+        cleanup_stale_minviewer_scope_artifacts, collect_boot_info, configure_user_autostart,
+        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path, has_hklm_uninstall_entry,
+        inspect_existing_installation_for_upgrade, is_current_process_elevated, pick_folder_dialog,
+        query_disk_free_bytes, register_deferred_temp_delete, start_menu_shortcut_path,
+        terminate_running_app_processes, user_appdata_minviewer_dir, wait_for_process_exit,
+        write_personalized_settings_to_dir, write_uninstall_registry, PRODUCT_REG_SUBKEY,
+        UNINSTALL_REG_SUBKEY,
     },
     webview_guard::ensure_webview2_runtime,
     AppMode, EmbeddedPayloads, ExecutionSummary, SetupPlanPayload, APP_BUNDLE_ID,
@@ -164,24 +165,8 @@ pub fn ensure_real_embedded_payloads(has_real: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn schedule_temp_dir_cleanup_on_exit(dir: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!(
-            "ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"",
-            dir.display()
-        );
-        let _ = Command::new("cmd")
-            .args(["/C", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = fs::remove_dir_all(dir);
-    }
+fn cleanup_temp_dir_on_exit(dir: &Path) {
+    register_deferred_temp_delete(dir);
 }
 
 /// Quy trình nâng cấp tự động không giao diện (`--auto-upgrade`), bảo toàn 100% cấu hình,
@@ -192,6 +177,7 @@ pub fn execute_auto_upgrade_headless(
     wait_pid: Option<u32>,
     relaunch: bool,
 ) -> Result<ExecutionSummary, String> {
+    cleanup_stale_installer_temp_artifacts();
     ensure_real_embedded_payloads(crate::HAS_EMBEDDED_RELEASE_PAYLOADS)?;
 
     if let Some(pid) = wait_pid {
@@ -599,6 +585,7 @@ pub fn run_gui_window(
     explicit_origin: Option<PathBuf>,
     payloads: Option<EmbeddedPayloads>,
 ) -> Result<(), String> {
+    cleanup_stale_installer_temp_artifacts();
     ensure_webview2_runtime()?;
 
     let boot = collect_boot_info(app_mode, explicit_origin.as_deref());
@@ -856,6 +843,8 @@ pub fn run_gui_window(
         .build(&window)
         .map_err(|e| format!("Không thể khởi tạo WebView bộ cài: {e}"))?;
 
+    let mut webview_opt = Some(webview);
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -863,12 +852,15 @@ pub fn run_gui_window(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                schedule_temp_dir_cleanup_on_exit(&wv2_cleanup_dir);
+                let _ = webview_opt.take();
+                cleanup_temp_dir_on_exit(&wv2_cleanup_dir);
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(ue) => match ue {
                 UserLoopEvent::EvalJs(js) => {
-                    let _ = webview.evaluate_script(&js);
+                    if let Some(wv) = webview_opt.as_ref() {
+                        let _ = wv.evaluate_script(&js);
+                    }
                 }
                 UserLoopEvent::DragWindow => {
                     let _ = window.drag_window();
@@ -877,7 +869,8 @@ pub fn run_gui_window(
                     window.set_minimized(true);
                 }
                 UserLoopEvent::CloseWindow => {
-                    schedule_temp_dir_cleanup_on_exit(&wv2_cleanup_dir);
+                    let _ = webview_opt.take();
+                    cleanup_temp_dir_on_exit(&wv2_cleanup_dir);
                     *control_flow = ControlFlow::Exit;
                 }
             },

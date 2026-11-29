@@ -971,6 +971,68 @@ pub fn apply_firewall_rules(enable: bool, exe_path: Option<&Path>) -> Result<(),
     Ok(())
 }
 
+/// Dọn dẹp an toàn các tệp tạm cũ của bộ cài (`%TEMP%\MinViewer-Installer-WV2\*` và `%TEMP%\MinViewer-Maint-*.exe`)
+/// bằng Rust `std::fs` thuần mà KHÔNG gọi tiến trình ẩn `cmd.exe /C ping ... & del` (tránh false-positive trên Microsoft ISG / Smart App Control).
+pub fn cleanup_stale_installer_temp_artifacts() {
+    let temp_root = std::env::temp_dir();
+    let my_pid_str = std::process::id().to_string();
+
+    let wv2_root = temp_root.join("MinViewer-Installer-WV2");
+    if let Ok(entries) = fs::read_dir(&wv2_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if !name.ends_with(&format!("-{my_pid_str}")) && p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+        let _ = fs::remove_dir(&wv2_root);
+    }
+
+    if let Ok(entries) = fs::read_dir(&temp_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let is_maint = name.starts_with("MinViewer-Maint-") && name.ends_with(".exe");
+                let is_me = name == format!("MinViewer-Maint-{my_pid_str}.exe");
+                if is_maint && !is_me {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Thử xóa trực tiếp tệp/thư mục tạm bằng `std::fs`, và nếu còn khóa handle (ví dụ tệp `.exe` đang chạy ở `%TEMP%`)
+/// thì đăng ký dọn qua Win32 API chuẩn `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` (nếu tiến trình có quyền Admin).
+pub fn register_deferred_temp_delete(target: &Path) {
+    if target.is_dir() {
+        if fs::remove_dir_all(target).is_ok() {
+            return;
+        }
+    } else if target.is_file() && fs::remove_file(target).is_ok() {
+        return;
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::{
+            core::PCWSTR,
+            Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT},
+        };
+        let wtarget = to_wide_nul(&target.to_string_lossy());
+        let _ = MoveFileExW(
+            PCWSTR(wtarget.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        );
+    }
+}
+
 #[cfg(windows)]
 pub fn pick_folder_dialog(initial_dir: &str) -> Option<PathBuf> {
     use windows::{

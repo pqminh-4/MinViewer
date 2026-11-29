@@ -172,10 +172,12 @@ pub fn cleanup_updater_artifacts_on_startup() {
         }
     }
 
+    let temp_root = std::env::temp_dir();
+    let stale_threshold = Duration::from_secs(2 * 3600);
+    let now = SystemTime::now();
+
     let staging = updates_staging_dir();
     if staging.is_dir() {
-        let now = SystemTime::now();
-        let stale_threshold = Duration::from_secs(2 * 3600);
         if let Ok(entries) = std::fs::read_dir(&staging) {
             for entry in entries.flatten() {
                 let is_stale = entry
@@ -188,6 +190,37 @@ pub fn cleanup_updater_artifacts_on_startup() {
                 if is_stale {
                     let _ = std::fs::remove_file(entry.path());
                 }
+            }
+        }
+    }
+
+    // Dọn dẹp nhẹ các tệp tạm cũ của bộ cài / trình gỡ cài đặt trong `%TEMP%` bằng `std::fs` thuần
+    let wv2_temp = temp_root.join("MinViewer-Installer-WV2");
+    if let Ok(entries) = std::fs::read_dir(&wv2_temp) {
+        for entry in entries.flatten() {
+            let is_stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= Duration::from_secs(3600))
+                .unwrap_or(false);
+            if is_stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&wv2_temp);
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&temp_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("MinViewer-Maint-") && n.ends_with(".exe"))
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }

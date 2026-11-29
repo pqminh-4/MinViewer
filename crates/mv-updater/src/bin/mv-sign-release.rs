@@ -1,8 +1,9 @@
 use ed25519_dalek::SigningKey;
 use mv_updater::{
     parse_signing_key_hex, preverify_manifest_entry_signature, sign_artifact_descriptor_dual,
-    ManifestSigningContext, PlatformArtifact, ReleaseManifest, DEFAULT_GITHUB_REPO,
-    PLATFORM_WINDOWS_X64_PORTABLE, PLATFORM_WINDOWS_X64_SETUP,
+    verify_downloaded_artifact_with_key, ManifestSigningContext, PlatformArtifact, ReleaseManifest,
+    DEFAULT_GITHUB_REPO, PINNED_UPDATER_PUBKEY_HEX, PLATFORM_WINDOWS_X64_PORTABLE,
+    PLATFORM_WINDOWS_X64_SETUP,
 };
 use rand::RngCore;
 use std::collections::HashMap;
@@ -297,6 +298,69 @@ fn run_sign(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_verify(args: &[String]) -> Result<(), String> {
+    let manifest_path = PathBuf::from(
+        get_arg_value(args, "--manifest").unwrap_or_else(|| "release/latest.json".to_string()),
+    );
+    let setup_path = PathBuf::from(
+        get_arg_value(args, "--setup").ok_or_else(|| "Thiếu tham số --setup <file>".to_string())?,
+    );
+    let portable_path = PathBuf::from(
+        get_arg_value(args, "--portable")
+            .ok_or_else(|| "Thiếu tham số --portable <file>".to_string())?,
+    );
+    let pubkey_hex = if let Some(pub_file) = get_arg_value(args, "--pubkey-file") {
+        fs::read_to_string(pub_file)
+            .map_err(|e| format!("Không đọc được tệp khóa công khai: {e}"))?
+    } else {
+        PINNED_UPDATER_PUBKEY_HEX.to_string()
+    };
+
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Không đọc được {}: {e}", manifest_path.display()))?;
+    let manifest: ReleaseManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Định dạng JSON của {} không hợp lệ: {e}", manifest_path.display()))?;
+
+    let clean_ver = manifest.version.trim().trim_start_matches(['v', 'V']);
+
+    for (plat_key, disk_path) in [
+        (PLATFORM_WINDOWS_X64_SETUP, &setup_path),
+        (PLATFORM_WINDOWS_X64_PORTABLE, &portable_path),
+    ] {
+        let entry = manifest
+            .platforms
+            .get(plat_key)
+            .ok_or_else(|| format!("Manifest thiếu mục nền tảng '{plat_key}'"))?;
+        let (actual_size, actual_b3) = compute_file_blake3_and_size(disk_path)?;
+        let ctx = ManifestSigningContext {
+            version: clean_ver,
+            pub_date: &manifest.pub_date,
+            notes_vi: &manifest.notes_vi,
+            notes_en: &manifest.notes_en,
+            mandatory: manifest.mandatory,
+            platform_key: plat_key,
+            download_url: &entry.url,
+            size_bytes: entry.size_bytes,
+            blake3_hex: &entry.blake3,
+        };
+        verify_downloaded_artifact_with_key(
+            pubkey_hex.trim(),
+            &ctx,
+            &entry.ed25519_sig,
+            entry.ed25519_sig_v2.as_deref(),
+            actual_size,
+            &actual_b3,
+        )?;
+    }
+
+    println!(
+        "OK v{clean_ver} (Setup={} B, Portable={} B, Ed25519+BLAKE3 khớp 100%)",
+        manifest.platforms[PLATFORM_WINDOWS_X64_SETUP].size_bytes,
+        manifest.platforms[PLATFORM_WINDOWS_X64_PORTABLE].size_bytes
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let subcmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -304,8 +368,9 @@ fn main() {
         "keygen" => run_keygen(&args[2..]),
         "sync-pubkey" => run_sync_pubkey(&args[2..]),
         "sign" => run_sign(&args[2..]),
+        "verify" => run_verify(&args[2..]),
         _ => Err(
-            "Cách dùng:\n  mv-sign-release keygen [--out-secret .keys/updater-signing.key] [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sync-pubkey [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sign --version <x.y.z> --setup <file> --portable <file> [--repo owner/repo] [--base-url url] [--out release/latest.json]"
+            "Cách dùng:\n  mv-sign-release keygen [--out-secret .keys/updater-signing.key] [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sync-pubkey [--out-pub crates/mv-updater/updater_pubkey.txt]\n  mv-sign-release sign --version <x.y.z> --setup <file> --portable <file> [--repo owner/repo] [--base-url url] [--out release/latest.json]\n  mv-sign-release verify --manifest <latest.json> --setup <file> --portable <file> [--pubkey-file path]"
                 .to_string(),
         ),
     };
