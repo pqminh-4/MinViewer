@@ -31,7 +31,7 @@ export function formatPartnerIdDisplay(raw: string): string {
 }
 
 const DEMO_SNAPSHOT: NodeStatusSnapshot = {
-  app_version: "0.2.1",
+  app_version: "0.3.0",
   install_flavor: "Installed",
   partner_id: "842915307",
   formatted_partner_id: "842 915 307",
@@ -62,18 +62,20 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
     },
     preferred_codec: "DirtyTilesJpeg",
     theme: "dark",
+    backdrop_material: "acrylic",
     auto_check_updates: true,
     skipped_update_version: null,
     update_manifest_url: null,
     saved_peers: [],
     audit_logs: [],
   },
+  active_backdrop: "fallback",
   active_host_sessions: [],
   active_viewer_sessions_count: 0,
 };
 
 const DEMO_UPDATER: UpdaterUiSnapshot = {
-  current_version: "0.2.1",
+  current_version: "0.3.0",
   install_flavor: "Installed",
   checking: false,
   downloading: false,

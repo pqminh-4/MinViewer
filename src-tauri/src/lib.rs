@@ -2,6 +2,7 @@ pub mod config;
 pub mod session_host;
 pub mod session_viewer;
 pub mod updater_service;
+pub mod window_effects;
 
 use config::{
     decrypt_unattended_material_dpapi, encrypt_unattended_material_dpapi, identity_key_file_path,
@@ -59,6 +60,7 @@ pub struct NodeStatusSnapshot {
     pub service_state: SystemServiceState,
     pub diagnostics: Option<NetworkDiagnostics>,
     pub settings: AppSettings,
+    pub active_backdrop: String,
     pub active_host_sessions: Vec<IncomingHostSessionInfo>,
     pub active_viewer_sessions_count: usize,
 }
@@ -74,6 +76,7 @@ pub struct DirectoryListingDto {
 pub struct AppSharedState {
     pub os_version: String,
     pub settings: Arc<RwLock<AppSettings>>,
+    pub active_backdrop: Arc<RwLock<String>>,
     pub encrypted_unattended_b64: Arc<RwLock<String>>,
     pub session_password: Arc<RwLock<String>>,
     pub session_material: Arc<RwLock<Option<DerivedPasswordMaterial>>>,
@@ -94,6 +97,7 @@ impl AppSharedState {
         Self {
             os_version: detect_os_version_string(),
             settings: Arc::new(RwLock::new(cfg)),
+            active_backdrop: Arc::new(RwLock::new("fallback".into())),
             encrypted_unattended_b64: Arc::new(RwLock::new(enc_b64)),
             session_password: Arc::new(RwLock::new(generate_session_password())),
             session_material: Arc::new(RwLock::new(None)),
@@ -341,6 +345,7 @@ async fn get_node_snapshot(
         service_state: query_system_service_state(),
         diagnostics: state.diagnostics.read().clone(),
         settings: state.settings.read().clone(),
+        active_backdrop: state.active_backdrop.read().clone(),
         active_host_sessions,
         active_viewer_sessions_count,
     })
@@ -477,7 +482,10 @@ async fn update_app_settings(
         _ => None,
     };
 
-    let (restart_net, hostname_changed, republish_dht) = {
+    new_settings.backdrop_material =
+        window_effects::normalize_backdrop_material(&new_settings.backdrop_material).to_string();
+
+    let (restart_net, hostname_changed, republish_dht, appearance_changed) = {
         let enc = state.encrypted_unattended_b64.read().clone();
         let has_pw = !enc.is_empty();
         new_settings.has_unattended_password = has_pw;
@@ -490,14 +498,29 @@ async fn update_app_settings(
             || cfg.enable_lan_discovery != new_settings.enable_lan_discovery;
         let hostname_changed = cfg.device_name != new_settings.device_name;
         let unattended_toggled = cfg.unattended_enabled != new_settings.unattended_enabled;
+        let appearance_changed =
+            cfg.theme != new_settings.theme || cfg.backdrop_material != new_settings.backdrop_material;
         *cfg = new_settings.clone();
         save_settings_with_secret(&cfg, &enc);
         (
             restart_net,
             hostname_changed,
             hostname_changed || unattended_toggled,
+            appearance_changed,
         )
     };
+
+    if appearance_changed {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let applied = window_effects::apply_native_backdrop(
+                &main_win,
+                &new_settings.theme,
+                &new_settings.backdrop_material,
+            );
+            *state.active_backdrop.write() = applied.clone();
+            let _ = app.emit("window:backdrop-changed", &applied);
+        }
+    }
 
     let _ = app.emit("settings:updated", &new_settings);
 
@@ -971,6 +994,15 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = state_for_setup.clone();
+            if let Some(main_win) = app.get_webview_window("main") {
+                let (theme, material) = {
+                    let s = st.settings.read();
+                    (s.theme.clone(), s.backdrop_material.clone())
+                };
+                let applied = window_effects::apply_native_backdrop(&main_win, &theme, &material);
+                *st.active_backdrop.write() = applied.clone();
+                let _ = handle.emit("window:backdrop-changed", &applied);
+            }
             spawn_background_update_checker(handle.clone(), st.clone());
             tauri::async_runtime::spawn(async move {
                 start_or_restart_p2p_engine(handle, st).await;

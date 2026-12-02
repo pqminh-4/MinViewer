@@ -88,6 +88,7 @@ export type HostEvent =
 declare global {
   interface Window {
     __MV_INSTALLER_BOOT__?: BootEnvironmentInfo;
+    __MV_INSTALLER_BACKDROP__?: string;
     __mvDispatch?: (ev: HostEvent) => void;
     ipc?: {
       postMessage: (msg: string) => void;
@@ -118,7 +119,7 @@ export function getBootInfo(): BootEnvironmentInfo {
   const modeParam = params.get("mode") === "uninstall" ? "uninstall" : "setup";
   return {
     appMode: modeParam,
-    version: "0.2.1",
+    version: "0.3.0",
     defaultDeviceName: "DESKTOP-MINVIEWER",
     osVersion: "Windows 11 (24H2)",
     osLang: "vi",
@@ -140,12 +141,20 @@ export function getBootInfo(): BootEnvironmentInfo {
   };
 }
 
+export function getNativeBackdrop(): string {
+  return window.__MV_INSTALLER_BACKDROP__ || "fallback";
+}
+
 export const installerBridge = {
   subscribe(fn: Listener): () => void {
     listeners.add(fn);
     return () => {
       listeners.delete(fn);
     };
+  },
+
+  setTheme(dark: boolean) {
+    sendIpc({ type: "setTheme", dark });
   },
 
   dragWindow() {

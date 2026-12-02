@@ -1,6 +1,7 @@
 export type SessionMode = "RemoteControl" | "ViewOnly" | "FileTransferOnly";
 export type QualityPreset = "Speed" | "Balanced" | "UltraSharp";
 export type VideoCodec = "H264AnnexB" | "DirtyTilesJpeg" | "DirtyTilesLz4";
+export type BackdropMaterial = "acrylic" | "mica_alt" | "mica" | "solid";
 
 export type NatTopology =
   | "OpenDirect"
@@ -81,6 +82,7 @@ export interface AppSettings {
   permissions: HostPermissions;
   preferred_codec: VideoCodec;
   theme: string;
+  backdrop_material?: BackdropMaterial;
   language?: string;
   auto_check_updates: boolean;
   skipped_update_version: string | null;
@@ -111,6 +113,7 @@ export interface NodeStatusSnapshot {
   service_state: SystemServiceState;
   diagnostics: NetworkDiagnostics | null;
   settings: AppSettings;
+  active_backdrop?: string;
   active_host_sessions: IncomingHostSessionInfo[];
   active_viewer_sessions_count: number;
 }

@@ -34,6 +34,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_backdrop_material() -> String {
+    "acrylic".into()
+}
+
 /// Cấu hình giao diện & vận hành gửi qua lại giữa Backend và Frontend (KHÔNG chứa mật khẩu văn bản thuần!)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -46,6 +50,8 @@ pub struct AppSettings {
     pub permissions: HostPermissions,
     pub preferred_codec: VideoCodec,
     pub theme: String,
+    #[serde(default = "default_backdrop_material")]
+    pub backdrop_material: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
@@ -70,6 +76,8 @@ struct PersistedSettingsDisk {
     pub permissions: HostPermissions,
     pub preferred_codec: VideoCodec,
     pub theme: String,
+    #[serde(default = "default_backdrop_material")]
+    pub backdrop_material: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
@@ -96,6 +104,7 @@ impl Default for AppSettings {
             permissions: HostPermissions::default(),
             preferred_codec: VideoCodec::DirtyTilesJpeg,
             theme: "dark".into(),
+            backdrop_material: default_backdrop_material(),
             language: default_language(),
             auto_check_updates: true,
             skipped_update_version: None,
@@ -239,6 +248,7 @@ pub fn load_settings_with_secret() -> (AppSettings, String) {
                 permissions: disk.permissions,
                 preferred_codec: disk.preferred_codec,
                 theme: disk.theme,
+                backdrop_material: disk.backdrop_material,
                 language: disk.language,
                 auto_check_updates: disk.auto_check_updates,
                 skipped_update_version: disk.skipped_update_version,
@@ -262,6 +272,7 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
         permissions: cfg.permissions,
         preferred_codec: cfg.preferred_codec,
         theme: cfg.theme.clone(),
+        backdrop_material: cfg.backdrop_material.clone(),
         language: cfg.language.clone(),
         auto_check_updates: cfg.auto_check_updates,
         skipped_update_version: cfg.skipped_update_version.clone(),
@@ -342,6 +353,7 @@ mod tests {
         let parsed: PersistedSettingsDisk = serde_json::from_str(legacy_json).expect("parse legacy");
         assert_eq!(parsed.language, "vi");
         assert_eq!(parsed.theme, "light");
+        assert_eq!(parsed.backdrop_material, "acrylic");
         assert!(parsed.auto_check_updates);
         assert!(parsed.skipped_update_version.is_none());
     }

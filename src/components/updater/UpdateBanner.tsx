@@ -1,6 +1,7 @@
 import React from "react";
 import { ArrowUpCircle, ShieldCheck, X } from "lucide-react";
 import type { UpdateAvailableInfo } from "../../types/protocol";
+import { AuroraCard } from "../ui/Primitives";
 
 export function formatFileSizeMb(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 MB";
@@ -25,9 +26,12 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   const isPortable = update.install_flavor === "Portable";
 
   return (
-    <div className="rounded-xl border border-mv-emerald-border bg-mv-emerald-soft/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <AuroraCard
+      tone="emerald"
+      className="rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+    >
       <div className="flex items-center gap-2.5 min-w-0">
-        <div className="w-7 h-7 rounded-lg bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0">
+        <div className="w-8 h-8 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0">
           <ArrowUpCircle className="w-4 h-4 text-mv-emerald-fg" />
         </div>
         <div className="min-w-0">
@@ -36,11 +40,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
               Phiên bản mới MinViewer v{update.version} đã sẵn sàng!
             </span>
             {update.mandatory && (
-              <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
+              <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
                 Bản cập nhật bắt buộc
               </span>
             )}
-            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-mv-panel border border-mv-subtle text-mv-secondary">
+            <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded-full bg-mv-recessed border border-mv-subtle text-mv-secondary">
               {formatFileSizeMb(update.size_bytes)} •{" "}
               {isPortable ? "Portable tự động" : "Setup tự động"}
             </span>
@@ -61,7 +65,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         <button
           type="button"
           onClick={onOpenModal}
-          className="px-3 py-1.5 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-xs font-semibold text-white transition-colors cursor-pointer"
+          className="px-3.5 py-1.5 rounded-xl mv-btn-aurora text-xs font-semibold cursor-pointer"
         >
           {downloading ? "Xem tiến trình" : "Xem & Cập nhật"}
         </button>
@@ -76,6 +80,6 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           </button>
         )}
       </div>
-    </div>
+    </AuroraCard>
   );
 };

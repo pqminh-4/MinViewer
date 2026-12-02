@@ -605,9 +605,12 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       } ${viewOnly ? "cursor-default" : "cursor-none"}`}
     >
       {!hasFirstFrame && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-slate-950/90 backdrop-blur-sm">
-          <div className="w-10 h-10 rounded-full border-2 border-indigo-500/30 border-t-indigo-400 animate-spin" />
-          <p className="text-sm text-slate-300 font-medium">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3.5 bg-[#05070D]/90 backdrop-blur-xl">
+          <div className="relative w-12 h-12 flex items-center justify-center">
+            <div className="absolute inset-0 rounded-full border-2 border-indigo-500/20 border-t-indigo-400 border-r-sky-400 animate-spin" />
+            <div className="w-6 h-6 rounded-full bg-indigo-500/20 blur-sm animate-pulse" />
+          </div>
+          <p className="text-xs text-slate-300 font-medium tracking-wide">
             Đang đồng bộ khung hình trực tiếp P2P mã hóa đầu-cuối...
           </p>
         </div>

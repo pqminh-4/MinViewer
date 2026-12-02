@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { motion } from "motion/react";
 import {
   Activity,
   ArrowRight,
@@ -10,22 +11,33 @@ import {
   FolderSync,
   KeyRound,
   Laptop,
+  Layers,
   Lock,
+  Moon,
   RefreshCw,
   Shield,
   ShieldCheck,
+  Sparkles,
   Star,
+  Sun,
   Trash2,
   Wifi,
 } from "lucide-react";
 import { formatPartnerIdDisplay, mvApi } from "../../lib/tauriBridge";
 import type {
   AppSettings,
+  BackdropMaterial,
   NodeStatusSnapshot,
   SessionMode,
   UpdaterUiSnapshot,
 } from "../../types/protocol";
-import { SegmentedControl, ToggleSwitch } from "../ui/Primitives";
+import {
+  AuroraCard,
+  MV_SPRING_SNAPPY,
+  SegmentedControl,
+  StatusDot,
+  ToggleSwitch,
+} from "../ui/Primitives";
 
 interface ContactsTabProps {
   snapshot: NodeStatusSnapshot | null;
@@ -68,8 +80,8 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
       </div>
 
       {visiblePeers.length === 0 ? (
-        <div className="rounded-xl border border-mv-subtle bg-mv-panel p-10 text-center">
-          <div className="w-10 h-10 rounded-lg bg-mv-elevated border border-mv-subtle flex items-center justify-center mx-auto mb-2.5 text-mv-muted">
+        <AuroraCard className="rounded-2xl p-10 text-center">
+          <div className="w-11 h-11 rounded-xl bg-mv-elevated border border-mv-subtle flex items-center justify-center mx-auto mb-3 text-mv-accent-fg shadow-[inset_0_1px_0_var(--mv-specular-top)]">
             <BookUser className="w-5 h-5" />
           </div>
           <div className="text-xs font-semibold text-mv-fg">
@@ -80,16 +92,16 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <p className="text-xs text-mv-secondary mt-1 max-w-md mx-auto">
             Khi bạn kết nối thành công tới một máy đối tác, định danh Partner ID 9 số sẽ tự động lưu tại đây.
           </p>
-        </div>
+        </AuroraCard>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {visiblePeers.map((peer) => (
-            <div
+            <AuroraCard
               key={peer.partner_id}
-              className="rounded-xl border border-mv-subtle bg-mv-panel hover:border-mv-strong p-3.5 flex items-center justify-between gap-3 transition-colors"
+              className="rounded-2xl p-3.5 flex items-center justify-between gap-3"
             >
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
                   <Laptop className="w-4 h-4 text-mv-accent-fg" />
                 </div>
                 <div className="min-w-0">
@@ -138,13 +150,13 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                 <button
                   type="button"
                   onClick={() => onQuickConnect(peer.partner_id)}
-                  className="ml-1 px-3 py-1.5 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-xs font-semibold text-white flex items-center gap-1 transition-colors cursor-pointer"
+                  className="ml-1 px-3 py-1.5 rounded-xl mv-btn-aurora text-xs font-semibold flex items-center gap-1 cursor-pointer"
                 >
                   <span>Kết nối</span>
                   <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
-            </div>
+            </AuroraCard>
           ))}
         </div>
       )}
@@ -179,10 +191,10 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
 
   return (
     <div className="max-w-xl mx-auto">
-      <div className="rounded-xl border border-mv-subtle bg-mv-panel p-5 space-y-4">
+      <AuroraCard tone="emerald" className="rounded-2xl p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
               <FolderSync className="w-4.5 h-4.5 text-mv-emerald-fg" />
             </div>
             <div>
@@ -194,7 +206,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
               </p>
             </div>
           </div>
-          <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg shrink-0">
+          <span className="font-mono text-[10px] font-semibold px-2.5 py-0.5 rounded-full bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg shrink-0">
             BLAKE3 Resume
           </span>
         </div>
@@ -224,7 +236,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
                 onChangeTargetId(formatPartnerIdDisplay(e.target.value))
               }
               placeholder="842 915 307"
-              className="w-full px-3.5 py-2.5 rounded-lg border border-mv-strong bg-mv-input text-lg font-bold tracking-wider font-mono tabular-nums text-mv-fg focus:outline-none focus:border-mv-accent transition-colors"
+              className="w-full px-3.5 py-2.5 rounded-xl mv-input-glass text-lg font-bold tracking-wider font-mono tabular-nums text-mv-fg"
             />
           </div>
 
@@ -243,7 +255,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
                 value={targetPassword}
                 onChange={(e) => onChangePassword(e.target.value)}
                 placeholder="Nhập mật khẩu phiên hoặc mật khẩu cố định"
-                className="w-full pl-10 pr-9 py-2.5 rounded-lg border border-mv-strong bg-mv-input text-xs font-mono text-mv-fg focus:outline-none focus:border-mv-accent transition-colors"
+                className="w-full pl-10 pr-9 py-2.5 rounded-xl mv-input-glass text-xs font-mono text-mv-fg"
               />
               <button
                 type="button"
@@ -262,7 +274,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
         </div>
 
         {connectError && (
-          <div className="px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-xs text-mv-danger-fg">
+          <div className="px-3 py-2 rounded-xl bg-mv-danger-soft border border-mv-danger-border text-xs text-mv-danger-fg">
             {connectError}
           </div>
         )}
@@ -271,7 +283,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
           type="button"
           disabled={connecting}
           onClick={onSubmitFileTransfer}
-          className="w-full py-2.5 rounded-lg bg-mv-accent hover:bg-mv-accent-hover disabled:opacity-50 text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          className="w-full py-2.5 rounded-xl mv-btn-aurora disabled:opacity-50 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
         >
           {connecting ? (
             <>
@@ -293,7 +305,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
           </span>
           <span className="font-mono">QUIC Stream</span>
         </div>
-      </div>
+      </AuroraCard>
     </div>
   );
 };
@@ -314,13 +326,13 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
             Ghi nhận đầy đủ thời gian, chiều kết nối và mã vân tay xác thực SPAKE2 / TLS 1.3 của mọi phiên
           </p>
         </div>
-        <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-mv-panel border border-mv-subtle text-mv-secondary">
+        <span className="font-mono text-[11px] px-3 py-1 rounded-full bg-mv-elevated border border-mv-subtle text-mv-secondary shadow-[inset_0_1px_0_var(--mv-specular-top)]">
           Tổng: {logs.length} bản ghi
         </span>
       </div>
 
-      <div className="rounded-xl border border-mv-subtle bg-mv-panel overflow-hidden">
-        <div className="px-4 py-2.5 bg-mv-elevated border-b border-mv-subtle grid grid-cols-12 gap-3 text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+      <AuroraCard spotlight={false} className="rounded-2xl overflow-hidden">
+        <div className="px-4 py-2.5 bg-mv-elevated/80 border-b border-mv-subtle grid grid-cols-12 gap-3 text-[10px] font-bold uppercase tracking-wider text-mv-muted">
           <div className="col-span-2">Chiều phiên</div>
           <div className="col-span-4">Thiết bị đối tác</div>
           <div className="col-span-4">Chi tiết xác thực E2EE</div>
@@ -339,11 +351,11 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
               return (
                 <div
                   key={log.id}
-                  className="px-4 py-2.5 grid grid-cols-12 gap-3 items-center text-xs hover:bg-mv-hover/40 transition-colors"
+                  className="px-4 py-2.5 grid grid-cols-12 gap-3 items-center text-xs hover:bg-mv-hover/60 transition-colors"
                 >
                   <div className="col-span-2">
                     <span
-                      className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                      className={`inline-flex px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
                         isUpdate
                           ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
                           : incoming
@@ -377,13 +389,14 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
             })}
           </div>
         )}
-      </div>
+      </AuroraCard>
     </div>
   );
 };
 
 interface SystemSettingsTabProps {
   snapshot: NodeStatusSnapshot;
+  activeBackdrop: string;
   updater: UpdaterUiSnapshot | null;
   updateFeedbackMsg: string | null;
   onManualCheckUpdate: () => void;
@@ -405,8 +418,47 @@ interface SystemSettingsTabProps {
   onManageService: (install: boolean) => void;
 }
 
+const BACKDROP_OPTIONS: Array<{
+  id: BackdropMaterial;
+  title: string;
+  badge: string;
+  desc: string;
+  swatch: string;
+}> = [
+  {
+    id: "acrylic",
+    title: "Acrylic Glass",
+    badge: "Raycast",
+    desc: "Kính mờ xuyên thấu nền cửa sổ trực tiếp (Win 11)",
+    swatch:
+      "from-indigo-500/45 via-sky-400/30 to-violet-500/40 backdrop-blur-md",
+  },
+  {
+    id: "mica_alt",
+    title: "Mica Alt",
+    badge: "Linear",
+    desc: "Kính phủ tông màu hình nền sâu, dịu mắt dài lâu",
+    swatch: "from-slate-600/50 via-indigo-500/35 to-slate-900/70",
+  },
+  {
+    id: "mica",
+    title: "Mica Chuẩn",
+    badge: "Fluent",
+    desc: "Lớp kính tinh tế nhẹ nhàng theo hệ điều hành",
+    swatch: "from-slate-500/35 via-sky-500/20 to-slate-800/55",
+  },
+  {
+    id: "solid",
+    title: "Đặc (Solid)",
+    badge: "Tiết kiệm GPU",
+    desc: "Tắt xuyên thấu DWM, tương phản tối đa mọi lúc",
+    swatch: "from-slate-800 via-slate-900 to-indigo-950",
+  },
+];
+
 export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   snapshot,
+  activeBackdrop,
   updater,
   updateFeedbackMsg,
   onManualCheckUpdate,
@@ -429,13 +481,127 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
 }) => {
   const [showUnattendedPw, setShowUnattendedPw] = useState(false);
 
+  const currentMaterial: BackdropMaterial =
+    snapshot.settings.backdrop_material ?? "acrylic";
+  const currentTheme: "dark" | "light" =
+    snapshot.settings.theme === "light" ? "light" : "dark";
+
+  const activeBackdropLabel = (() => {
+    switch (activeBackdrop) {
+      case "acrylic":
+        return "Win11 DWM Acrylic";
+      case "mica_alt":
+        return "Win11 DWM Mica Alt";
+      case "mica":
+        return "Win11 DWM Mica";
+      case "solid":
+        return "Opaque Solid";
+      default:
+        return "CSS Aurora Glass";
+    }
+  })();
+
   return (
     <div className="max-w-4xl mx-auto space-y-4">
+      {/* Card 0: Giao diện Futuristic Glassmorphism & Chất liệu Kính mờ DWM */}
+      <AuroraCard as="section" tone="accent" className="rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-8 h-8 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 mt-0.5 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
+              <Sparkles className="w-4 h-4 text-mv-accent-fg" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-mv-fg">
+                  Giao diện Glassmorphism & Chất liệu Kính mờ
+                </h3>
+                <span className="inline-flex items-center gap-1.5 font-mono px-2 py-0.5 rounded-full text-[10px] font-semibold bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg">
+                  <Layers className="w-3 h-3" />
+                  {activeBackdropLabel}
+                </span>
+              </div>
+              <p className="text-xs text-mv-secondary mt-0.5">
+                Tùy chỉnh sắc thái Aurora Dark / Frosted Light và chất liệu kính mờ bản địa Windows 11 DWM theo thời gian thực
+              </p>
+            </div>
+          </div>
+
+          <SegmentedControl
+            size="xs"
+            value={currentTheme}
+            onChange={(nextTheme) => onSaveSettings({ theme: nextTheme })}
+            options={[
+              {
+                value: "dark",
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Moon className="w-3 h-3" />
+                    Aurora Dark
+                  </span>
+                ),
+              },
+              {
+                value: "light",
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sun className="w-3 h-3" />
+                    Frosted Light
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+          {BACKDROP_OPTIONS.map((opt) => {
+            const active = currentMaterial === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onSaveSettings({ backdrop_material: opt.id })}
+                className={`relative p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  active
+                    ? "bg-mv-elevated/90 border-mv-accent-border shadow-[0_0_20px_-6px_rgba(99,102,241,0.55),inset_0_1px_0_var(--mv-specular-top)]"
+                    : "bg-mv-recessed/70 border-mv-subtle hover:border-mv-strong hover:bg-mv-elevated/55"
+                }`}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="mv-backdrop-active-ring"
+                    transition={MV_SPRING_SNAPPY}
+                    className="pointer-events-none absolute inset-0 rounded-xl ring-1 ring-indigo-400/60"
+                  />
+                )}
+                <div
+                  className={`h-8 rounded-lg mb-2.5 border border-white/15 bg-gradient-to-br ${opt.swatch} relative overflow-hidden`}
+                >
+                  <span className="absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/25 to-transparent" />
+                  <span className="absolute bottom-1.5 left-2 h-1.5 w-8 rounded-full bg-white/45" />
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-bold text-mv-fg truncate">
+                    {opt.title}
+                  </span>
+                  <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-mv-panel border border-mv-subtle text-mv-accent-fg shrink-0">
+                    {opt.badge}
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-mv-secondary mt-1 leading-snug">
+                  {opt.desc}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </AuroraCard>
+
       {/* Card 1: Truy cập cố định không người trực (DPAPI) */}
-      <section className="rounded-xl border border-mv-subtle bg-mv-panel p-5 space-y-4">
+      <AuroraCard as="section" tone="emerald" className="rounded-2xl p-5 space-y-4">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="w-8 h-8 rounded-lg bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0 mt-0.5">
+            <div className="w-8 h-8 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0 mt-0.5">
               <ShieldCheck className="w-4 h-4 text-mv-emerald-fg" />
             </div>
             <div>
@@ -488,7 +654,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                       onCommitDeviceName();
                     }
                   }}
-                  className="w-full px-3 py-2 rounded-lg border border-mv-strong bg-mv-input text-xs font-semibold text-mv-fg focus:outline-none focus:border-mv-accent"
+                  className="w-full px-3 py-2 rounded-xl mv-input-glass text-xs font-semibold text-mv-fg"
                 />
                 <span className="hidden sm:inline font-mono text-[10px] text-mv-muted absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
                   ID: {snapshot.formatted_partner_id}
@@ -498,7 +664,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                 <button
                   type="button"
                   onClick={onCommitDeviceName}
-                  className="px-3 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-xs font-semibold text-white shrink-0 cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl mv-btn-aurora text-xs font-semibold shrink-0 cursor-pointer"
                 >
                   Lưu
                 </button>
@@ -519,7 +685,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   value={unattendedPwInput}
                   onChange={(e) => onChangeUnattendedPw(e.target.value)}
                   placeholder="Tối thiểu 6 ký tự..."
-                  className="w-full pl-3 pr-8 py-2 rounded-lg border border-mv-strong bg-mv-input text-xs font-mono text-mv-fg focus:outline-none focus:border-mv-accent"
+                  className="w-full pl-3 pr-8 py-2 rounded-xl mv-input-glass text-xs font-mono text-mv-fg"
                 />
                 <button
                   type="button"
@@ -536,7 +702,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <button
                 type="submit"
                 disabled={savingUnattended || unattendedPwInput.trim().length < 6}
-                className="px-3.5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover disabled:opacity-40 text-xs font-semibold text-white shrink-0 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl mv-btn-aurora disabled:opacity-40 text-xs font-semibold shrink-0 cursor-pointer"
               >
                 {savingUnattended ? "..." : "Đặt"}
               </button>
@@ -545,7 +711,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   type="button"
                   disabled={savingUnattended}
                   onClick={onClearUnattended}
-                  className="px-3 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-xs font-semibold text-mv-danger-fg shrink-0 transition-colors cursor-pointer"
+                  className="px-3 py-2 rounded-xl bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-xs font-semibold text-mv-danger-fg shrink-0 transition-colors cursor-pointer"
                   title="Xóa mật khẩu cố định khỏi máy"
                 >
                   Xóa
@@ -560,13 +726,13 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             {unattendedStatusMsg}
           </div>
         )}
-      </section>
+      </AuroraCard>
 
       {/* Card 2: Kiến trúc Mạng P2P, Codec & Chẩn đoán NAT */}
-      <section className="rounded-xl border border-mv-subtle bg-mv-panel p-5 space-y-4">
+      <AuroraCard as="section" className="rounded-2xl p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0">
+            <div className="w-8 h-8 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0">
               <Wifi className="w-4 h-4 text-mv-accent-fg" />
             </div>
             <div>
@@ -578,13 +744,13 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </p>
             </div>
           </div>
-          <span className="hidden sm:inline font-mono text-[10.5px] px-2.5 py-1 rounded-md bg-mv-recessed border border-mv-subtle text-mv-secondary">
+          <span className="hidden sm:inline font-mono text-[10.5px] px-2.5 py-1 rounded-full bg-mv-recessed border border-mv-subtle text-mv-secondary">
             UDP QUIC: Live
           </span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="p-3 rounded-lg border border-mv-subtle bg-mv-elevated flex items-center justify-between gap-3">
+          <div className="p-3 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
             <div>
               <div className="text-xs font-semibold text-mv-fg">
                 Đục lỗ NAT hai chiều
@@ -601,7 +767,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             />
           </div>
 
-          <div className="p-3 rounded-lg border border-mv-subtle bg-mv-elevated flex items-center justify-between gap-3">
+          <div className="p-3 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
             <div>
               <div className="text-xs font-semibold text-mv-fg">
                 Khám phá mạng LAN
@@ -618,7 +784,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             />
           </div>
 
-          <div className="p-3 rounded-lg border border-mv-subtle bg-mv-elevated flex flex-col justify-between gap-1.5">
+          <div className="p-3 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex flex-col justify-between gap-1.5 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
             <label className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
               Cấu hình Codec hiển thị
             </label>
@@ -630,7 +796,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     e.target.value as AppSettings["preferred_codec"],
                 })
               }
-              className="w-full px-2.5 py-1 rounded-md border border-mv-strong bg-mv-input text-xs font-medium text-mv-fg focus:outline-none focus:border-mv-accent"
+              className="w-full px-2.5 py-1.5 rounded-lg mv-input-glass text-xs font-medium text-mv-fg"
             >
               <option value="DirtyTilesJpeg">
                 4:4:4 Crisp Dirty-Tiles (0% CPU tĩnh)
@@ -643,17 +809,17 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 text-xs">
-          <div className="sm:col-span-4 p-3 rounded-lg bg-mv-recessed border border-mv-subtle">
+          <div className="sm:col-span-4 p-3 rounded-xl mv-glass-recessed">
             <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
               Phân loại NAT (NAT Type)
             </div>
             <div className="font-mono font-bold mt-1 text-mv-emerald-fg flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              <StatusDot color="emerald" size="xs" />
               <span>{snapshot.diagnostics?.topology ?? "Đang kiểm tra..."}</span>
             </div>
           </div>
 
-          <div className="sm:col-span-4 p-3 rounded-lg bg-mv-recessed border border-mv-subtle">
+          <div className="sm:col-span-4 p-3 rounded-xl mv-glass-recessed">
             <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
               STUN Reflexive Public
             </div>
@@ -662,7 +828,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             </div>
           </div>
 
-          <div className="sm:col-span-4 p-3 rounded-lg bg-mv-recessed border border-mv-subtle flex items-center justify-between gap-2">
+          <div className="sm:col-span-4 p-3 rounded-xl mv-glass-recessed flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
                 Địa chỉ LAN Nội bộ
@@ -675,7 +841,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               type="button"
               disabled={diagRefreshing}
               onClick={onRefreshDiagnostics}
-              className="px-2.5 py-1.5 rounded-lg border border-mv-strong bg-mv-panel hover:bg-mv-hover text-[11px] font-semibold text-mv-fg flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+              className="px-2.5 py-1.5 rounded-xl mv-btn-glass text-[11px] font-semibold text-mv-fg flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               <RefreshCw
                 className={`w-3 h-3 ${diagRefreshing ? "animate-spin" : ""}`}
@@ -684,12 +850,15 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             </button>
           </div>
         </div>
-      </section>
+      </AuroraCard>
 
       {/* Card 3: Dịch vụ Hệ thống Windows Session 0 (UAC) */}
-      <section className="rounded-xl border border-mv-subtle bg-mv-panel p-5 flex flex-wrap items-center justify-between gap-4">
+      <AuroraCard
+        as="section"
+        className="rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4"
+      >
         <div className="flex items-start gap-3 max-w-xl">
-          <div className="w-8 h-8 rounded-lg bg-mv-elevated border border-mv-subtle flex items-center justify-center shrink-0 mt-0.5">
+          <div className="w-8 h-8 rounded-xl bg-mv-elevated border border-mv-subtle flex items-center justify-center shrink-0 mt-0.5">
             <Activity className="w-4 h-4 text-mv-accent-fg" />
           </div>
           <div>
@@ -725,7 +894,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               type="button"
               disabled={serviceBusy}
               onClick={() => onManageService(true)}
-              className="px-3.5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl mv-btn-aurora text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <Shield className="w-3.5 h-3.5" />
               <span>
@@ -742,7 +911,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               type="button"
               disabled={serviceBusy}
               onClick={() => onManageService(false)}
-              className="px-3.5 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-xs font-semibold transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-xs font-semibold transition-colors cursor-pointer"
             >
               Gỡ Dịch vụ Hệ thống
             </button>
@@ -752,19 +921,19 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             <button
               type="button"
               onClick={() => void mvApi.elevateCurrentApp()}
-              className="px-3.5 py-2 rounded-lg border border-mv-strong bg-mv-elevated hover:bg-mv-hover text-mv-fg text-xs font-semibold transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl mv-btn-glass text-mv-fg text-xs font-semibold cursor-pointer"
             >
               Chạy quyền Administrator
             </button>
           )}
         </div>
-      </section>
+      </AuroraCard>
 
       {/* Card 4: Cập nhật Phần mềm Tự động (Ed25519 Signed Auto-Updater) */}
-      <section className="rounded-xl border border-mv-subtle bg-mv-panel p-5 space-y-3.5">
+      <AuroraCard as="section" className="rounded-2xl p-5 space-y-3.5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-start gap-3 max-w-xl">
-            <div className="w-8 h-8 rounded-lg bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 mt-0.5">
+            <div className="w-8 h-8 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 mt-0.5">
               <ArrowUpCircle className="w-4 h-4 text-mv-accent-fg" />
             </div>
             <div>
@@ -804,7 +973,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           </div>
         </div>
 
-        <div className="pt-1 flex flex-wrap items-center justify-between gap-3 border-t border-mv-subtle">
+        <div className="pt-2.5 flex flex-wrap items-center justify-between gap-3 border-t border-mv-subtle">
           <div className="text-xs text-mv-secondary flex items-center gap-1.5">
             {updateFeedbackMsg ? (
               <span className="font-medium text-mv-emerald-fg flex items-center gap-1.5">
@@ -832,7 +1001,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <button
                 type="button"
                 onClick={onOpenUpdateModal}
-                className="px-3.5 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="px-3.5 py-2 rounded-xl mv-btn-aurora text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <ArrowUpCircle className="w-3.5 h-3.5" />
                 <span>Cập nhật lên v{updater.available.version}</span>
@@ -843,7 +1012,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               type="button"
               disabled={updater?.checking || updater?.downloading}
               onClick={onManualCheckUpdate}
-              className="px-3.5 py-2 rounded-lg border border-mv-strong bg-mv-elevated hover:bg-mv-hover disabled:opacity-50 text-mv-fg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl mv-btn-glass disabled:opacity-50 text-mv-fg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
@@ -856,7 +1025,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             </button>
           </div>
         </div>
-      </section>
+      </AuroraCard>
     </div>
   );
 };

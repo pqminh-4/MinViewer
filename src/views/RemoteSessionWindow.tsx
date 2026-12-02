@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { EyeOff, FolderSync, ShieldAlert, XCircle } from "lucide-react";
 import { mvApi } from "../lib/tauriBridge";
-import { applyThemeDom } from "../components/ui/Primitives";
+import { applyThemeDom, MV_SPRING_SMOOTH } from "../components/ui/Primitives";
 import { WebCodecsCanvas } from "../components/session/WebCodecsCanvas";
 import { FloatingToolbar } from "../components/session/FloatingToolbar";
 import { FileTransferDrawer } from "../components/transfer/FileTransferDrawer";
@@ -255,7 +256,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     summary?.mode === "RemoteControl" && permissions.allow_input;
 
   return (
-    <div className="relative w-screen h-screen bg-[#07090D] text-mv-fg flex flex-col overflow-hidden select-none">
+    <div className="relative w-screen h-screen bg-[#05070D] text-mv-fg flex flex-col overflow-hidden select-none">
       {summary && (
         <FloatingToolbar
           hostname={summary.host_info.hostname}
@@ -301,29 +302,47 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         />
       )}
 
-      {uacWarning && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl bg-mv-panel/95 border border-mv-amber-border backdrop-blur-md flex items-center gap-2.5 text-xs text-mv-amber-fg shadow-xl">
-          <ShieldAlert className="w-4 h-4 shrink-0" />
-          <span>
-            Máy đối tác đang hiển thị hộp thoại Windows UAC. Để nhìn thấy & bấm chọn UAC, đối tác cần bật{" "}
-            <strong>Dịch vụ Hệ thống MinViewer</strong>.
-          </span>
-        </div>
-      )}
+      <AnimatePresence>
+        {uacWarning && (
+          <motion.div
+            key="uac-warn"
+            initial={{ opacity: 0, y: -12, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -10, scale: 0.96 }}
+            transition={MV_SPRING_SMOOTH}
+            className="fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2.5 rounded-2xl mv-glass-floating border-mv-amber-border flex items-center gap-2.5 text-xs text-mv-amber-fg"
+          >
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>
+              Máy đối tác đang hiển thị hộp thoại Windows UAC. Để nhìn thấy & bấm chọn UAC, đối tác cần bật{" "}
+              <strong>Dịch vụ Hệ thống MinViewer</strong>.
+            </span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {hostPaused && (
-        <div className="absolute inset-0 z-20 bg-mv-canvas/95 backdrop-blur-md flex flex-col items-center justify-center gap-3 text-center p-6">
-          <div className="w-12 h-12 rounded-xl bg-mv-amber-soft border border-mv-amber-border flex items-center justify-center text-mv-amber-fg">
-            <EyeOff className="w-6 h-6" />
-          </div>
-          <h3 className="text-base font-bold text-mv-fg">
-            Đối tác đang tạm che màn hình riêng tư
-          </h3>
-          <p className="text-xs text-mv-secondary max-w-sm leading-relaxed">
-            Hình ảnh sẽ tự động hiển thị trở lại ngay khi chủ máy tiếp tục chia sẻ. Bạn vẫn có thể nhắn tin qua khung Chat hoặc truyền tệp tin.
-          </p>
-        </div>
-      )}
+      <AnimatePresence>
+        {hostPaused && (
+          <motion.div
+            key="host-paused"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.22 }}
+            className="absolute inset-0 z-20 bg-[#05070D]/88 backdrop-blur-xl flex flex-col items-center justify-center gap-3 text-center p-6"
+          >
+            <div className="w-13 h-13 rounded-2xl bg-mv-amber-soft border border-mv-amber-border flex items-center justify-center text-mv-amber-fg shadow-[0_0_24px_-6px_rgba(245,158,11,0.45)]">
+              <EyeOff className="w-6 h-6" />
+            </div>
+            <h3 className="text-base font-bold text-mv-fg">
+              Đối tác đang tạm che màn hình riêng tư
+            </h3>
+            <p className="text-xs text-mv-secondary max-w-sm leading-relaxed">
+              Hình ảnh sẽ tự động hiển thị trở lại ngay khi chủ máy tiếp tục chia sẻ. Bạn vẫn có thể nhắn tin qua khung Chat hoặc truyền tệp tin.
+            </p>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {summary && summary.mode !== "FileTransferOnly" ? (
         <WebCodecsCanvas
@@ -334,8 +353,8 @@ export const RemoteSessionWindow: React.FC<Props> = ({
           audioMuted={audioMuted}
         />
       ) : (
-        <div className="flex-1 bg-mv-canvas flex flex-col items-center justify-center gap-3 text-mv-fg text-sm">
-          <div className="w-12 h-12 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center text-mv-emerald-fg">
+        <div className="flex-1 mv-window-shell flex flex-col items-center justify-center gap-3 text-mv-fg text-sm">
+          <div className="w-13 h-13 rounded-2xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center text-mv-emerald-fg shadow-[0_0_24px_-6px_rgba(16,185,129,0.5)]">
             <FolderSync className="w-6 h-6" />
           </div>
           <span className="font-semibold">
@@ -345,7 +364,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => setFileDrawerOpen(true)}
-              className="mt-1 px-4 py-2 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-xs font-semibold text-white transition-colors cursor-pointer"
+              className="mt-1 px-4 py-2 rounded-xl mv-btn-aurora text-xs font-semibold cursor-pointer"
             >
               Mở lại Trình Quản lý & Truyền Tệp
             </button>
@@ -368,28 +387,42 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         onClose={() => setChatOpen(false)}
       />
 
-      {disconnectedReason && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-xl bg-mv-panel border border-mv-strong p-6 text-center shadow-2xl">
-            <div className="w-11 h-11 rounded-xl bg-mv-danger-soft border border-mv-danger-border flex items-center justify-center text-mv-danger-fg mx-auto mb-3">
-              <XCircle className="w-6 h-6" />
-            </div>
-            <h3 className="text-[15px] font-bold text-mv-fg">
-              Phiên kết nối đã kết thúc
-            </h3>
-            <p className="text-xs text-mv-secondary mt-2 leading-relaxed">
-              {disconnectedReason}
-            </p>
-            <button
-              type="button"
-              onClick={() => mvApi.windowClose()}
-              className="mt-5 w-full py-2.5 rounded-lg bg-mv-accent hover:bg-mv-accent-hover text-xs font-semibold text-white transition-colors cursor-pointer"
+      <AnimatePresence>
+        {disconnectedReason && (
+          <motion.div
+            key="disconnect-modal"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 6 }}
+              transition={MV_SPRING_SMOOTH}
+              className="w-full max-w-md rounded-2xl mv-glass-floating p-6 text-center"
             >
-              Đóng cửa sổ phiên
-            </button>
-          </div>
-        </div>
-      )}
+              <div className="w-12 h-12 rounded-2xl bg-mv-danger-soft border border-mv-danger-border flex items-center justify-center text-mv-danger-fg mx-auto mb-3 shadow-[0_0_24px_-6px_rgba(244,63,94,0.5)]">
+                <XCircle className="w-6 h-6" />
+              </div>
+              <h3 className="text-[15px] font-bold text-mv-fg">
+                Phiên kết nối đã kết thúc
+              </h3>
+              <p className="text-xs text-mv-secondary mt-2 leading-relaxed">
+                {disconnectedReason}
+              </p>
+              <button
+                type="button"
+                onClick={() => mvApi.windowClose()}
+                className="mt-5 w-full py-2.5 rounded-xl mv-btn-aurora text-xs font-semibold cursor-pointer"
+              >
+                Đóng cửa sổ phiên
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

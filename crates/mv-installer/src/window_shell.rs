@@ -39,6 +39,7 @@ pub enum UserLoopEvent {
     DragWindow,
     MinimizeWindow,
     CloseWindow,
+    SetTheme(bool),
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +48,9 @@ enum FrontendIpcCmd {
     WindowDrag,
     WindowMinimize,
     WindowClose,
+    SetTheme {
+        dark: bool,
+    },
     PickFolder {
         #[serde(rename = "currentDir")]
         current_dir: String,
@@ -101,18 +105,22 @@ fn emit_progress(
 }
 
 #[cfg(windows)]
-fn apply_win11_rounded_corners(window: &tao::window::Window) {
+fn apply_win11_glass_backdrop(window: &tao::window::Window, is_dark: bool) -> &'static str {
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-            DWM_WINDOW_CORNER_PREFERENCE,
+            DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_BB_ENABLE, DWM_BLURBEHIND,
+            DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
         },
+        UI::Controls::MARGINS,
     };
     if let Ok(handle) = window.window_handle() {
         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
             let hwnd = HWND(win32.hwnd.get() as *mut _);
             let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+            let dark_val: u32 = if is_dark { 1 } else { 0 };
             unsafe {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -120,9 +128,47 @@ fn apply_win11_rounded_corners(window: &tao::window::Window) {
                     &pref as *const _ as *const _,
                     std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
                 );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_val as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let disable_bb = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE,
+                    fEnable: false.into(),
+                    ..Default::default()
+                };
+                let _ = DwmEnableBlurBehindWindow(hwnd, &disable_bb);
+
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+                let acrylic: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+                if DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &acrylic as *const _ as *const _,
+                    std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                )
+                .is_ok()
+                {
+                    return "acrylic";
+                }
             }
         }
     }
+    "fallback"
+}
+
+#[cfg(not(windows))]
+fn apply_win11_glass_backdrop(_window: &tao::window::Window, _is_dark: bool) -> &'static str {
+    "fallback"
 }
 
 #[cfg(windows)]
@@ -589,8 +635,13 @@ pub fn run_gui_window(
     ensure_webview2_runtime()?;
 
     let boot = collect_boot_info(app_mode, explicit_origin.as_deref());
+    let initial_is_dark = boot
+        .existing_settings
+        .as_ref()
+        .and_then(|s| s.theme.as_deref())
+        .map(|t| !t.eq_ignore_ascii_case("light"))
+        .unwrap_or(true);
     let boot_json = serde_json::to_string(&boot).map_err(|e| e.to_string())?;
-    let init_script = format!("window.__MV_INSTALLER_BOOT__ = {boot_json};");
 
     let event_loop = EventLoopBuilder::<UserLoopEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -609,8 +660,10 @@ pub fn run_gui_window(
         .build(&event_loop)
         .map_err(|e| format!("Không thể khởi tạo cửa sổ giao diện: {e}"))?;
 
-    #[cfg(windows)]
-    apply_win11_rounded_corners(&window);
+    let active_backdrop = apply_win11_glass_backdrop(&window, initial_is_dark);
+    let init_script = format!(
+        "window.__MV_INSTALLER_BOOT__ = {boot_json}; window.__MV_INSTALLER_BACKDROP__ = \"{active_backdrop}\";"
+    );
 
     let mode_slug = match app_mode {
         AppMode::Setup => "setup",
@@ -663,6 +716,9 @@ pub fn run_gui_window(
                 }
                 FrontendIpcCmd::WindowClose => {
                     let _ = proxy_for_ipc.send_event(UserLoopEvent::CloseWindow);
+                }
+                FrontendIpcCmd::SetTheme { dark } => {
+                    let _ = proxy_for_ipc.send_event(UserLoopEvent::SetTheme(dark));
                 }
                 FrontendIpcCmd::PickFolder { current_dir } => {
                     let p = proxy_for_ipc.clone();
@@ -872,6 +928,9 @@ pub fn run_gui_window(
                     let _ = webview_opt.take();
                     cleanup_temp_dir_on_exit(&wv2_cleanup_dir);
                     *control_flow = ControlFlow::Exit;
+                }
+                UserLoopEvent::SetTheme(dark) => {
+                    let _ = apply_win11_glass_backdrop(&window, dark);
                 }
             },
             _ => {}
