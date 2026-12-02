@@ -883,7 +883,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </span>
             </div>
             <p className="text-xs text-mv-secondary mt-0.5">
-              Cho phép truyền hình ảnh và điều khiển chuột/phím xuyên qua hộp thoại bảo mật UAC và màn hình khóa Windows (Win+L).
+              Cho phép truyền hình ảnh và điều khiển chuột/phím xuyên qua hộp thoại bảo mật UAC và màn hình khóa Windows (Win+L). Tự động bật khi mở MinViewer và dừng hoàn toàn khi bạn tắt app.
             </p>
           </div>
         </div>

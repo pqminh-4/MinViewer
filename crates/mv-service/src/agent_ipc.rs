@@ -8,8 +8,8 @@ use mv_input::{create_platform_injector, sync_current_thread_desktop};
 use mv_protocol::{read_framed, write_framed, CursorShapePacket, InputEvent};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 #[cfg(windows)]
@@ -128,10 +128,11 @@ fn query_process_image_path(pid: u32) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn normalize_win_path(p: &std::path::Path) -> String {
-    std::fs::canonicalize(p)
-        .unwrap_or_else(|_| p.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase()
+    let raw = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = raw.to_string_lossy().replace('/', "\\");
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .to_ascii_lowercase()
 }
 
 /// Xác minh tiến trình kết nối vào Named Pipe có cùng đường dẫn thực thi với chính `MinViewer` hiện tại
@@ -190,16 +191,37 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                 .or_else(|_| create_secure_pipe_instance(&pipe_name_owned, false))
                 .map_err(|e| format!("Không thể khởi tạo Named Pipe bảo mật: {e}"))?;
 
-            let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(64);
+            let (job_tx, job_rx) = std::sync::mpsc::channel::<WorkerJob>();
             std::thread::Builder::new()
                 .name("mv-uac-desktop-worker".into())
                 .spawn(move || {
                     let _ = sync_current_thread_desktop();
                     let monitors = mv_capture::list_system_monitors();
                     let mut injector = create_platform_injector(monitors);
-                    let mut capturer = create_platform_capturer().ok();
+                    // Khởi tạo lười (lazy): chỉ tạo DXGI/D3D11 khi thực sự cần chụp màn hình UAC/Win+L
+                    let mut capturer: Option<Box<dyn mv_capture::ScreenCapturer>> = None;
+                    let mut selected_monitor: Option<Option<u8>> = None;
+                    let mut last_capture_at: Option<Instant> = None;
 
-                    while let Some(WorkerJob::Req(req, reply_tx)) = job_rx.blocking_recv() {
+                    loop {
+                        let job = match job_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(job) => job,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // Tự động giải phóng D3D11/DXGI khi không còn chụp UAC quá 5 giây
+                                if capturer.is_some()
+                                    && last_capture_at
+                                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                        .unwrap_or(true)
+                                {
+                                    capturer = None;
+                                    last_capture_at = None;
+                                }
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+
+                        let WorkerJob::Req(req, reply_tx) = job;
                         let (on_secure, accessible) = sync_current_thread_desktop();
                         let resp = match req {
                             AgentIpcRequest::Ping => AgentIpcResponse::Pong {
@@ -212,22 +234,30 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                             },
                             AgentIpcRequest::ReleaseModifiers => {
                                 injector.release_all_pressed_keys();
+                                capturer = None;
+                                last_capture_at = None;
                                 AgentIpcResponse::Ack
                             }
                             AgentIpcRequest::SelectMonitor(idx) => {
-                                if capturer.is_none() {
-                                    capturer = create_platform_capturer().ok();
-                                }
+                                selected_monitor = Some(idx);
                                 if let Some(ref mut cap) = capturer {
                                     let _ = cap.select_monitor(idx);
                                     injector.update_monitors(cap.monitors().to_vec());
+                                } else {
+                                    injector.update_monitors(mv_capture::list_system_monitors());
                                 }
                                 AgentIpcResponse::Ack
                             }
                             AgentIpcRequest::CaptureFrame => {
                                 if capturer.is_none() {
                                     capturer = create_platform_capturer().ok();
+                                    if let (Some(ref mut cap), Some(sel)) =
+                                        (&mut capturer, selected_monitor)
+                                    {
+                                        let _ = cap.select_monitor(sel);
+                                    }
                                 }
+                                last_capture_at = Some(Instant::now());
                                 if let Some(ref mut cap) = capturer {
                                     let cur = cap.capture_cursor();
                                     match cap.capture_next_frame() {
@@ -321,7 +351,7 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                     while let Ok(req) = read_framed::<_, AgentIpcRequest>(&mut connected_stream).await
                     {
                         let (r_tx, r_rx) = oneshot::channel();
-                        if worker_tx.send(WorkerJob::Req(req, r_tx)).await.is_err() {
+                        if worker_tx.send(WorkerJob::Req(req, r_tx)).is_err() {
                             break;
                         }
                         let Ok(resp) = r_rx.await else {

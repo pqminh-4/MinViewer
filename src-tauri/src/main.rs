@@ -26,7 +26,13 @@ fn main() {
 
     // 3. Lệnh đăng ký dịch vụ (chạy ngắn hạn qua UAC RunAs rồi thoát ngay)
     if args.iter().any(|a| a == "--install-service") {
-        match mv_service::install_and_start_service() {
+        let no_start = args.iter().any(|a| a == "--no-start");
+        let res = if no_start {
+            mv_service::install_service_only()
+        } else {
+            mv_service::install_and_start_service()
+        };
+        match res {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("Install service failed: {e}");

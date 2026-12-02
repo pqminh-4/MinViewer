@@ -72,7 +72,8 @@ pub fn relaunch_as_administrator_and_wait(extra_args: &[&str]) -> Result<(), Str
     }
 }
 
-/// Cài đặt và khởi động `MinViewerService` (yêu cầu tiến trình gọi đã có quyền Administrator)
+/// Đăng ký `MinViewerService` ở chế độ chạy theo yêu cầu (On-Demand) kèm phân quyền
+/// cho phép người dùng tương tác bật/tắt dịch vụ mà không cần hỏi lại UAC, và khởi chạy ngay.
 pub fn install_and_start_service() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -81,6 +82,58 @@ pub fn install_and_start_service() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("Chỉ hỗ trợ Windows Service trên hệ điều hành Windows".into())
+    }
+}
+
+/// Chỉ đăng ký (hoặc cập nhật cấu hình) `MinViewerService` ở chế độ On-Demand mà KHÔNG khởi chạy ngầm sẵn.
+/// Dùng trong trình cài đặt / sửa chữa để tránh để lại tiến trình nền khi người dùng chưa mở app.
+pub fn install_service_only() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_svc::install_only()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Chỉ hỗ trợ Windows Service trên hệ điều hành Windows".into())
+    }
+}
+
+/// Tự động khởi chạy `MinViewerService` (không cần UAC) nếu dịch vụ đã được cài cho chính tệp `.exe` hiện tại
+/// và đang ở trạng thái `Stopped`. Trả về `Ok(true)` nếu đã gửi lệnh khởi chạy thành công.
+pub fn start_service_if_installed() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows_svc::start_service_if_installed()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Dừng sạch `MinViewerService` (và tiến trình con `--elevated-agent`) khi tắt ứng dụng giao diện.
+/// Chỉ tác động nếu dịch vụ đang trỏ tới chính tệp `.exe` hiện tại. Trả về `Ok(true)` nếu đã dừng.
+pub fn stop_service_if_running() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows_svc::stop_service_if_running()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Kiểm tra xem còn phiên bản giao diện (GUI) khác của cùng tệp `minviewer.exe` đang chạy hay không
+/// (loại trừ tiến trình hiện tại, `MinViewerService` Session 0 và `--elevated-agent` SYSTEM).
+pub fn has_other_gui_instance_for_current_exe() -> bool {
+    #[cfg(windows)]
+    {
+        windows_svc::has_other_gui_instance_for_current_exe()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 

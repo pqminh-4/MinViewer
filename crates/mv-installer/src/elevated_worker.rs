@@ -116,8 +116,14 @@ pub fn execute_privileged_spec(spec: &ElevatedTaskSpec) -> Result<(), String> {
             }
 
             if *install_service {
-                let st = Command::new(&dest_main)
-                    .arg("--install-service")
+                let mut cmd = Command::new(&dest_main);
+                cmd.args(["--install-service", "--no-start"]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let st = cmd
                     .status()
                     .map_err(|e| format!("Không thể khởi chạy --install-service: {e}"))?;
                 if !st.success() {
@@ -148,8 +154,14 @@ pub fn execute_privileged_spec(spec: &ElevatedTaskSpec) -> Result<(), String> {
                 apply_firewall_rules(true, Some(&main_exe))?;
             }
             if *install_service {
-                let st = Command::new(&main_exe)
-                    .arg("--install-service")
+                let mut cmd = Command::new(&main_exe);
+                cmd.args(["--install-service", "--no-start"]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let st = cmd
                     .status()
                     .map_err(|e| format!("Không thể khởi chạy --install-service: {e}"))?;
                 if !st.success() {

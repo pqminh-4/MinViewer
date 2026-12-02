@@ -160,6 +160,7 @@ export const HomeDashboard: React.FC = () => {
     const unsubs: Array<() => void> = [
       mvApi.subscribeEvent("node:ready", () => void reloadSnapshot()),
       mvApi.subscribeEvent("node:dht-status", () => void reloadSnapshot()),
+      mvApi.subscribeEvent("service:state-changed", () => void reloadSnapshot()),
       mvApi.subscribeEvent("host:session-started", () => void reloadSnapshot()),
       mvApi.subscribeEvent<string>("window:backdrop-changed", (mode) => {
         if (mode) setActiveBackdrop(mode);

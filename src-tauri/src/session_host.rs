@@ -95,10 +95,20 @@ impl ActiveHostSessionHandle {
             reason: "Chủ máy đã chủ động kết thúc phiên điều khiển".into(),
         });
         let stop_tx = self.stop_tx.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let _ = stop_tx.send(true);
         });
+    }
+
+    pub fn notify_disconnect(&self) {
+        let _ = self.control_out_tx.send(ControlMessage::Disconnect {
+            reason: "Chủ máy đã đóng ứng dụng MinViewer".into(),
+        });
+    }
+
+    pub fn stop_now(&self) {
+        let _ = self.stop_tx.send(true);
     }
 }
 

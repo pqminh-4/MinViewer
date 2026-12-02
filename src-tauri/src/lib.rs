@@ -37,11 +37,14 @@ use updater_service::{
     UpdaterRuntimeState,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -88,6 +91,8 @@ pub struct AppSharedState {
     pub host_sessions: Arc<RwLock<HashMap<String, Arc<ActiveHostSessionHandle>>>>,
     pub viewer_sessions: Arc<RwLock<HashMap<String, Arc<ActiveViewerSessionHandle>>>>,
     pub updater: Arc<UpdaterRuntimeState>,
+    pub shutting_down: Arc<AtomicBool>,
+    pub skip_service_stop_on_exit: Arc<AtomicBool>,
 }
 
 impl AppSharedState {
@@ -109,6 +114,8 @@ impl AppSharedState {
             host_sessions: Arc::new(RwLock::new(HashMap::new())),
             viewer_sessions: Arc::new(RwLock::new(HashMap::new())),
             updater: Arc::new(UpdaterRuntimeState::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            skip_service_stop_on_exit: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -154,6 +161,11 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
             return;
         }
     };
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        node.close().await;
+        return;
+    }
 
     let partner_id = node.partner_id().to_string();
     let sess_pw = state.session_password.read().clone();
@@ -955,13 +967,86 @@ async fn manage_uac_service_cmd(install: bool) -> Result<SystemServiceState, Str
 }
 
 #[tauri::command]
-fn elevate_current_app_cmd(app: AppHandle) -> Result<(), String> {
+fn elevate_current_app_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
     if is_process_elevated() {
         return Ok(());
     }
     relaunch_as_administrator(&[])?;
+    // Phiên bản Administrator vừa được khởi chạy kế tiếp — không dừng MinViewerService khi thoát tiến trình cũ
+    state
+        .skip_service_stop_on_exit
+        .store(true, Ordering::SeqCst);
     app.exit(0);
     Ok(())
+}
+
+/// Dọn dẹp gọn gàng toàn bộ phiên P2P, luồng chụp màn hình/âm thanh, cổng mạng UDP/QUIC
+/// và dừng sạch dịch vụ nền `MinViewerService` + `--elevated-agent` khi đóng ứng dụng.
+fn shutdown_app_runtime(state: &Arc<AppSharedState>) {
+    if state.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    info!("Đang đóng sạch ứng dụng MinViewer và giải phóng toàn bộ tiến trình nền...");
+
+    if let Some(cancel_tx) = state.updater.cancel_tx.read().as_ref() {
+        let _ = cancel_tx.send(true);
+    }
+
+    let host_handles: Vec<_> = state
+        .host_sessions
+        .write()
+        .drain()
+        .map(|(_, h)| h)
+        .collect();
+    let viewer_handles: Vec<_> = state
+        .viewer_sessions
+        .write()
+        .drain()
+        .map(|(_, v)| v)
+        .collect();
+
+    let had_sessions = !host_handles.is_empty() || !viewer_handles.is_empty();
+    for h in &host_handles {
+        h.notify_disconnect();
+    }
+    for v in &viewer_handles {
+        v.notify_disconnect();
+    }
+
+    if had_sessions {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    for h in host_handles {
+        h.stop_now();
+    }
+    for v in viewer_handles {
+        v.stop_now();
+    }
+
+    if let Some(stop_tx) = state.engine_stop_tx.write().take() {
+        let _ = stop_tx.send(true);
+    }
+
+    let node_lock = state.node.clone();
+    tauri::async_runtime::block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(450), async {
+            if let Some(node) = node_lock.write().await.take() {
+                node.close().await;
+            }
+        })
+        .await;
+    });
+
+    if !state.skip_service_stop_on_exit.load(Ordering::SeqCst)
+        && !mv_service::has_other_gui_instance_for_current_exe()
+    {
+        if let Err(e) = mv_service::stop_service_if_running() {
+            warn!("Không thể dừng MinViewerService trực tiếp khi thoát app: {e}");
+        }
+    }
 }
 
 pub fn run() {
@@ -975,12 +1060,22 @@ pub fn run() {
 
     let shared_state = Arc::new(AppSharedState::new());
     let state_for_setup = shared_state.clone();
+    let state_for_exit = shared_state.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(shared_state)
-        .on_window_event(|window, event| {
-            // Tự động ngắt sạch phiên điều khiển P2P nếu cửa sổ phiên bị đóng bằng Alt+F4 hoặc từ Taskbar
-            if matches!(event, WindowEvent::Destroyed) {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                // Đóng cửa sổ chính sẽ đóng toàn bộ cửa sổ phiên phụ để không còn tiến trình MinViewer chạy ngầm
+                let app_handle = window.app_handle();
+                for (lbl, win) in app_handle.webview_windows() {
+                    if lbl != "main" {
+                        let _ = win.destroy();
+                    }
+                }
+            }
+            WindowEvent::Destroyed => {
+                // Tự động ngắt sạch phiên điều khiển P2P nếu cửa sổ phiên bị đóng bằng Alt+F4 hoặc từ Taskbar
                 let label = window.label().to_string();
                 if let Some(sid) = label.strip_prefix("session-") {
                     let st = window.app_handle().state::<Arc<AppSharedState>>();
@@ -990,6 +1085,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1003,6 +1099,30 @@ pub fn run() {
                 *st.active_backdrop.write() = applied.clone();
                 let _ = handle.emit("window:backdrop-changed", &applied);
             }
+
+            // Tự động bật lại MinViewerService (chế độ On-Demand, không cần UAC) khi mở ứng dụng
+            {
+                let handle_svc = handle.clone();
+                let st_svc = st.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if st_svc.shutting_down.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if query_system_service_state() == SystemServiceState::Stopped {
+                        match mv_service::start_service_if_installed() {
+                            Ok(true) => {
+                                info!("Đã tự động khởi chạy MinViewerService (On-Demand) cho phiên hiện tại");
+                                let _ = handle_svc.emit("service:state-changed", ());
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                warn!("Chưa thể tự khởi chạy MinViewerService (có thể cần cập nhật lại dịch vụ UAC một lần): {e}");
+                            }
+                        }
+                    }
+                });
+            }
+
             spawn_background_update_checker(handle.clone(), st.clone());
             tauri::async_runtime::spawn(async move {
                 start_or_restart_p2p_engine(handle, st).await;
@@ -1047,6 +1167,12 @@ pub fn run() {
             cancel_update_download_cmd,
             download_and_apply_update_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MinViewer Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building MinViewer Tauri application");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            shutdown_app_runtime(&state_for_exit);
+        }
+    });
 }

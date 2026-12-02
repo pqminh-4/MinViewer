@@ -177,18 +177,26 @@ export const UninstallApp: React.FC<Props> = ({ boot }) => {
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border shrink-0 ${
                       boot.serviceState === "Running"
                         ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                        : boot.serviceState === "Stopped"
+                        ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                         : "bg-mv-elevated border-mv-subtle text-mv-secondary"
                     }`}
                   >
                     <StatusDot
                       color={
-                        boot.serviceState === "Running" ? "emerald" : "muted"
+                        boot.serviceState === "Running"
+                          ? "emerald"
+                          : boot.serviceState === "Stopped"
+                          ? "accent"
+                          : "muted"
                       }
                       pulse={boot.serviceState === "Running"}
                       size="xs"
                     />
                     {boot.serviceState === "Running"
                       ? u.serviceRunning
+                      : boot.serviceState === "Stopped"
+                      ? u.serviceReady
                       : u.serviceNotRunning}
                   </span>
                 </div>
