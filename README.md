@@ -1,4 +1,14 @@
-# MinViewer — Ứng dụng Điều khiển Máy tính Từ xa P2P Không Server
+<p align="center">
+  <img src="assets/brand/icon-app.svg" alt="MinViewer Logo" width="112" height="112" />
+</p>
+
+<h1 align="center">MinViewer — Điều khiển Máy tính Từ xa P2P Không Server</h1>
+
+<p align="center">
+  <strong>100% P2P QUIC TLS 1.3 + SPAKE2 Zero-Knowledge • 60 FPS WebCodecs • BLAKE3 File Transfer • Windows 11 Acrylic/Mica Glassmorphism</strong>
+</p>
+
+---
 
 **MinViewer** là phần mềm điều khiển máy tính từ xa hiệu năng cao kết hợp sự đơn giản trực quan của **UltraViewer**, bộ công cụ chuyên nghiệp của **TeamViewer**, và kiến trúc lõi gốc **Rust + Tauri v2** như **RustDesk**, hoạt động **100% P2P không cần thuê hay vận hành máy chủ trung gian**.
 

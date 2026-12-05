@@ -95,7 +95,7 @@ export const Titlebar: React.FC<Props> = ({
               MinViewer
             </span>
             <span className="font-mono text-[10px] font-medium px-2 py-0.5 rounded-full bg-mv-elevated/80 border border-mv-subtle text-mv-secondary shadow-[inset_0_1px_0_var(--mv-specular-top)]">
-              v{appVersion || "0.3.1"} • P2P
+              v{appVersion || "0.3.2"} • P2P
             </span>
           </div>
         </div>

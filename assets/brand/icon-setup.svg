@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <filter id="outerShadow" x="-14%" y="-12%" width="128%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#02040c" flood-opacity="0.52" />
+    </filter>
+    <filter id="paneShadow" x="-28%" y="-28%" width="156%" height="162%">
+      <feDropShadow dx="-10" dy="14" stdDeviation="15" flood-color="#01030b" flood-opacity="0.76" />
+    </filter>
+    <filter id="cursorGlow" x="-70%" y="-70%" width="240%" height="240%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="badgeShadow" x="-26%" y="-26%" width="152%" height="156%">
+      <feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#020617" flood-opacity="0.72" />
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="30" y="26" width="452" height="452" rx="106" />
+    </clipPath>
+
+    <linearGradient id="obsidianBase" x1="30" y1="26" x2="482" y2="478" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111936" />
+      <stop offset="46%" stop-color="#080d1f" />
+      <stop offset="100%" stop-color="#030610" />
+    </linearGradient>
+    <radialGradient id="auroraIndigo" cx="0.25" cy="0.21" r="0.58">
+      <stop offset="0%" stop-color="#7c7dff" stop-opacity="0.9" />
+      <stop offset="38%" stop-color="#4f46e5" stop-opacity="0.52" />
+      <stop offset="76%" stop-color="#312e81" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#070a18" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="auroraCyan" cx="0.77" cy="0.24" r="0.56">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.88" />
+      <stop offset="40%" stop-color="#0ea5e9" stop-opacity="0.45" />
+      <stop offset="78%" stop-color="#0369a1" stop-opacity="0.1" />
+      <stop offset="100%" stop-color="#070a18" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="bottomVignette" x1="256" y1="26" x2="256" y2="478" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020510" stop-opacity="0" />
+      <stop offset="48%" stop-color="#020510" stop-opacity="0" />
+      <stop offset="78%" stop-color="#020510" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#020510" stop-opacity="0.62" />
+    </linearGradient>
+    <linearGradient id="glassRim" x1="256" y1="26" x2="256" y2="478" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.82" />
+      <stop offset="18%" stop-color="#bae6fd" stop-opacity="0.48" />
+      <stop offset="56%" stop-color="#818cf8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.28" />
+    </linearGradient>
+    <linearGradient id="topGlint" x1="96" y1="28" x2="416" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0" />
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="backPaneFill" x1="-100" y1="-72" x2="100" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4338ca" stop-opacity="0.54" />
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.74" />
+    </linearGradient>
+    <linearGradient id="frontPaneFill" x1="-102" y1="-74" x2="102" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172554" stop-opacity="0.34" />
+      <stop offset="48%" stop-color="#38bdf8" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#f0f9ff" stop-opacity="0.78" />
+    </linearGradient>
+    <linearGradient id="frontPaneStroke" x1="-102" y1="-74" x2="102" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.94" />
+      <stop offset="38%" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="100%" stop-color="#7dd3fc" stop-opacity="0.88" />
+    </linearGradient>
+    <radialGradient id="cursorAmbient" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="cursorFill" x1="-22" y1="-22" x2="28" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="45%" stop-color="#a5f3fc" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+
+    <!-- Frosted Emerald-Cyan Setup Badge (comfortably framed inside 512x512) -->
+    <linearGradient id="setupBadgeFill" x1="296" y1="296" x2="462" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="52%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+    <linearGradient id="badgeRim" x1="378" y1="290" x2="378" y2="466" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.85" />
+      <stop offset="45%" stop-color="#a7f3d0" stop-opacity="0.36" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.18" />
+    </linearGradient>
+  </defs>
+
+  <g filter="url(#outerShadow)">
+    <rect x="30" y="26" width="452" height="452" rx="106" fill="url(#obsidianBase)" />
+  </g>
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="30" y="26" width="452" height="452" fill="url(#auroraIndigo)" />
+    <rect x="30" y="26" width="452" height="452" fill="url(#auroraCyan)" />
+    <rect x="30" y="26" width="452" height="452" fill="url(#bottomVignette)" />
+
+    <g transform="translate(198 212) skewY(-11)">
+      <rect x="-100" y="-72" width="200" height="144" rx="20" fill="url(#backPaneFill)" stroke="#c7d2fe" stroke-opacity="0.44" stroke-width="3.5" />
+    </g>
+
+    <g filter="url(#paneShadow)">
+      <g transform="translate(260 250) skewY(-11)">
+        <rect x="-102" y="-74" width="204" height="148" rx="22" fill="url(#frontPaneFill)" stroke="url(#frontPaneStroke)" stroke-width="4.5" />
+        <circle cx="-4" cy="4" r="58" fill="url(#cursorAmbient)" />
+        <g stroke-linecap="round" stroke-width="5">
+          <line x1="-16" y1="-24" x2="-30" y2="-40" stroke="#bae6fd" stroke-opacity="0.9" />
+          <line x1="2" y1="-30" x2="4" y2="-48" stroke="#e0f2fe" stroke-opacity="0.94" />
+          <line x1="20" y1="-20" x2="42" y2="-40" stroke="#67e8f9" stroke-opacity="0.86" />
+        </g>
+        <g filter="url(#cursorGlow)">
+          <path
+            d="M-11 -13 L35 7 C40 9.5 39 16 34 17.5 L14 22 L7 41 C5.4 45.8 -1 46 -3 41.2 L-16.5 -6 C-18 -11 -15.5 -15.2 -11 -13 Z"
+            fill="url(#cursorFill)"
+            stroke="#ffffff"
+            stroke-width="2"
+            stroke-linejoin="round"
+          />
+        </g>
+      </g>
+    </g>
+  </g>
+
+  <rect x="32" y="28" width="448" height="448" rx="104" stroke="url(#glassRim)" stroke-width="5" />
+  <path d="M128 30 L384 30" stroke="url(#topGlint)" stroke-width="3.5" stroke-linecap="round" />
+
+  <!-- Bottom-Right Emerald-Cyan Setup Badge (clean shadow margin inside 512px) -->
+  <g filter="url(#badgeShadow)">
+    <circle cx="378" cy="378" r="102" fill="#070c1b" />
+    <circle cx="378" cy="378" r="88" fill="url(#setupBadgeFill)" />
+    <circle cx="378" cy="378" r="85.5" stroke="url(#badgeRim)" stroke-width="4.5" />
+    <path
+      d="M378 335 L378 391 M350 367 L378 395 L406 367 M342 416 L414 416"
+      stroke="#ffffff"
+      stroke-width="17"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

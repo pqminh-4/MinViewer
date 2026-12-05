@@ -300,41 +300,176 @@ export function SegmentedControl<T extends string>({
 
 interface BrandMarkProps {
   variant?: "default" | "maintenance";
-  size?: "sm" | "md";
+  size?: "sm" | "md" | "lg";
 }
 
 /**
- * Luminous Aurora Glass squircle mark matching scripts/generate-icons.mjs (screen + P2P signal core).
+ * Concept A — Obsidian Glass Portal emblem synced pixel-for-pixel with assets/brand/icon-app.svg
+ * (overlapping 2.5D frosted glass screens + luminous cyan P2P cursor).
  */
 export const BrandMark: React.FC<BrandMarkProps> = ({
   variant = "default",
   size = "sm",
 }) => {
-  const box = size === "sm" ? "w-6 h-6 rounded-[8px]" : "w-8 h-8 rounded-[10px]";
-  const svgSize = size === "sm" ? "w-3.5 h-3.5" : "w-4.5 h-4.5";
+  const uid = useId().replace(/:/g, "");
+  const isMaint = variant === "maintenance";
+  const box =
+    size === "lg"
+      ? "w-11 h-11 rounded-[12px]"
+      : size === "md"
+      ? "w-8 h-8 rounded-[10px]"
+      : "w-6 h-6 rounded-[8px]";
+
   return (
     <div
-      className={`${box} relative flex items-center justify-center shrink-0 border overflow-hidden ${
-        variant === "maintenance"
-          ? "bg-gradient-to-br from-slate-700/90 to-slate-900/95 border-white/15 text-sky-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]"
-          : "bg-gradient-to-br from-indigo-500 via-blue-500 to-cyan-400 border-white/30 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_4px_14px_-3px_rgba(79,70,229,0.65)]"
+      className={`${box} relative flex items-center justify-center shrink-0 overflow-hidden ${
+        isMaint
+          ? "shadow-[0_4px_12px_-3px_rgba(15,23,42,0.55)]"
+          : "shadow-[0_4px_16px_-3px_rgba(79,70,229,0.55)]"
       }`}
     >
-      <span className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/25 to-transparent" />
       <svg
-        viewBox="0 0 24 24"
+        viewBox="0 0 64 64"
         fill="none"
-        className={`relative z-10 ${svgSize}`}
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+        className="w-full h-full block"
+        aria-hidden="true"
       >
-        <rect x="3" y="4" width="18" height="13" rx="3" />
-        <line x1="9" y1="20" x2="15" y2="20" />
-        <circle cx="12" cy="10.5" r="1.4" fill="currentColor" stroke="none" />
-        <path d="M8.8 8.3a4 4 0 0 0 0 4.4" />
-        <path d="M15.2 8.3a4 4 0 0 1 0 4.4" />
+        <defs>
+          <clipPath id={`bm-clip-${uid}`}>
+            <rect x="0" y="0" width="64" height="64" rx="16" />
+          </clipPath>
+          <linearGradient
+            id={`bm-base-${uid}`}
+            x1="0"
+            y1="0"
+            x2="64"
+            y2="64"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop offset="0%" stopColor={isMaint ? "#1e293b" : "#121b38"} />
+            <stop offset="52%" stopColor={isMaint ? "#0f172a" : "#080e22"} />
+            <stop offset="100%" stopColor="#040712" />
+          </linearGradient>
+          <radialGradient id={`bm-ind-${uid}`} cx="0.24" cy="0.2" r="0.62">
+            <stop
+              offset="0%"
+              stopColor={isMaint ? "#64748b" : "#818cf8"}
+              stopOpacity={isMaint ? "0.48" : "0.95"}
+            />
+            <stop
+              offset="48%"
+              stopColor={isMaint ? "#334155" : "#4f46e5"}
+              stopOpacity={isMaint ? "0.18" : "0.48"}
+            />
+            <stop offset="100%" stopColor="#040712" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={`bm-cyn-${uid}`} cx="0.82" cy="0.24" r="0.58">
+            <stop
+              offset="0%"
+              stopColor={isMaint ? "#94a3b8" : "#38bdf8"}
+              stopOpacity={isMaint ? "0.26" : "0.92"}
+            />
+            <stop offset="100%" stopColor="#040712" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient
+            id={`bm-pane-${uid}`}
+            x1="-16"
+            y1="-12"
+            x2="16"
+            y2="12"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop
+              offset="0%"
+              stopColor={isMaint ? "#334155" : "#1e3a8a"}
+              stopOpacity="0.45"
+            />
+            <stop
+              offset="52%"
+              stopColor={isMaint ? "#64748b" : "#38bdf8"}
+              stopOpacity="0.34"
+            />
+            <stop
+              offset="100%"
+              stopColor={isMaint ? "#e2e8f0" : "#e0f2fe"}
+              stopOpacity="0.72"
+            />
+          </linearGradient>
+          <linearGradient
+            id={`bm-rim-${uid}`}
+            x1="32"
+            y1="0"
+            x2="32"
+            y2="64"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.78" />
+            <stop
+              offset="35%"
+              stopColor={isMaint ? "#cbd5e1" : "#bae6fd"}
+              stopOpacity="0.38"
+            />
+            <stop
+              offset="100%"
+              stopColor={isMaint ? "#94a3b8" : "#818cf8"}
+              stopOpacity="0.25"
+            />
+          </linearGradient>
+        </defs>
+
+        <g clipPath={`url(#bm-clip-${uid})`}>
+          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-base-${uid})`} />
+          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-ind-${uid})`} />
+          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-cyn-${uid})`} />
+
+          {/* Back Remote Glass Pane */}
+          <g transform="translate(26 28) skewY(-10)">
+            <rect
+              x="-15"
+              y="-11"
+              width="30"
+              height="22"
+              rx="4"
+              fill={isMaint ? "#1e293b" : "#312e81"}
+              fillOpacity="0.68"
+              stroke={isMaint ? "#94a3b8" : "#c7d2fe"}
+              strokeOpacity="0.58"
+              strokeWidth="1.7"
+            />
+          </g>
+
+          {/* Front Crystal Glass Portal Pane + Luminous P2P Cursor */}
+          <g transform="translate(36 35.5) skewY(-10)">
+            <rect
+              x="-15.5"
+              y="-11.5"
+              width="31"
+              height="23"
+              rx="4.2"
+              fill={`url(#bm-pane-${uid})`}
+              stroke="#ffffff"
+              strokeOpacity="0.94"
+              strokeWidth="1.9"
+            />
+            <path
+              d="M-3 -3.5 L7.2 1.6 C8.3 2.1 8 3.6 6.8 3.9 L2.6 4.9 L1.1 9.1 C0.7 10.2 -0.9 10.3 -1.4 9.2 L-4.3 -2 C-4.7 -3.1 -4 -4 -3 -3.5 Z"
+              fill={isMaint ? "#e2e8f0" : "#67e8f9"}
+              stroke="#ffffff"
+              strokeWidth="0.9"
+              strokeLinejoin="round"
+            />
+          </g>
+        </g>
+
+        <rect
+          x="1"
+          y="1"
+          width="62"
+          height="62"
+          rx="15"
+          stroke={`url(#bm-rim-${uid})`}
+          strokeWidth="2"
+        />
       </svg>
     </div>
   );

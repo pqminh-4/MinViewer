@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Optical-hinted 16px-32px version: clean silhouette, bold glass frames, crisp luminous cursor -->
+    <clipPath id="squircleClipSm">
+      <rect x="20" y="20" width="472" height="472" rx="112" />
+    </clipPath>
+
+    <linearGradient id="obsidianBaseSm" x1="20" y1="20" x2="492" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141d3c" />
+      <stop offset="50%" stop-color="#090f24" />
+      <stop offset="100%" stop-color="#040714" />
+    </linearGradient>
+
+    <radialGradient id="auroraIndigoSm" cx="0.22" cy="0.2" r="0.62">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.95" />
+      <stop offset="45%" stop-color="#4f46e5" stop-opacity="0.54" />
+      <stop offset="100%" stop-color="#070a18" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="auroraCyanSm" cx="0.8" cy="0.24" r="0.6">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+      <stop offset="45%" stop-color="#0ea5e9" stop-opacity="0.48" />
+      <stop offset="100%" stop-color="#070a18" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="glassRimSm" x1="256" y1="20" x2="256" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.86" />
+      <stop offset="30%" stop-color="#bae6fd" stop-opacity="0.5" />
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.34" />
+    </linearGradient>
+
+    <linearGradient id="frontPaneFillSm" x1="-124" y1="-92" x2="124" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3a8a" stop-opacity="0.4" />
+      <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#e0f2fe" stop-opacity="0.72" />
+    </linearGradient>
+
+    <linearGradient id="cursorFillSm" x1="-30" y1="-30" x2="45" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="52%" stop-color="#a5f3fc" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+  </defs>
+
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#obsidianBaseSm)" />
+
+  <g clip-path="url(#squircleClipSm)">
+    <rect x="20" y="20" width="472" height="472" fill="url(#auroraIndigoSm)" />
+    <rect x="20" y="20" width="472" height="472" fill="url(#auroraCyanSm)" />
+
+    <g transform="translate(212 228) skewY(-10)">
+      <rect
+        x="-120"
+        y="-88"
+        width="240"
+        height="176"
+        rx="26"
+        fill="#312e81"
+        fill-opacity="0.68"
+        stroke="#c7d2fe"
+        stroke-opacity="0.64"
+        stroke-width="12"
+      />
+    </g>
+
+    <g transform="translate(288 282) skewY(-10)">
+      <rect
+        x="-122"
+        y="-90"
+        width="244"
+        height="180"
+        rx="28"
+        fill="url(#frontPaneFillSm)"
+        stroke="#ffffff"
+        stroke-opacity="0.96"
+        stroke-width="14"
+      />
+
+      <path
+        d="M-24 -28 L56 12 C64 16 62 28 53 30 L20 38 L8 70 C5 79 -7 80 -11 71 L-34 -16 C-37 -25 -32 -32 -24 -28 Z"
+        fill="url(#cursorFillSm)"
+        stroke="#082f49"
+        stroke-opacity="0.35"
+        stroke-width="4"
+        stroke-linejoin="round"
+      />
+    </g>
+  </g>
+
+  <rect x="26" y="26" width="460" height="460" rx="106" stroke="url(#glassRimSm)" stroke-width="12" />
+</svg>
