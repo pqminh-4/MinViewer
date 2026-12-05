@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { motion } from "motion/react";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   ArrowUpCircle,
   BookUser,
@@ -14,7 +15,10 @@ import {
   Layers,
   Lock,
   Moon,
+  PanelBottomClose,
+  Power,
   RefreshCw,
+  Rocket,
   Shield,
   ShieldCheck,
   Sparkles,
@@ -412,6 +416,7 @@ interface SystemSettingsTabProps {
   onSaveUnattended: (e: React.FormEvent) => void;
   onClearUnattended: () => void;
   onSaveSettings: (patch: Partial<AppSettings>) => void;
+  settingsErrorMsg?: string | null;
   diagRefreshing: boolean;
   onRefreshDiagnostics: () => void;
   serviceBusy: boolean;
@@ -474,12 +479,20 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   onSaveUnattended,
   onClearUnattended,
   onSaveSettings,
+  settingsErrorMsg,
   diagRefreshing,
   onRefreshDiagnostics,
   serviceBusy,
   onManageService,
 }) => {
   const [showUnattendedPw, setShowUnattendedPw] = useState(false);
+
+  const launchAtStartup = snapshot.settings.launch_at_startup ?? false;
+  const startMinimizedToTray = snapshot.settings.start_minimized_to_tray ?? true;
+  const minimizeToTray = snapshot.settings.minimize_to_tray ?? true;
+  const autostartBlockedReason = snapshot.autostart_blocked_reason ?? null;
+  const autostartDisabledByOs = snapshot.autostart_disabled_by_os ?? false;
+  const isPortable = snapshot.install_flavor === "Portable";
 
   const currentMaterial: BackdropMaterial =
     snapshot.settings.backdrop_material ?? "acrylic";
@@ -594,6 +607,154 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </button>
             );
           })}
+        </div>
+      </AuroraCard>
+
+      {/* Card 0.5: Khởi động cùng Windows & Khay hệ thống (System Tray) */}
+      <AuroraCard as="section" tone="accent" className="rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3 max-w-xl">
+            <div className="w-8 h-8 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 mt-0.5 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
+              <Rocket className="w-4 h-4 text-mv-accent-fg" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-mv-fg">
+                  Khởi động cùng Windows & Khay hệ thống
+                </h3>
+                {autostartDisabledByOs ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
+                    Đang bị Task Manager tắt
+                  </span>
+                ) : launchAtStartup ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg">
+                    Tự khởi động: BẬT
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-mv-elevated border border-mv-subtle text-mv-secondary">
+                    Khay hệ thống sẵn sàng
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-mv-secondary mt-0.5">
+                Tự động sẵn sàng nhận kết nối P2P khi đăng nhập Windows và chạy gọn dưới khay hệ thống không chiếm thanh tác vụ
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="p-3.5 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-mv-fg">
+                Khởi động cùng Windows
+              </div>
+              <div className="text-[11px] text-mv-secondary mt-0.5 leading-snug">
+                Tự chạy khi đăng nhập tài khoản Windows
+              </div>
+            </div>
+            <ToggleSwitch
+              disabled={Boolean(autostartBlockedReason)}
+              checked={launchAtStartup}
+              label="Bật hoặc tắt khởi động cùng Windows"
+              onChange={(checked) =>
+                onSaveSettings({ launch_at_startup: checked })
+              }
+            />
+          </div>
+
+          <div
+            className={`p-3.5 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--mv-specular-top)] transition-opacity ${
+              !launchAtStartup ? "opacity-65" : ""
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-mv-fg">
+                Khởi động ẩn dưới khay
+              </div>
+              <div className="text-[11px] text-mv-secondary mt-0.5 leading-snug">
+                Không bật cửa sổ lớn che màn hình lúc mới vào máy
+              </div>
+            </div>
+            <ToggleSwitch
+              disabled={!launchAtStartup}
+              checked={startMinimizedToTray}
+              label="Khởi động ẩn dưới khay hệ thống khi mở máy"
+              onChange={(checked) =>
+                onSaveSettings({ start_minimized_to_tray: checked })
+              }
+            />
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-mv-subtle bg-mv-elevated/70 flex items-center justify-between gap-3 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-mv-fg">
+                Đóng cửa sổ (×) ẩn xuống khay
+              </div>
+              <div className="text-[11px] text-mv-secondary mt-0.5 leading-snug">
+                Giữ P2P & Dịch vụ UAC trực tuyến khi đóng cửa sổ
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={minimizeToTray}
+              label="Thu gọn xuống khay hệ thống khi bấm nút đóng"
+              onChange={(checked) =>
+                onSaveSettings({ minimize_to_tray: checked })
+              }
+            />
+          </div>
+        </div>
+
+        {autostartBlockedReason && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{autostartBlockedReason}</span>
+          </div>
+        )}
+
+        {!autostartBlockedReason && autostartDisabledByOs && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              Mục khởi động MinViewer hiện đang bị tắt trong Windows Task Manager (Startup Apps). Hãy bật lại công tắc <strong>Khởi động cùng Windows</strong> ở trên để mở khóa tự động.
+            </span>
+          </div>
+        )}
+
+        {!autostartBlockedReason && isPortable && (
+          <div className="px-3.5 py-2 rounded-xl mv-glass-recessed text-[11px] text-mv-secondary">
+            Đang chạy <strong>Bản Portable</strong>: khi bật tự khởi động, Windows sẽ đăng ký đường dẫn tệp hiện tại. Nếu bạn di chuyển tệp <code>.exe</code> sang thư mục khác, hãy tắt rồi bật lại công tắc này.
+          </div>
+        )}
+
+        {settingsErrorMsg && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-mv-danger-soft border border-mv-danger-border text-mv-danger-fg text-xs">
+            {settingsErrorMsg}
+          </div>
+        )}
+
+        <div className="pt-2.5 flex flex-wrap items-center justify-between gap-3 border-t border-mv-subtle">
+          <span className="text-[11px] text-mv-secondary">
+            Nhấn chuột trái biểu tượng khay để mở lại nhanh • Nhấn chuột phải để sao chép ID & Mật khẩu hoặc thoát hẳn.
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void mvApi.hideToTray()}
+              className="px-3 py-1.5 rounded-xl mv-btn-glass text-mv-fg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <PanelBottomClose className="w-3.5 h-3.5" />
+              <span>Thu xuống khay ngay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void mvApi.quitApplication()}
+              className="px-3 py-1.5 rounded-xl bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>Thoát hoàn toàn</span>
+            </button>
+          </div>
         </div>
       </AuroraCard>
 

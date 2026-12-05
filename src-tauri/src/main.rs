@@ -78,7 +78,14 @@ fn main() {
     // (không cho phép sandbox của Edge WebView2 ghi dữ liệu), tự động chuyển sang thư mục ProgramData hợp lệ.
     ensure_writable_webview2_data_dir();
 
-    minviewer_lib::run();
+    let startup_opts = minviewer_lib::StartupOptions {
+        autostart: args.iter().any(|a| a == "--autostart"),
+        start_minimized: args.iter().any(|a| a == "--minimized" || a == "--tray"),
+        replace_instance: args.iter().any(|a| a == "--replace-instance"),
+        portable_flag: args.iter().any(|a| a == "--portable"),
+    };
+
+    minviewer_lib::run(startup_opts);
 }
 
 fn ensure_writable_webview2_data_dir() {

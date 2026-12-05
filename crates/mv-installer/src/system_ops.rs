@@ -19,6 +19,8 @@ pub const LEGACY_UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PreViewer";
 pub const LEGACY_PUBLISHER_REG_SUBKEY: &str = r"Software\PreViewer P2P";
 pub const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const STARTUP_APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 /// Cấu trúc tương thích 100% với `PersistedSettingsDisk` của `src-tauri/src/config.rs`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,12 @@ pub struct PersistedSettingsDiskCompat {
     #[serde(default = "default_lang")]
     pub language: String,
     #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
     pub saved_peers: Vec<serde_json::Value>,
     #[serde(default)]
     pub audit_logs: Vec<serde_json::Value>,
@@ -44,6 +52,10 @@ pub struct PersistedSettingsDiskCompat {
 
 fn default_lang() -> String {
     "vi".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -515,6 +527,7 @@ pub fn write_personalized_settings_to_dir(
             disk.theme = plan.theme.clone();
             disk.language = plan.language.clone();
             disk.preferred_codec = codec;
+            disk.launch_at_startup = plan.launch_at_startup;
             disk
         } else {
             default_persisted_from_plan(plan, codec)
@@ -543,6 +556,9 @@ fn default_persisted_from_plan(
         preferred_codec: codec,
         theme: plan.theme.clone(),
         language: plan.language.clone(),
+        launch_at_startup: plan.launch_at_startup,
+        start_minimized_to_tray: true,
+        minimize_to_tray: true,
         saved_peers: Vec::new(),
         audit_logs: Vec::new(),
         extra: serde_json::Map::new(),
@@ -870,10 +886,21 @@ pub fn start_menu_shortcut_path() -> Option<PathBuf> {
 pub fn configure_user_autostart(enable: bool, exe_path: &Path) -> Result<(), String> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     if enable {
-        let cmd = format!("\"{}\"", exe_path.display());
-        write_reg_string(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_PRODUCT_NAME, &cmd)
+        let cmd = format!("\"{}\" --autostart", exe_path.display());
+        write_reg_string(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_PRODUCT_NAME, &cmd)?;
+        delete_reg_value(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            APP_PRODUCT_NAME,
+        );
+        Ok(())
     } else {
         delete_reg_value(HKEY_CURRENT_USER, RUN_REG_SUBKEY, APP_PRODUCT_NAME);
+        delete_reg_value(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            APP_PRODUCT_NAME,
+        );
         Ok(())
     }
 }
@@ -1143,6 +1170,9 @@ mod tests {
         assert_eq!(updated.theme, "light");
         assert_eq!(updated.language, "en");
         assert_eq!(updated.preferred_codec, VideoCodec::H264AnnexB);
+        assert!(!updated.launch_at_startup);
+        assert!(updated.start_minimized_to_tray);
+        assert!(updated.minimize_to_tray);
         assert_eq!(
             updated.encrypted_unattended_dpapi_b64,
             "SECRET_DPAPI_BLOB_B64"

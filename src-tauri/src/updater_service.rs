@@ -395,6 +395,9 @@ pub async fn download_and_apply_update_cmd(
         new_version = %update_info.version,
         "Đang thoát tiến trình hiện tại để hoàn tất nâng cấp lên phiên bản mới"
     );
+    state
+        .explicit_quit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let app_exit = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;

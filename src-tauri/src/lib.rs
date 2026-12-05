@@ -1,13 +1,16 @@
+pub mod autostart;
 pub mod config;
 pub mod session_host;
 pub mod session_viewer;
+pub mod single_instance;
+pub mod tray;
 pub mod updater_service;
 pub mod window_effects;
 
 use config::{
-    decrypt_unattended_material_dpapi, encrypt_unattended_material_dpapi, identity_key_file_path,
-    load_settings_with_secret, push_audit_log, save_settings_with_secret, AppSettings,
-    SavedPeerEntry,
+    app_data_dir, decrypt_unattended_material_dpapi, encrypt_unattended_material_dpapi,
+    identity_key_file_path, load_settings_with_secret, push_audit_log, save_settings_with_secret,
+    AppSettings, SavedPeerEntry,
 };
 use parking_lot::RwLock;
 use mv_capture::list_system_monitors;
@@ -49,6 +52,15 @@ use tauri::{
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+/// Tùy chọn khởi chạy phiên GUI truyền từ `main.rs`
+#[derive(Debug, Clone, Default)]
+pub struct StartupOptions {
+    pub autostart: bool,
+    pub start_minimized: bool,
+    pub replace_instance: bool,
+    pub portable_flag: bool,
+}
+
 /// Trạng thái tổng thể của nút MinViewer trả về cho màn hình Dashboard chính
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeStatusSnapshot {
@@ -64,6 +76,8 @@ pub struct NodeStatusSnapshot {
     pub diagnostics: Option<NetworkDiagnostics>,
     pub settings: AppSettings,
     pub active_backdrop: String,
+    pub autostart_disabled_by_os: bool,
+    pub autostart_blocked_reason: Option<String>,
     pub active_host_sessions: Vec<IncomingHostSessionInfo>,
     pub active_viewer_sessions_count: usize,
 }
@@ -78,8 +92,12 @@ pub struct DirectoryListingDto {
 /// Bộ nhớ trạng thái toàn cục an toàn đa luồng của ứng dụng Tauri
 pub struct AppSharedState {
     pub os_version: String,
+    pub startup_opts: StartupOptions,
     pub settings: Arc<RwLock<AppSettings>>,
     pub active_backdrop: Arc<RwLock<String>>,
+    pub cached_partner_id: Arc<RwLock<Option<String>>>,
+    pub autostart_disabled_by_os: Arc<RwLock<bool>>,
+    pub autostart_blocked_reason: Arc<RwLock<Option<String>>>,
     pub encrypted_unattended_b64: Arc<RwLock<String>>,
     pub session_password: Arc<RwLock<String>>,
     pub session_material: Arc<RwLock<Option<DerivedPasswordMaterial>>>,
@@ -91,18 +109,30 @@ pub struct AppSharedState {
     pub host_sessions: Arc<RwLock<HashMap<String, Arc<ActiveHostSessionHandle>>>>,
     pub viewer_sessions: Arc<RwLock<HashMap<String, Arc<ActiveViewerSessionHandle>>>>,
     pub updater: Arc<UpdaterRuntimeState>,
+    pub explicit_quit: Arc<AtomicBool>,
     pub shutting_down: Arc<AtomicBool>,
     pub skip_service_stop_on_exit: Arc<AtomicBool>,
+    pub single_instance_guard: parking_lot::Mutex<Option<single_instance::SingleInstanceGuard>>,
+    pub tray_controller: parking_lot::RwLock<Option<tray::TrayController>>,
 }
 
 impl AppSharedState {
-    pub fn new() -> Self {
-        let (cfg, enc_b64) = load_settings_with_secret();
+    pub fn new(startup_opts: StartupOptions) -> Self {
+        let (mut cfg, enc_b64) = load_settings_with_secret();
         let unatt_mat = decrypt_unattended_material_dpapi(&enc_b64);
+        let auto_status = autostart::query_autostart_status();
+        if cfg.launch_at_startup != auto_status.enabled {
+            cfg.launch_at_startup = auto_status.enabled;
+            save_settings_with_secret(&cfg, &enc_b64);
+        }
         Self {
             os_version: detect_os_version_string(),
+            startup_opts,
             settings: Arc::new(RwLock::new(cfg)),
             active_backdrop: Arc::new(RwLock::new("fallback".into())),
+            cached_partner_id: Arc::new(RwLock::new(None)),
+            autostart_disabled_by_os: Arc::new(RwLock::new(auto_status.disabled_by_os)),
+            autostart_blocked_reason: Arc::new(RwLock::new(auto_status.blocked_reason)),
             encrypted_unattended_b64: Arc::new(RwLock::new(enc_b64)),
             session_password: Arc::new(RwLock::new(generate_session_password())),
             session_material: Arc::new(RwLock::new(None)),
@@ -114,8 +144,11 @@ impl AppSharedState {
             host_sessions: Arc::new(RwLock::new(HashMap::new())),
             viewer_sessions: Arc::new(RwLock::new(HashMap::new())),
             updater: Arc::new(UpdaterRuntimeState::new()),
+            explicit_quit: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             skip_service_stop_on_exit: Arc::new(AtomicBool::new(false)),
+            single_instance_guard: parking_lot::Mutex::new(None),
+            tray_controller: parking_lot::RwLock::new(None),
         }
     }
 
@@ -130,7 +163,13 @@ impl AppSharedState {
 
 impl Default for AppSharedState {
     fn default() -> Self {
-        Self::new()
+        Self::new(StartupOptions::default())
+    }
+}
+
+fn sync_tray_state(state: &Arc<AppSharedState>) {
+    if let Some(ctrl) = state.tray_controller.read().as_ref() {
+        ctrl.sync_from_state(state);
     }
 }
 
@@ -178,6 +217,8 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
     let (stop_tx, stop_rx) = watch::channel(false);
     *state.engine_stop_tx.write() = Some(stop_tx);
     *state.node.write().await = Some(node.clone());
+    *state.cached_partner_id.write() = Some(partner_id.clone());
+    sync_tray_state(&state);
     let _ = app.emit("node:ready", &partner_id);
 
     // 1. Chẩn đoán NAT & Xuất bản khe mã hóa lên Mainline DHT định kỳ (cập nhật lại mạng mỗi chu kỳ)
@@ -279,6 +320,7 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
                         }
 
                         let map_remove = state_acc.host_sessions.clone();
+                        let state_for_end = state_acc.clone();
                         let handle = spawn_verified_host_session(
                             app_acc.clone(),
                             verified,
@@ -286,10 +328,12 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
                             codec,
                             move |closed_id| {
                                 map_remove.write().remove(&closed_id);
+                                sync_tray_state(&state_for_end);
                             },
                         );
                         let sid = handle.info.read().session_id.clone();
                         state_acc.host_sessions.write().insert(sid, handle);
+                        sync_tray_state(&state_acc);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -358,6 +402,8 @@ async fn get_node_snapshot(
         diagnostics: state.diagnostics.read().clone(),
         settings: state.settings.read().clone(),
         active_backdrop: state.active_backdrop.read().clone(),
+        autostart_disabled_by_os: *state.autostart_disabled_by_os.read(),
+        autostart_blocked_reason: state.autostart_blocked_reason.read().clone(),
         active_host_sessions,
         active_viewer_sessions_count,
     })
@@ -497,6 +543,17 @@ async fn update_app_settings(
     new_settings.backdrop_material =
         window_effects::normalize_backdrop_material(&new_settings.backdrop_material).to_string();
 
+    let prev_autostart = state.settings.read().launch_at_startup;
+    if prev_autostart != new_settings.launch_at_startup {
+        let status = autostart::set_autostart_enabled(
+            new_settings.launch_at_startup,
+            state.startup_opts.portable_flag,
+        )?;
+        *state.autostart_disabled_by_os.write() = status.disabled_by_os;
+        *state.autostart_blocked_reason.write() = status.blocked_reason;
+        new_settings.launch_at_startup = status.enabled;
+    }
+
     let (restart_net, hostname_changed, republish_dht, appearance_changed) = {
         let enc = state.encrypted_unattended_b64.read().clone();
         let has_pw = !enc.is_empty();
@@ -534,6 +591,7 @@ async fn update_app_settings(
         }
     }
 
+    sync_tray_state(state.inner());
     let _ = app.emit("settings:updated", &new_settings);
 
     if restart_net {
@@ -974,12 +1032,27 @@ fn elevate_current_app_cmd(
     if is_process_elevated() {
         return Ok(());
     }
-    relaunch_as_administrator(&[])?;
+    relaunch_as_administrator(&["--replace-instance"])?;
+    // Nhả Mutex đơn tiến trình ngay để bản Administrator vừa gọi có thể tiếp quản suôn sẻ
+    *state.single_instance_guard.lock() = None;
+    state.explicit_quit.store(true, Ordering::SeqCst);
     // Phiên bản Administrator vừa được khởi chạy kế tiếp — không dừng MinViewerService khi thoát tiến trình cũ
     state
         .skip_service_stop_on_exit
         .store(true, Ordering::SeqCst);
     app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_to_tray_cmd(app: AppHandle) -> Result<(), String> {
+    tray::hide_main_window_to_tray(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_application_cmd(app: AppHandle, state: State<'_, Arc<AppSharedState>>) -> Result<(), String> {
+    tray::request_explicit_quit(&app, state.inner());
     Ok(())
 }
 
@@ -1040,6 +1113,11 @@ fn shutdown_app_runtime(state: &Arc<AppSharedState>) {
         .await;
     });
 
+    if let Some(guard) = state.single_instance_guard.lock().take() {
+        guard.shutdown_and_release();
+    }
+    *state.tray_controller.write() = None;
+
     if !state.skip_service_stop_on_exit.load(Ordering::SeqCst)
         && !mv_service::has_other_gui_instance_for_current_exe()
     {
@@ -1049,7 +1127,7 @@ fn shutdown_app_runtime(state: &Arc<AppSharedState>) {
     }
 }
 
-pub fn run() {
+pub fn run(startup_opts: StartupOptions) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -1058,19 +1136,43 @@ pub fn run() {
         )
         .try_init();
 
-    let shared_state = Arc::new(AppSharedState::new());
+    // Bảo vệ Đơn tiến trình: nếu MinViewer đã chạy (kể cả đang ẩn dưới khay hệ thống), đánh thức cửa sổ cũ rồi thoát
+    let silent_launch = startup_opts.autostart || startup_opts.start_minimized;
+    let instance_guard = match single_instance::acquire_or_wake_existing(
+        &app_data_dir(),
+        silent_launch,
+        startup_opts.replace_instance,
+    ) {
+        single_instance::InstanceAcquireResult::Primary(guard) => guard,
+        single_instance::InstanceAcquireResult::SecondaryExit => {
+            info!("Phát hiện phiên MinViewer đang hoạt động — đã gửi tín hiệu đánh thức cửa sổ chính");
+            return;
+        }
+    };
+
+    let shared_state = Arc::new(AppSharedState::new(startup_opts.clone()));
+    *shared_state.single_instance_guard.lock() = Some(instance_guard);
     let state_for_setup = shared_state.clone();
     let state_for_exit = shared_state.clone();
 
     let app = tauri::Builder::default()
         .manage(shared_state)
         .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { .. } if window.label() == "main" => {
-                // Đóng cửa sổ chính sẽ đóng toàn bộ cửa sổ phiên phụ để không còn tiến trình MinViewer chạy ngầm
-                let app_handle = window.app_handle();
-                for (lbl, win) in app_handle.webview_windows() {
-                    if lbl != "main" {
-                        let _ = win.destroy();
+            WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                let st = window.app_handle().state::<Arc<AppSharedState>>();
+                let should_hide = !st.explicit_quit.load(Ordering::SeqCst)
+                    && st.settings.read().minimize_to_tray;
+                if should_hide {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("tray:minimized", ());
+                } else {
+                    // Đóng cửa sổ chính khi tắt chế độ ẩn khay (hoặc Thoát hoàn toàn) sẽ đóng mọi cửa sổ phiên phụ
+                    let app_handle = window.app_handle();
+                    for (lbl, win) in app_handle.webview_windows() {
+                        if lbl != "main" {
+                            let _ = win.destroy();
+                        }
                     }
                 }
             }
@@ -1090,6 +1192,31 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = state_for_setup.clone();
+
+            // 1. Dựng biểu tượng & menu chuột phải dưới khay hệ thống Windows
+            match tray::setup_tray(app, st.clone()) {
+                Ok(ctrl) => {
+                    *st.tray_controller.write() = Some(ctrl);
+                }
+                Err(e) => {
+                    warn!("Không thể khởi tạo biểu tượng khay hệ thống: {e}");
+                }
+            }
+
+            // 2. Lắng nghe tín hiệu đánh thức cửa sổ chính khi người dùng mở lại lối tắt Desktop/Start Menu
+            {
+                let wake_handle = handle.clone();
+                let wake_state = st.clone();
+                if let Some(guard) = st.single_instance_guard.lock().as_ref() {
+                    guard.start_wake_listener(move || {
+                        tray::restore_main_window(&wake_handle, &wake_state);
+                    });
+                }
+            }
+
+            // 3. Áp dụng kính mờ DWM bản địa trước khi hiển thị (Zero-Flash khi khởi động ẩn cùng Windows)
+            let start_hidden = st.startup_opts.start_minimized
+                || (st.startup_opts.autostart && st.settings.read().start_minimized_to_tray);
             if let Some(main_win) = app.get_webview_window("main") {
                 let (theme, material) = {
                     let s = st.settings.read();
@@ -1098,9 +1225,16 @@ pub fn run() {
                 let applied = window_effects::apply_native_backdrop(&main_win, &theme, &material);
                 *st.active_backdrop.write() = applied.clone();
                 let _ = handle.emit("window:backdrop-changed", &applied);
+
+                if !start_hidden {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                } else {
+                    info!("MinViewer khởi động ẩn dưới khay hệ thống (Chế độ Tự khởi động / --minimized)");
+                }
             }
 
-            // Tự động bật lại MinViewerService (chế độ On-Demand, không cần UAC) khi mở ứng dụng
+            // 4. Tự động bật lại MinViewerService (chế độ On-Demand, không cần UAC) khi mở ứng dụng
             {
                 let handle_svc = handle.clone();
                 let st_svc = st.clone();
@@ -1161,6 +1295,8 @@ pub fn run() {
             cancel_file_transfer_cmd,
             manage_uac_service_cmd,
             elevate_current_app_cmd,
+            hide_to_tray_cmd,
+            quit_application_cmd,
             get_update_status_cmd,
             check_for_updates_cmd,
             skip_update_version_cmd,
@@ -1170,9 +1306,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building MinViewer Tauri application");
 
-    app.run(move |_app_handle, event| {
-        if matches!(event, RunEvent::Exit) {
+    app.run(move |_app_handle, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
+            if code.is_none()
+                && !state_for_exit.explicit_quit.load(Ordering::SeqCst)
+                && state_for_exit.settings.read().minimize_to_tray
+            {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             shutdown_app_runtime(&state_for_exit);
         }
+        _ => {}
     });
 }

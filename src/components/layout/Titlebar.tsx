@@ -25,6 +25,7 @@ interface Props {
   updateAvailableVersion?: string | null;
   isDownloadingUpdate?: boolean;
   onOpenUpdateModal?: () => void;
+  minimizeToTray?: boolean;
 }
 
 export const Titlebar: React.FC<Props> = ({
@@ -37,6 +38,7 @@ export const Titlebar: React.FC<Props> = ({
   updateAvailableVersion,
   isDownloadingUpdate,
   onOpenUpdateModal,
+  minimizeToTray = true,
 }) => {
   const natBadge = (() => {
     if (!diagnostics) {
@@ -95,7 +97,7 @@ export const Titlebar: React.FC<Props> = ({
               MinViewer
             </span>
             <span className="font-mono text-[10px] font-medium px-2 py-0.5 rounded-full bg-mv-elevated/80 border border-mv-subtle text-mv-secondary shadow-[inset_0_1px_0_var(--mv-specular-top)]">
-              v{appVersion || "0.3.2"} • P2P
+              v{appVersion || "0.3.3"} • P2P
             </span>
           </div>
         </div>
@@ -224,7 +226,11 @@ export const Titlebar: React.FC<Props> = ({
           type="button"
           onClick={() => mvApi.windowClose()}
           className="h-full w-11 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white transition-colors cursor-pointer"
-          title="Đóng"
+          title={
+            minimizeToTray
+              ? "Thu gọn xuống khay hệ thống (chuột phải biểu tượng khay để thoát hẳn)"
+              : "Đóng hoàn toàn"
+          }
         >
           <X className="w-4 h-4" />
         </button>

@@ -34,6 +34,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_backdrop_material() -> String {
     "acrylic".into()
 }
@@ -56,6 +60,12 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
     #[serde(default)]
@@ -83,6 +93,12 @@ struct PersistedSettingsDisk {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
     pub skipped_update_version: Option<String>,
     #[serde(default)]
     pub update_manifest_url: Option<String>,
@@ -107,6 +123,9 @@ impl Default for AppSettings {
             backdrop_material: default_backdrop_material(),
             language: default_language(),
             auto_check_updates: true,
+            launch_at_startup: false,
+            start_minimized_to_tray: true,
+            minimize_to_tray: true,
             skipped_update_version: None,
             update_manifest_url: None,
             saved_peers: Vec::new(),
@@ -251,6 +270,9 @@ pub fn load_settings_with_secret() -> (AppSettings, String) {
                 backdrop_material: disk.backdrop_material,
                 language: disk.language,
                 auto_check_updates: disk.auto_check_updates,
+                launch_at_startup: disk.launch_at_startup,
+                start_minimized_to_tray: disk.start_minimized_to_tray,
+                minimize_to_tray: disk.minimize_to_tray,
                 skipped_update_version: disk.skipped_update_version,
                 update_manifest_url: disk.update_manifest_url,
                 saved_peers: disk.saved_peers,
@@ -275,6 +297,9 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
         backdrop_material: cfg.backdrop_material.clone(),
         language: cfg.language.clone(),
         auto_check_updates: cfg.auto_check_updates,
+        launch_at_startup: cfg.launch_at_startup,
+        start_minimized_to_tray: cfg.start_minimized_to_tray,
+        minimize_to_tray: cfg.minimize_to_tray,
         skipped_update_version: cfg.skipped_update_version.clone(),
         update_manifest_url: cfg.update_manifest_url.clone(),
         saved_peers: cfg.saved_peers.clone(),
@@ -355,6 +380,9 @@ mod tests {
         assert_eq!(parsed.theme, "light");
         assert_eq!(parsed.backdrop_material, "acrylic");
         assert!(parsed.auto_check_updates);
+        assert!(!parsed.launch_at_startup);
+        assert!(parsed.start_minimized_to_tray);
+        assert!(parsed.minimize_to_tray);
         assert!(parsed.skipped_update_version.is_none());
     }
 }

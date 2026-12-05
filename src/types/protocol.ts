@@ -85,6 +85,9 @@ export interface AppSettings {
   backdrop_material?: BackdropMaterial;
   language?: string;
   auto_check_updates: boolean;
+  launch_at_startup?: boolean;
+  start_minimized_to_tray?: boolean;
+  minimize_to_tray?: boolean;
   skipped_update_version: string | null;
   update_manifest_url: string | null;
   saved_peers: SavedPeerEntry[];
@@ -114,6 +117,8 @@ export interface NodeStatusSnapshot {
   diagnostics: NetworkDiagnostics | null;
   settings: AppSettings;
   active_backdrop?: string;
+  autostart_disabled_by_os?: boolean;
+  autostart_blocked_reason?: string | null;
   active_host_sessions: IncomingHostSessionInfo[];
   active_viewer_sessions_count: number;
 }

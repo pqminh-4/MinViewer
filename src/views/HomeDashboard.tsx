@@ -17,6 +17,7 @@ import {
   Monitor,
   MonitorSmartphone,
   MousePointerClick,
+  Power,
   Radio,
   RefreshCw,
   Settings,
@@ -123,6 +124,7 @@ export const HomeDashboard: React.FC = () => {
 
   const [serviceBusy, setServiceBusy] = useState(false);
   const [diagRefreshing, setDiagRefreshing] = useState(false);
+  const [settingsErrorMsg, setSettingsErrorMsg] = useState<string | null>(null);
 
   // Trạng thái Tự động Cập nhật (Auto-Updater)
   const [updater, setUpdater] = useState<UpdaterUiSnapshot | null>(null);
@@ -162,6 +164,10 @@ export const HomeDashboard: React.FC = () => {
       mvApi.subscribeEvent("node:dht-status", () => void reloadSnapshot()),
       mvApi.subscribeEvent("service:state-changed", () => void reloadSnapshot()),
       mvApi.subscribeEvent("host:session-started", () => void reloadSnapshot()),
+      mvApi.subscribeEvent<AppSettings>("settings:updated", (updated) => {
+        setSnapshot((prev) => (prev ? { ...prev, settings: updated } : prev));
+        void reloadSnapshot();
+      }),
       mvApi.subscribeEvent<string>("window:backdrop-changed", (mode) => {
         if (mode) setActiveBackdrop(mode);
       }),
@@ -263,9 +269,18 @@ export const HomeDashboard: React.FC = () => {
 
   const handleSaveSettings = async (patch: Partial<AppSettings>) => {
     if (!snapshot) return;
+    setSettingsErrorMsg(null);
     const next: AppSettings = { ...snapshot.settings, ...patch };
     setSnapshot({ ...snapshot, settings: next });
-    await mvApi.updateAppSettings(next);
+    try {
+      await mvApi.updateAppSettings(next);
+      if ("launch_at_startup" in patch) {
+        await reloadSnapshot();
+      }
+    } catch (err) {
+      setSettingsErrorMsg(String(err));
+      await reloadSnapshot();
+    }
   };
 
   const handleCommitDeviceName = async () => {
@@ -487,6 +502,7 @@ export const HomeDashboard: React.FC = () => {
         }
         updateAvailableVersion={visibleAvailableUpdate?.version ?? null}
         isDownloadingUpdate={updater?.downloading ?? false}
+        minimizeToTray={snapshot?.settings.minimize_to_tray ?? true}
         onOpenUpdateModal={() => {
           setUpdateErrorMsg(null);
           setUpdateModalOpen(true);
@@ -561,52 +577,66 @@ export const HomeDashboard: React.FC = () => {
             </nav>
           </div>
 
-          {/* Bottom UAC Session 0 Security Card */}
-          <div className="p-3 rounded-xl mv-glass-recessed text-xs space-y-2">
-            <div className="flex items-center justify-between gap-1">
-              <span className="font-semibold text-[11px] text-mv-secondary flex items-center gap-1.5 whitespace-nowrap">
-                <Shield className="w-3.5 h-3.5 text-mv-accent-fg shrink-0" />
-                UAC Service
-              </span>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap border ${
-                  snapshot?.service_state === "Running"
-                    ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+          {/* Bottom UAC Session 0 Security Card + Explicit Quit */}
+          <div className="space-y-2">
+            <div className="p-3 rounded-xl mv-glass-recessed text-xs space-y-2">
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-semibold text-[11px] text-mv-secondary flex items-center gap-1.5 whitespace-nowrap">
+                  <Shield className="w-3.5 h-3.5 text-mv-accent-fg shrink-0" />
+                  UAC Service
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap border ${
+                    snapshot?.service_state === "Running"
+                      ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                      : snapshot?.service_state === "Stopped"
+                      ? "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
+                      : snapshot?.is_elevated_admin
+                      ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
+                      : "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
+                  }`}
+                >
+                  {snapshot?.service_state === "Running"
+                    ? "Hoạt động"
                     : snapshot?.service_state === "Stopped"
-                    ? "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
+                    ? "Đang dừng"
                     : snapshot?.is_elevated_admin
-                    ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
-                    : "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
-                }`}
-              >
+                    ? "Admin"
+                    : "Chuẩn"}
+                </span>
+              </div>
+              <p className="text-[10.5px] leading-snug text-mv-muted font-mono">
                 {snapshot?.service_state === "Running"
-                  ? "Hoạt động"
+                  ? "Session 0 • Xuyên UAC & Win+L"
                   : snapshot?.service_state === "Stopped"
-                  ? "Đang dừng"
-                  : snapshot?.is_elevated_admin
-                  ? "Admin"
-                  : "Chuẩn"}
-              </span>
+                  ? "Dịch vụ đã cài nhưng đang dừng."
+                  : "Bật dịch vụ nền để điều khiển hộp thoại UAC."}
+              </p>
+              {snapshot?.service_state !== "Running" && (
+                <button
+                  type="button"
+                  disabled={serviceBusy}
+                  onClick={() => void handleManageService(true)}
+                  className="w-full py-1.5 rounded-lg mv-btn-aurora text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {serviceBusy
+                    ? "Đang xử lý..."
+                    : snapshot?.service_state === "Stopped"
+                    ? "Khởi động lại Dịch vụ UAC"
+                    : "Bật Dịch vụ UAC"}
+                </button>
+              )}
             </div>
-            <p className="text-[10.5px] leading-snug text-mv-muted font-mono">
-              {snapshot?.service_state === "Running"
-                ? "Session 0 • Xuyên UAC & Win+L"
-                : snapshot?.service_state === "Stopped"
-                ? "Dịch vụ đã cài nhưng đang dừng."
-                : "Bật dịch vụ nền để điều khiển hộp thoại UAC."}
-            </p>
-            {snapshot?.service_state !== "Running" && (
+
+            {(snapshot?.settings.minimize_to_tray ?? true) && (
               <button
                 type="button"
-                disabled={serviceBusy}
-                onClick={() => void handleManageService(true)}
-                className="w-full py-1.5 rounded-lg mv-btn-aurora text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                onClick={() => void mvApi.quitApplication()}
+                title="Đóng hoàn toàn ứng dụng và dừng sạch Dịch vụ nền MinViewerService"
+                className="w-full px-3 py-2 rounded-xl border border-mv-subtle bg-mv-elevated/55 hover:bg-mv-danger-soft hover:border-mv-danger-border hover:text-mv-danger-fg text-[11px] font-semibold text-mv-secondary flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
-                {serviceBusy
-                  ? "Đang xử lý..."
-                  : snapshot?.service_state === "Stopped"
-                  ? "Khởi động lại Dịch vụ UAC"
-                  : "Bật Dịch vụ UAC"}
+                <Power className="w-3.5 h-3.5" />
+                <span>Thoát hoàn toàn</span>
               </button>
             )}
           </div>
@@ -1259,6 +1289,7 @@ export const HomeDashboard: React.FC = () => {
                   onSaveUnattended={(e) => void handleSaveUnattendedPassword(e)}
                   onClearUnattended={() => void handleClearUnattendedPassword()}
                   onSaveSettings={(patch) => void handleSaveSettings(patch)}
+                  settingsErrorMsg={settingsErrorMsg}
                   diagRefreshing={diagRefreshing}
                   onRefreshDiagnostics={() => void handleRefreshDiagnostics()}
                   serviceBusy={serviceBusy}

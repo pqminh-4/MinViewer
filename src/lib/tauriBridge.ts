@@ -31,7 +31,7 @@ export function formatPartnerIdDisplay(raw: string): string {
 }
 
 const DEMO_SNAPSHOT: NodeStatusSnapshot = {
-  app_version: "0.3.2",
+  app_version: "0.3.3",
   install_flavor: "Installed",
   partner_id: "842915307",
   formatted_partner_id: "842 915 307",
@@ -64,18 +64,23 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
     theme: "dark",
     backdrop_material: "acrylic",
     auto_check_updates: true,
+    launch_at_startup: false,
+    start_minimized_to_tray: true,
+    minimize_to_tray: true,
     skipped_update_version: null,
     update_manifest_url: null,
     saved_peers: [],
     audit_logs: [],
   },
   active_backdrop: "fallback",
+  autostart_disabled_by_os: false,
+  autostart_blocked_reason: null,
   active_host_sessions: [],
   active_viewer_sessions_count: 0,
 };
 
 const DEMO_UPDATER: UpdaterUiSnapshot = {
-  current_version: "0.3.2",
+  current_version: "0.3.3",
   install_flavor: "Installed",
   checking: false,
   downloading: false,
@@ -309,6 +314,16 @@ export const mvApi = {
   async elevateCurrentApp(): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke("elevate_current_app_cmd");
+  },
+
+  async hideToTray(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("hide_to_tray_cmd");
+  },
+
+  async quitApplication(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("quit_application_cmd");
   },
 
   async getUpdateStatus(): Promise<UpdaterUiSnapshot> {
