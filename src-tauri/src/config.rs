@@ -39,7 +39,20 @@ fn default_true() -> bool {
 }
 
 fn default_backdrop_material() -> String {
-    "acrylic".into()
+    "mica".into()
+}
+
+fn default_performance_mode() -> String {
+    "balanced".into()
+}
+
+/// Chuẩn hóa chế độ hiệu năng (`full` | `balanced` | `low_spec`)
+pub fn normalize_performance_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" | "rich" | "quality" => "full",
+        "low_spec" | "low-spec" | "lite" | "performance" => "low_spec",
+        _ => "balanced",
+    }
 }
 
 /// Cấu hình giao diện & vận hành gửi qua lại giữa Backend và Frontend (KHÔNG chứa mật khẩu văn bản thuần!)
@@ -56,6 +69,8 @@ pub struct AppSettings {
     pub theme: String,
     #[serde(default = "default_backdrop_material")]
     pub backdrop_material: String,
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
@@ -88,6 +103,8 @@ struct PersistedSettingsDisk {
     pub theme: String,
     #[serde(default = "default_backdrop_material")]
     pub backdrop_material: String,
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
@@ -121,6 +138,7 @@ impl Default for AppSettings {
             preferred_codec: VideoCodec::DirtyTilesJpeg,
             theme: "dark".into(),
             backdrop_material: default_backdrop_material(),
+            performance_mode: default_performance_mode(),
             language: default_language(),
             auto_check_updates: true,
             launch_at_startup: false,
@@ -268,6 +286,7 @@ pub fn load_settings_with_secret() -> (AppSettings, String) {
                 preferred_codec: disk.preferred_codec,
                 theme: disk.theme,
                 backdrop_material: disk.backdrop_material,
+                performance_mode: normalize_performance_mode(&disk.performance_mode).into(),
                 language: disk.language,
                 auto_check_updates: disk.auto_check_updates,
                 launch_at_startup: disk.launch_at_startup,
@@ -295,6 +314,7 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
         preferred_codec: cfg.preferred_codec,
         theme: cfg.theme.clone(),
         backdrop_material: cfg.backdrop_material.clone(),
+        performance_mode: normalize_performance_mode(&cfg.performance_mode).into(),
         language: cfg.language.clone(),
         auto_check_updates: cfg.auto_check_updates,
         launch_at_startup: cfg.launch_at_startup,
@@ -378,11 +398,21 @@ mod tests {
         let parsed: PersistedSettingsDisk = serde_json::from_str(legacy_json).expect("parse legacy");
         assert_eq!(parsed.language, "vi");
         assert_eq!(parsed.theme, "light");
-        assert_eq!(parsed.backdrop_material, "acrylic");
+        assert_eq!(parsed.backdrop_material, "mica");
+        assert_eq!(parsed.performance_mode, "balanced");
         assert!(parsed.auto_check_updates);
         assert!(!parsed.launch_at_startup);
         assert!(parsed.start_minimized_to_tray);
         assert!(parsed.minimize_to_tray);
         assert!(parsed.skipped_update_version.is_none());
+    }
+
+    #[test]
+    fn normalize_performance_mode_handles_aliases() {
+        assert_eq!(normalize_performance_mode("full"), "full");
+        assert_eq!(normalize_performance_mode("RICH"), "full");
+        assert_eq!(normalize_performance_mode("low_spec"), "low_spec");
+        assert_eq!(normalize_performance_mode("lite"), "low_spec");
+        assert_eq!(normalize_performance_mode("unknown"), "balanced");
     }
 }

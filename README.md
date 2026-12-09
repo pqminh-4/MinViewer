@@ -5,7 +5,7 @@
 <h1 align="center">MinViewer — Điều khiển Máy tính Từ xa P2P Không Server</h1>
 
 <p align="center">
-  <strong>100% P2P QUIC TLS 1.3 + SPAKE2 Zero-Knowledge • 60 FPS WebCodecs • BLAKE3 File Transfer • Windows 11 Acrylic/Mica Glassmorphism</strong>
+  <strong>100% P2P QUIC TLS 1.3 + SPAKE2 Zero-Knowledge • 60 FPS WebCodecs • BLAKE3 File Transfer • Refined Minimalist Studio & Low-Spec Mode</strong>
 </p>
 
 ---

@@ -21,7 +21,7 @@ import type {
   FileTransferProgressEvent,
   RemoteFileEntry,
 } from "../../types/protocol";
-import { MV_SPRING_SMOOTH, StatusDot } from "../ui/Primitives";
+import { MV_TRANSITION_MODAL, StatusDot, StudioBadge } from "../ui/Primitives";
 
 interface Props {
   open: boolean;
@@ -224,12 +224,12 @@ export const FileTransferDrawer: React.FC<Props> = ({
     onNavigate: (path: string) => void,
     extraActions?: React.ReactNode
   ) => (
-    <div className="flex-1 flex flex-col min-w-0 bg-mv-panel/80 backdrop-blur-xl border border-mv-subtle rounded-2xl overflow-hidden shadow-[inset_0_1px_0_var(--mv-specular-top)]">
-      <div className="px-3.5 py-2.5 bg-mv-elevated/75 border-b border-mv-subtle space-y-2">
+    <div className="flex-1 flex flex-col min-w-0 bg-mv-panel border border-mv-subtle rounded-xl overflow-hidden">
+      <div className="px-3.5 py-2.5 bg-mv-elevated border-b border-mv-subtle space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <StatusDot color={dotColor} size="sm" />
-            <span className="text-xs font-bold text-mv-fg truncate">
+            <span className="text-[12.5px] font-semibold text-mv-fg truncate">
               {title}
             </span>
           </div>
@@ -241,7 +241,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                 if (listing.parent_path !== null)
                   onNavigate(listing.parent_path);
               }}
-              className="p-1 rounded-lg hover:bg-mv-hover disabled:opacity-35 text-mv-secondary hover:text-mv-fg cursor-pointer"
+              className="p-1 rounded-md hover:bg-mv-hover disabled:opacity-35 text-mv-secondary hover:text-mv-fg cursor-pointer"
               title="Lên thư mục cha"
             >
               <ArrowUp className="w-3.5 h-3.5" />
@@ -249,7 +249,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => onNavigate(listing.current_path)}
-              className="p-1 rounded-lg hover:bg-mv-hover text-mv-secondary hover:text-mv-fg cursor-pointer"
+              className="p-1 rounded-md hover:bg-mv-hover text-mv-secondary hover:text-mv-fg cursor-pointer"
               title="Làm mới"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -258,19 +258,19 @@ export const FileTransferDrawer: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="px-2.5 py-1.5 rounded-lg mv-glass-recessed font-mono text-[11px] text-mv-secondary truncate">
+        <div className="px-2.5 py-1.5 rounded-lg mv-surface-recessed font-mono text-[11px] text-mv-secondary truncate">
           {listing.current_path || fallbackPath}
         </div>
       </div>
 
-      <div className="px-3.5 py-1.5 bg-mv-recessed/70 border-b border-mv-subtle flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+      <div className="px-3.5 py-1.5 bg-mv-recessed border-b border-mv-subtle flex items-center justify-between text-[11px] font-semibold text-mv-muted">
         <span>Tên tệp / thư mục</span>
         <span>Kích thước</span>
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-mv-subtle">
         {listing.entries.length === 0 ? (
-          <div className="p-6 text-center text-xs text-mv-muted">
+          <div className="p-6 text-center text-[12.5px] text-mv-muted">
             Thư mục trống
           </div>
         ) : (
@@ -283,10 +283,10 @@ export const FileTransferDrawer: React.FC<Props> = ({
                 onDoubleClick={() => {
                   if (entry.is_dir) onNavigate(entry.full_path);
                 }}
-                className={`px-3.5 py-1.5 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                className={`px-3.5 py-2 flex items-center justify-between gap-2 text-[12.5px] cursor-pointer transition-colors ${
                   isSel
-                    ? "bg-mv-accent-soft text-mv-accent-fg font-semibold border-l-2 border-l-indigo-400"
-                    : "hover:bg-mv-hover/60 text-mv-fg"
+                    ? "bg-mv-accent-soft text-mv-accent-fg font-medium border-l-2 border-l-mv-accent"
+                    : "hover:bg-mv-hover text-mv-fg"
                 }`}
               >
                 <div className="flex items-center gap-2 min-w-0">
@@ -320,26 +320,26 @@ export const FileTransferDrawer: React.FC<Props> = ({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          className="fixed inset-0 z-40 bg-black/65 backdrop-blur-md flex items-center justify-center p-4"
+          transition={{ duration: 0.14 }}
+          className="fixed inset-0 z-40 mv-modal-backdrop flex items-center justify-center p-4"
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.96, y: 12 }}
+            initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 10 }}
-            transition={MV_SPRING_SMOOTH}
-            className="w-full max-w-5xl h-[84vh] rounded-2xl mv-glass-floating flex flex-col overflow-hidden"
+            exit={{ opacity: 0, scale: 0.98 }}
+            transition={MV_TRANSITION_MODAL}
+            className="w-full max-w-5xl h-[84vh] rounded-xl mv-surface-floating flex flex-col overflow-hidden"
           >
-            {/* Top Window Header */}
-            <div className="px-4 py-3 bg-mv-elevated/80 border-b border-mv-subtle mv-aurora-divider flex items-center justify-between">
+            {/* Header */}
+            <div className="px-4 py-3 bg-mv-elevated border-b border-mv-subtle flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <StatusDot color="accent" pulse size="sm" />
-                <h3 className="text-xs font-bold text-mv-fg">
+                <StatusDot color="accent" size="sm" />
+                <h3 className="text-[13.5px] font-semibold text-mv-fg">
                   Trình Quản lý & Truyền Tệp Đa Luồng QUIC
                 </h3>
-                <span className="font-mono text-[10px] font-semibold px-2.5 py-0.5 rounded-full bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg">
+                <StudioBadge tone="emerald" mono>
                   BLAKE3 Verified
-                </span>
+                </StudioBadge>
               </div>
               <button
                 type="button"
@@ -351,7 +351,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
             </div>
 
             {errorMsg && (
-              <div className="mx-4 mt-3 px-3 py-2 rounded-xl bg-mv-danger-soft border border-mv-danger-border text-xs text-mv-danger-fg flex items-center justify-between gap-2">
+              <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg flex items-center justify-between gap-2">
                 <span>{errorMsg}</span>
                 <button
                   type="button"
@@ -363,8 +363,8 @@ export const FileTransferDrawer: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Action Command Bar */}
-            <div className="px-4 py-2.5 bg-mv-panel/55 border-b border-mv-subtle flex flex-wrap items-center justify-between gap-3">
+            {/* Command Bar */}
+            <div className="px-4 py-2.5 bg-mv-panel border-b border-mv-subtle flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -372,7 +372,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                     !selectedLocal || selectedLocal.is_dir || isLocalSelectedBusy
                   }
                   onClick={() => void handleUploadSelected()}
-                  className="px-3.5 py-1.5 rounded-xl mv-btn-aurora disabled:opacity-35 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg mv-btn-primary disabled:opacity-35 text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
                   title={
                     remoteDir.current_path === ""
                       ? "Sẽ lưu vào thư mục Downloads mặc định của đối tác"
@@ -398,7 +398,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                     isRemoteSelectedBusy
                   }
                   onClick={() => void handleDownloadSelected()}
-                  className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 border border-white/20 hover:brightness-110 disabled:opacity-35 text-xs font-semibold text-white flex items-center gap-1.5 transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_4px_14px_-4px_rgba(16,185,129,0.55)] cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg bg-mv-emerald hover:brightness-105 disabled:opacity-35 text-[12px] font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
                   title={
                     localDir.current_path === ""
                       ? "Sẽ lưu vào thư mục Downloads trên máy của bạn"
@@ -415,19 +415,19 @@ export const FileTransferDrawer: React.FC<Props> = ({
                 </button>
               </div>
 
-              <div className="text-[11px] font-mono text-mv-muted">
+              <div className="text-[11.5px] font-mono text-mv-muted">
                 {loadingRemote ? (
-                  <span className="text-mv-accent-fg animate-pulse">
+                  <span className="text-mv-accent-fg">
                     Đang đồng bộ danh sách tệp từ xa...
                   </span>
                 ) : (
-                  <span>Kênh truyền: 256 KB/chunk • Tự động Resume</span>
+                  <span>256 KB/chunk • Tự động Resume</span>
                 )}
               </div>
             </div>
 
-            {/* Dual File Explorer Panes */}
-            <div className="flex-1 min-h-0 p-4 flex flex-col md:flex-row gap-3.5">
+            {/* Dual Panes */}
+            <div className="flex-1 min-h-0 p-4 flex flex-col md:flex-row gap-3.5 bg-mv-canvas">
               {renderPane(
                 "accent",
                 "Máy tính của bạn (Cục bộ)",
@@ -451,7 +451,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => void handleCreateRemoteFolder()}
-                      className="p-1 rounded-lg hover:bg-mv-hover text-mv-secondary hover:text-mv-fg cursor-pointer"
+                      className="p-1 rounded-md hover:bg-mv-hover text-mv-secondary hover:text-mv-fg cursor-pointer"
                       title="Tạo thư mục mới"
                     >
                       <FolderPlus className="w-3.5 h-3.5" />
@@ -461,7 +461,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => void handleDeleteRemote()}
-                      className="p-1 rounded-lg hover:bg-mv-danger-soft text-mv-danger-fg cursor-pointer"
+                      className="p-1 rounded-md hover:bg-mv-danger-soft text-mv-danger-fg cursor-pointer"
                       title="Xóa mục đã chọn"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -471,20 +471,16 @@ export const FileTransferDrawer: React.FC<Props> = ({
               )}
             </div>
 
-            {/* BLAKE3 Transfer Queue Footer */}
+            {/* Transfer Queue Footer */}
             {transfers.length > 0 && (
-              <div className="px-4 py-3 border-t border-mv-subtle bg-mv-panel/85 max-h-40 overflow-y-auto space-y-2">
-                <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+              <div className="px-4 py-3 border-t border-mv-subtle bg-mv-panel max-h-40 overflow-y-auto space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-mv-secondary">
                   <span className="flex items-center gap-1.5">
-                    <StatusDot
-                      color="accent"
-                      pulse={runningCount > 0}
-                      size="xs"
-                    />
+                    <StatusDot color="accent" size="xs" />
                     Hàng đợi truyền tệp ({transfers.length} tác vụ
                     {runningCount > 0 ? ` • ${runningCount} đang chạy` : ""})
                   </span>
-                  <span className="font-mono">QUIC Parallel Streams</span>
+                  <span className="font-mono text-mv-muted">QUIC Parallel</span>
                 </div>
 
                 {transfers.map((t) => {
@@ -500,26 +496,27 @@ export const FileTransferDrawer: React.FC<Props> = ({
                   return (
                     <div
                       key={t.transfer_id}
-                      className="mv-glass-recessed rounded-xl px-3 py-2 space-y-1.5 text-xs"
+                      className="mv-surface-recessed rounded-lg px-3 py-2 space-y-1.5 text-[12px]"
                     >
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-mono font-bold text-[9.5px] uppercase shrink-0 ${
+                          <StudioBadge
+                            mono
+                            tone={
                               t.status === "completed"
-                                ? "bg-mv-emerald-soft text-mv-emerald-fg"
+                                ? "emerald"
                                 : t.direction === "upload"
-                                ? "bg-mv-accent-soft text-mv-accent-fg"
-                                : "bg-mv-emerald-soft text-mv-emerald-fg"
-                            }`}
+                                ? "accent"
+                                : "emerald"
+                            }
                           >
                             {t.status === "completed"
                               ? "HOÀN TẤT"
                               : t.direction === "upload"
                               ? "TẢI LÊN"
                               : "TẢI VỀ"}
-                          </span>
-                          <span className="font-semibold text-mv-fg truncate">
+                          </StudioBadge>
+                          <span className="font-medium text-mv-fg truncate">
                             {t.file_name}
                           </span>
                           <span className="text-[11px] font-mono text-mv-muted shrink-0">
@@ -531,7 +528,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                         <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] tabular-nums">
                           {t.status === "completed" ? (
                             <span className="inline-flex items-center gap-1 text-mv-emerald-fg">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> BLAKE3 Khớp
+                              <CheckCircle2 className="w-3.5 h-3.5" /> BLAKE3
                               100%
                             </span>
                           ) : t.status === "cancelled" ? (
@@ -572,7 +569,7 @@ export const FileTransferDrawer: React.FC<Props> = ({
                       {t.status !== "completed" && (
                         <div className="h-1.5 bg-mv-panel rounded-full overflow-hidden">
                           <div
-                            className={`h-full rounded-full transition-all ${
+                            className={`h-full rounded-full ${
                               t.status === "error" || t.status === "cancelled"
                                 ? "bg-mv-danger"
                                 : "mv-progress-bar"

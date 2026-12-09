@@ -34,6 +34,8 @@ pub struct PersistedSettingsDiskCompat {
     pub permissions: HostPermissions,
     pub preferred_codec: VideoCodec,
     pub theme: String,
+    #[serde(default = "default_perf_mode")]
+    pub performance_mode: String,
     #[serde(default = "default_lang")]
     pub language: String,
     #[serde(default)]
@@ -52,6 +54,20 @@ pub struct PersistedSettingsDiskCompat {
 
 fn default_lang() -> String {
     "vi".into()
+}
+
+fn default_perf_mode() -> String {
+    "balanced".into()
+}
+
+fn normalize_perf_mode(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("full") | Some("rich") | Some("quality") => "full".into(),
+        Some("low_spec") | Some("low-spec") | Some("lite") | Some("performance") => {
+            "low_spec".into()
+        }
+        _ => "balanced".into(),
+    }
 }
 
 fn default_true() -> bool {
@@ -460,6 +476,7 @@ pub fn read_existing_user_settings() -> Option<ExistingUserSettingsSummary> {
         theme: Some(parsed.theme),
         language: Some(parsed.language),
         preferred_codec: Some(codec.to_string()),
+        performance_mode: Some(normalize_perf_mode(Some(&parsed.performance_mode))),
     })
 }
 
@@ -527,6 +544,9 @@ pub fn write_personalized_settings_to_dir(
             disk.theme = plan.theme.clone();
             disk.language = plan.language.clone();
             disk.preferred_codec = codec;
+            if let Some(pm) = plan.performance_mode.as_deref() {
+                disk.performance_mode = normalize_perf_mode(Some(pm));
+            }
             disk.launch_at_startup = plan.launch_at_startup;
             disk
         } else {
@@ -555,6 +575,7 @@ fn default_persisted_from_plan(
         permissions: HostPermissions::default(),
         preferred_codec: codec,
         theme: plan.theme.clone(),
+        performance_mode: normalize_perf_mode(plan.performance_mode.as_deref()),
         language: plan.language.clone(),
         launch_at_startup: plan.launch_at_startup,
         start_minimized_to_tray: true,
@@ -1155,6 +1176,7 @@ mod tests {
             theme: "light".into(),
             language: "en".into(),
             preferred_codec: "H264AnnexB".into(),
+            performance_mode: Some("low_spec".into()),
             install_service: false,
             configure_firewall: false,
             launch_at_startup: false,
@@ -1170,6 +1192,7 @@ mod tests {
         assert_eq!(updated.theme, "light");
         assert_eq!(updated.language, "en");
         assert_eq!(updated.preferred_codec, VideoCodec::H264AnnexB);
+        assert_eq!(updated.performance_mode, "low_spec");
         assert!(!updated.launch_at_startup);
         assert!(updated.start_minimized_to_tray);
         assert!(updated.minimize_to_tray);

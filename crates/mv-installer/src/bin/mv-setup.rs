@@ -74,6 +74,7 @@ fn main() {
             theme: "dark".into(),
             language: "vi".into(),
             preferred_codec: "DirtyTilesJpeg".into(),
+            performance_mode: None,
             install_service: false,
             configure_firewall: false,
             launch_at_startup: false,

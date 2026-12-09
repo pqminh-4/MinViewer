@@ -33,6 +33,8 @@ pub struct ExistingUserSettingsSummary {
     pub theme: Option<String>,
     pub language: Option<String>,
     pub preferred_codec: Option<String>,
+    #[serde(default)]
+    pub performance_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,8 @@ pub struct SetupPlanPayload {
     pub theme: String, // "dark" | "light"
     pub language: String, // "vi" | "en"
     pub preferred_codec: String, // "DirtyTilesJpeg" | "H264AnnexB"
+    #[serde(default)]
+    pub performance_mode: Option<String>, // "full" | "balanced" | "low_spec"
     pub install_service: bool,
     pub configure_firewall: bool,
     pub launch_at_startup: bool,

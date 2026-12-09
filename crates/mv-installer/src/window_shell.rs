@@ -110,7 +110,7 @@ fn apply_win11_glass_backdrop(window: &tao::window::Window, is_dark: bool) -> &'
         Foundation::HWND,
         Graphics::Dwm::{
             DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-            DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_BB_ENABLE, DWM_BLURBEHIND,
             DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
         },
@@ -149,16 +149,16 @@ fn apply_win11_glass_backdrop(window: &tao::window::Window, is_dark: bool) -> &'
                 };
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-                let acrylic: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+                let mica: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW;
                 if DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_SYSTEMBACKDROP_TYPE,
-                    &acrylic as *const _ as *const _,
+                    &mica as *const _ as *const _,
                     std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                 )
                 .is_ok()
                 {
-                    return "acrylic";
+                    return "mica";
                 }
             }
         }

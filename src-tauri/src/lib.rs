@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod config;
+pub mod hardware;
 pub mod session_host;
 pub mod session_viewer;
 pub mod single_instance;
@@ -9,9 +10,10 @@ pub mod window_effects;
 
 use config::{
     app_data_dir, decrypt_unattended_material_dpapi, encrypt_unattended_material_dpapi,
-    identity_key_file_path, load_settings_with_secret, push_audit_log, save_settings_with_secret,
-    AppSettings, SavedPeerEntry,
+    identity_key_file_path, load_settings_with_secret, normalize_performance_mode, push_audit_log,
+    save_settings_with_secret, settings_file_path, AppSettings, SavedPeerEntry,
 };
+use hardware::{detect_hardware_profile, HardwareProfile};
 use parking_lot::RwLock;
 use mv_capture::list_system_monitors;
 use mv_input::is_process_elevated;
@@ -76,6 +78,7 @@ pub struct NodeStatusSnapshot {
     pub diagnostics: Option<NetworkDiagnostics>,
     pub settings: AppSettings,
     pub active_backdrop: String,
+    pub hardware_profile: HardwareProfile,
     pub autostart_disabled_by_os: bool,
     pub autostart_blocked_reason: Option<String>,
     pub active_host_sessions: Vec<IncomingHostSessionInfo>,
@@ -95,6 +98,7 @@ pub struct AppSharedState {
     pub startup_opts: StartupOptions,
     pub settings: Arc<RwLock<AppSettings>>,
     pub active_backdrop: Arc<RwLock<String>>,
+    pub hardware_profile: HardwareProfile,
     pub cached_partner_id: Arc<RwLock<Option<String>>>,
     pub autostart_disabled_by_os: Arc<RwLock<bool>>,
     pub autostart_blocked_reason: Arc<RwLock<Option<String>>>,
@@ -118,7 +122,12 @@ pub struct AppSharedState {
 
 impl AppSharedState {
     pub fn new(startup_opts: StartupOptions) -> Self {
+        let settings_existed = settings_file_path().exists();
         let (mut cfg, enc_b64) = load_settings_with_secret();
+        let hardware_profile = detect_hardware_profile();
+        if !settings_existed && hardware_profile.recommended_mode == "low_spec" {
+            cfg.performance_mode = "low_spec".into();
+        }
         let unatt_mat = decrypt_unattended_material_dpapi(&enc_b64);
         let auto_status = autostart::query_autostart_status();
         if cfg.launch_at_startup != auto_status.enabled {
@@ -130,6 +139,7 @@ impl AppSharedState {
             startup_opts,
             settings: Arc::new(RwLock::new(cfg)),
             active_backdrop: Arc::new(RwLock::new("fallback".into())),
+            hardware_profile,
             cached_partner_id: Arc::new(RwLock::new(None)),
             autostart_disabled_by_os: Arc::new(RwLock::new(auto_status.disabled_by_os)),
             autostart_blocked_reason: Arc::new(RwLock::new(auto_status.blocked_reason)),
@@ -402,6 +412,7 @@ async fn get_node_snapshot(
         diagnostics: state.diagnostics.read().clone(),
         settings: state.settings.read().clone(),
         active_backdrop: state.active_backdrop.read().clone(),
+        hardware_profile: state.hardware_profile.clone(),
         autostart_disabled_by_os: *state.autostart_disabled_by_os.read(),
         autostart_blocked_reason: state.autostart_blocked_reason.read().clone(),
         active_host_sessions,
@@ -542,6 +553,8 @@ async fn update_app_settings(
 
     new_settings.backdrop_material =
         window_effects::normalize_backdrop_material(&new_settings.backdrop_material).to_string();
+    new_settings.performance_mode =
+        normalize_performance_mode(&new_settings.performance_mode).to_string();
 
     let prev_autostart = state.settings.read().launch_at_startup;
     if prev_autostart != new_settings.launch_at_startup {
@@ -567,8 +580,9 @@ async fn update_app_settings(
             || cfg.enable_lan_discovery != new_settings.enable_lan_discovery;
         let hostname_changed = cfg.device_name != new_settings.device_name;
         let unattended_toggled = cfg.unattended_enabled != new_settings.unattended_enabled;
-        let appearance_changed =
-            cfg.theme != new_settings.theme || cfg.backdrop_material != new_settings.backdrop_material;
+        let appearance_changed = cfg.theme != new_settings.theme
+            || cfg.backdrop_material != new_settings.backdrop_material
+            || cfg.performance_mode != new_settings.performance_mode;
         *cfg = new_settings.clone();
         save_settings_with_secret(&cfg, &enc);
         (
@@ -581,10 +595,14 @@ async fn update_app_settings(
 
     if appearance_changed {
         if let Some(main_win) = app.get_webview_window("main") {
+            let effective_mat = window_effects::resolve_effective_backdrop(
+                &new_settings.performance_mode,
+                &new_settings.backdrop_material,
+            );
             let applied = window_effects::apply_native_backdrop(
                 &main_win,
                 &new_settings.theme,
-                &new_settings.backdrop_material,
+                effective_mat,
             );
             *state.active_backdrop.write() = applied.clone();
             let _ = app.emit("window:backdrop-changed", &applied);
@@ -1218,11 +1236,18 @@ pub fn run(startup_opts: StartupOptions) {
             let start_hidden = st.startup_opts.start_minimized
                 || (st.startup_opts.autostart && st.settings.read().start_minimized_to_tray);
             if let Some(main_win) = app.get_webview_window("main") {
-                let (theme, material) = {
+                let (theme, material, perf_mode) = {
                     let s = st.settings.read();
-                    (s.theme.clone(), s.backdrop_material.clone())
+                    (
+                        s.theme.clone(),
+                        s.backdrop_material.clone(),
+                        s.performance_mode.clone(),
+                    )
                 };
-                let applied = window_effects::apply_native_backdrop(&main_win, &theme, &material);
+                let effective_mat =
+                    window_effects::resolve_effective_backdrop(&perf_mode, &material);
+                let applied =
+                    window_effects::apply_native_backdrop(&main_win, &theme, effective_mat);
                 *st.active_backdrop.write() = applied.clone();
                 let _ = handle.emit("window:backdrop-changed", &applied);
 

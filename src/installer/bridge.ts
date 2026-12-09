@@ -1,4 +1,5 @@
 import type { InstallerLang } from "./i18n";
+import type { PerformanceMode } from "../types/protocol";
 
 export type SetupPresetMode = "personal" | "office247" | "portable";
 export type InstallScope = "currentUser" | "perMachine";
@@ -21,6 +22,7 @@ export interface BootEnvironmentInfo {
     theme?: "dark" | "light";
     language?: InstallerLang;
     preferredCodec?: PreferredCodecChoice;
+    performanceMode?: PerformanceMode;
   } | null;
   serviceState: "Running" | "Stopped" | "NotInstalled";
   firewallConfigured?: boolean;
@@ -37,6 +39,7 @@ export interface SetupPlanPayload {
   theme: "dark" | "light";
   language: InstallerLang;
   preferredCodec: PreferredCodecChoice;
+  performanceMode?: PerformanceMode;
   installService: boolean;
   configureFirewall: boolean;
   launchAtStartup: boolean;
@@ -119,7 +122,7 @@ export function getBootInfo(): BootEnvironmentInfo {
   const modeParam = params.get("mode") === "uninstall" ? "uninstall" : "setup";
   return {
     appMode: modeParam,
-    version: "0.3.3",
+    version: "0.4.0",
     defaultDeviceName: "DESKTOP-MINVIEWER",
     osVersion: "Windows 11 (24H2)",
     osLang: "vi",

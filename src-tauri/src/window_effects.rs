@@ -7,7 +7,26 @@ pub fn normalize_backdrop_material(raw: &str) -> &'static str {
         "mica_alt" | "tabbed" => "mica_alt",
         "mica" => "mica",
         "solid" | "none" => "solid",
-        _ => "acrylic",
+        _ => "mica",
+    }
+}
+
+/// Ánh xạ chất liệu cửa sổ thực tế theo chế độ hiệu năng (`full` / `balanced` / `low_spec`)
+pub fn resolve_effective_backdrop(performance_mode: &str, requested_material: &str) -> &'static str {
+    let perf = crate::config::normalize_performance_mode(performance_mode);
+    let mat = normalize_backdrop_material(requested_material);
+    match perf {
+        // Chế độ máy yếu: ép tắt hoàn toàn DWM backdrop để tiết kiệm GPU/compositor
+        "low_spec" => "solid",
+        // Chế độ cân bằng: tránh Acrylic thời gian thực nặng GPU, tự hạ về Mica nhẹ
+        "balanced" => {
+            if mat == "acrylic" {
+                "mica"
+            } else {
+                mat
+            }
+        }
+        _ => mat,
     }
 }
 
@@ -58,7 +77,16 @@ pub fn apply_native_backdrop(window: &WebviewWindow, theme: &str, material: &str
             std::mem::size_of::<u32>() as u32,
         );
 
-        // 3. Chế độ Đặc (Solid / Tiết kiệm GPU): tắt DWM System Backdrop
+        // 3. Luôn gỡ legacy blur-behind do Tao bật khi `transparent: true` trước khi áp chế độ
+        //    (kể cả chế độ Solid / Máy yếu để đảm bảo 0% blur ngầm trên Windows 10/11).
+        let disable_bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: false.into(),
+            ..Default::default()
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &disable_bb);
+
+        // 4. Chế độ Đặc (Solid / Máy cấu hình yếu): tắt DWM System Backdrop
         if normalized == "solid" {
             let none_bt: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
             let _ = DwmSetWindowAttribute(
@@ -69,14 +97,6 @@ pub fn apply_native_backdrop(window: &WebviewWindow, theme: &str, material: &str
             );
             return "solid".into();
         }
-
-        // 4. Gỡ legacy blur-behind do Tao bật khi `transparent: true` để tránh xung đột với DWM Win11
-        let disable_bb = DWM_BLURBEHIND {
-            dwFlags: DWM_BB_ENABLE,
-            fEnable: false.into(),
-            ..Default::default()
-        };
-        let _ = DwmEnableBlurBehindWindow(hwnd, &disable_bb);
 
         // 5. Mở rộng khung DWM phủ toàn bộ vùng client frameless để hiển thị kính mờ toàn cửa sổ
         let margins = MARGINS {
@@ -116,5 +136,30 @@ pub fn apply_native_backdrop(_window: &WebviewWindow, _theme: &str, material: &s
         "solid".into()
     } else {
         "fallback".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_spec_always_forces_solid_backdrop() {
+        assert_eq!(resolve_effective_backdrop("low_spec", "acrylic"), "solid");
+        assert_eq!(resolve_effective_backdrop("low_spec", "mica_alt"), "solid");
+        assert_eq!(resolve_effective_backdrop("low_spec", "mica"), "solid");
+    }
+
+    #[test]
+    fn balanced_downgrades_heavy_acrylic_to_mica() {
+        assert_eq!(resolve_effective_backdrop("balanced", "acrylic"), "mica");
+        assert_eq!(resolve_effective_backdrop("balanced", "mica_alt"), "mica_alt");
+        assert_eq!(resolve_effective_backdrop("balanced", "solid"), "solid");
+    }
+
+    #[test]
+    fn full_preserves_requested_material() {
+        assert_eq!(resolve_effective_backdrop("full", "acrylic"), "acrylic");
+        assert_eq!(resolve_effective_backdrop("full", "mica"), "mica");
     }
 }

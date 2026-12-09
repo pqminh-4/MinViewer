@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { mvApi } from "../../lib/tauriBridge";
 import { mapDomCodeToWinScancode } from "../../lib/scancodes";
 import { RemoteAudioPlayer } from "../../lib/audioPlayer";
-import type { InputEvent, MouseBtn } from "../../types/protocol";
+import type { InputEvent, MouseBtn, PerformanceMode } from "../../types/protocol";
 
 interface CursorBitmapEntry {
   bitmap: ImageBitmap;
@@ -18,6 +18,7 @@ interface Props {
   scaleMode: "fit" | "original";
   selectedMonitor: number | null;
   audioMuted: boolean;
+  performanceMode?: PerformanceMode;
   onResolutionChange?: (w: number, h: number) => void;
 }
 
@@ -65,6 +66,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   scaleMode,
   selectedMonitor,
   audioMuted,
+  performanceMode = "balanced",
   onResolutionChange,
 }) => {
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -89,8 +91,11 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   const viewOnlyRef = useRef(viewOnly);
   const prevViewOnlyRef = useRef(viewOnly);
   const monitorRef = useRef(selectedMonitor);
+  const perfModeRef = useRef<PerformanceMode>(performanceMode);
+  const cursorRafPendingRef = useRef(false);
   viewOnlyRef.current = viewOnly;
   monitorRef.current = selectedMonitor;
+  perfModeRef.current = performanceMode;
 
   // Khi chuyển sang chế độ Chỉ xem (hoặc Host thu hồi quyền điều khiển), nhả toàn bộ phím đang nhấn tránh kẹt phím
   useEffect(() => {
@@ -169,6 +174,17 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       }
     };
 
+    const scheduleCursorRedraw = () => {
+      if (cursorRafPendingRef.current) return;
+      cursorRafPendingRef.current = true;
+      requestAnimationFrame(() => {
+        cursorRafPendingRef.current = false;
+        if (!disposed) {
+          redrawRemoteCursor();
+        }
+      });
+    };
+
     const handleVideoBinary = (bytes: Uint8Array) => {
       if (disposed || bytes.byteLength < 12) return;
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -209,6 +225,8 @@ export const WebCodecsCanvas: React.FC<Props> = ({
                   const vc = videoCanvasRef.current;
                   const ctx = vc?.getContext("2d", { alpha: false });
                   if (ctx && vc) {
+                    ctx.imageSmoothingQuality =
+                      perfModeRef.current === "low_spec" ? "low" : "high";
                     ctx.drawImage(videoFrame, 0, 0, vc.width, vc.height);
                     setHasFirstFrame(true);
                   }
@@ -304,6 +322,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
               ensureCanvasDimensions(frameW, frameH);
               const vc = videoCanvasRef.current;
               const ctx = vc?.getContext("2d", { alpha: false });
+              if (ctx) {
+                ctx.imageSmoothingQuality =
+                  perfModeRef.current === "low_spec" ? "low" : "high";
+              }
               for (const item of decodedTiles) {
                 if (item) {
                   if (ctx) {
@@ -339,7 +361,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
         visible: ev.visible,
         shapeHash: ev.shapeHash,
       };
-      requestAnimationFrame(redrawRemoteCursor);
+      scheduleCursorRedraw();
     });
 
     const unsubCursorShape = mvApi.subscribeEvent<{
@@ -383,7 +405,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
             width: ev.width,
             height: ev.height,
           });
-          requestAnimationFrame(redrawRemoteCursor);
+          scheduleCursorRedraw();
         });
       }
     });
@@ -448,7 +470,13 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   const handleMouseMove = (e: React.MouseEvent) => {
     if (viewOnly) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 8) return;
+    const minIntervalMs =
+      perfModeRef.current === "low_spec"
+        ? 16
+        : perfModeRef.current === "balanced"
+        ? 10
+        : 8;
+    if (now - lastMoveSentRef.current < minIntervalMs) return;
     lastMoveSentRef.current = now;
 
     const pt = computeNormalizedPoint(e.clientX, e.clientY);
@@ -605,19 +633,16 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       } ${viewOnly ? "cursor-default" : "cursor-none"}`}
     >
       {!hasFirstFrame && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3.5 bg-[#05070D]/90 backdrop-blur-xl">
-          <div className="relative w-12 h-12 flex items-center justify-center">
-            <div className="absolute inset-0 rounded-full border-2 border-indigo-500/20 border-t-indigo-400 border-r-sky-400 animate-spin" />
-            <div className="w-6 h-6 rounded-full bg-indigo-500/20 blur-sm animate-pulse" />
-          </div>
-          <p className="text-xs text-slate-300 font-medium tracking-wide">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#080a0f]">
+          <div className="w-9 h-9 rounded-full border-2 border-slate-700 border-t-blue-500 animate-spin mv-spin-essential" />
+          <p className="text-[12.5px] text-slate-300 font-medium">
             Đang đồng bộ khung hình trực tiếp P2P mã hóa đầu-cuối...
           </p>
         </div>
       )}
 
       <div
-        className="relative shadow-2xl shadow-black/80"
+        className="relative"
         style={
           scaleMode === "fit"
             ? {

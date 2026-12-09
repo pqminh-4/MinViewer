@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "minviewer"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3104,7 +3104,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mv-audio"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "mv-protocol",
  "thiserror 2.0.21",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "mv-capture"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "mv-protocol",
  "thiserror 2.0.21",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "mv-codec"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "jpeg-encoder",
  "lz4_flex",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "mv-input"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "mv-protocol",
  "thiserror 2.0.21",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "mv-installer"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "mv-net"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "hex",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "mv-protocol"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "mv-service"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "mv-capture",
  "mv-input",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "mv-transfer"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "blake3",
@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "mv-updater"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",

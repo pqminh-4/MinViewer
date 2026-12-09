@@ -2,6 +2,15 @@ export type SessionMode = "RemoteControl" | "ViewOnly" | "FileTransferOnly";
 export type QualityPreset = "Speed" | "Balanced" | "UltraSharp";
 export type VideoCodec = "H264AnnexB" | "DirtyTilesJpeg" | "DirtyTilesLz4";
 export type BackdropMaterial = "acrylic" | "mica_alt" | "mica" | "solid";
+export type PerformanceMode = "full" | "balanced" | "low_spec";
+
+export interface HardwareProfile {
+  cpu_cores: number;
+  total_ram_mb: number;
+  windows_transparency_enabled: boolean;
+  recommended_mode: PerformanceMode;
+  low_spec_reason: string | null;
+}
 
 export type NatTopology =
   | "OpenDirect"
@@ -83,6 +92,7 @@ export interface AppSettings {
   preferred_codec: VideoCodec;
   theme: string;
   backdrop_material?: BackdropMaterial;
+  performance_mode?: PerformanceMode;
   language?: string;
   auto_check_updates: boolean;
   launch_at_startup?: boolean;
@@ -117,6 +127,7 @@ export interface NodeStatusSnapshot {
   diagnostics: NetworkDiagnostics | null;
   settings: AppSettings;
   active_backdrop?: string;
+  hardware_profile?: HardwareProfile;
   autostart_disabled_by_os?: boolean;
   autostart_blocked_reason?: string | null;
   active_host_sessions: IncomingHostSessionInfo[];

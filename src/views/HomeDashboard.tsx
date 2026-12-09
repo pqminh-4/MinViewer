@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { MotionConfig } from "motion/react";
 import {
+  AlertCircle,
   ArrowRight,
   BookUser,
   Check,
+  CheckCircle2,
   ClipboardCheck,
   Command,
   Copy,
@@ -23,8 +25,9 @@ import {
   Settings,
   Share2,
   Shield,
-  ShieldCheck,
   Volume2,
+  X,
+  Zap,
 } from "lucide-react";
 import { Titlebar } from "../components/layout/Titlebar";
 import { HostActiveBanner } from "../components/host/HostActiveBanner";
@@ -39,11 +42,10 @@ import {
 } from "../components/dashboard/DashboardTabs";
 import {
   applyThemeDom,
-  AuroraCard,
-  MV_EASE_OUT,
-  MV_SPRING_SNAPPY,
   SegmentedControl,
   StatusDot,
+  StudioBadge,
+  StudioCard,
 } from "../components/ui/Primitives";
 import { formatPartnerIdDisplay, mvApi } from "../lib/tauriBridge";
 import type {
@@ -52,6 +54,7 @@ import type {
   HostPermissions,
   LanPeerAnnouncement,
   NodeStatusSnapshot,
+  PerformanceMode,
   SessionMode,
   UiChatMessage,
   UpdateDownloadProgress,
@@ -85,6 +88,9 @@ function formatEndpointFingerprint(hex?: string): string {
 
 export const HomeDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("remote");
+  const activeTabRef = useRef<NavTab>("remote");
+  activeTabRef.current = activeTab;
+
   const [snapshot, setSnapshot] = useState<NodeStatusSnapshot | null>(null);
   const [activeBackdrop, setActiveBackdrop] = useState<string>("fallback");
   const [lanPeers, setLanPeers] = useState<LanPeerAnnouncement[]>([]);
@@ -93,15 +99,16 @@ export const HomeDashboard: React.FC = () => {
   const [copiedField, setCopiedField] = useState<"id" | "pw" | "both" | null>(
     null
   );
+  const [lowSpecHintDismissed, setLowSpecHintDismissed] = useState(false);
 
-  // Form kết nối đối tác
+  // Partner connect form
   const [targetIdInput, setTargetIdInput] = useState("");
   const [targetPassword, setTargetPassword] = useState("");
   const [connectMode, setConnectMode] = useState<SessionMode>("RemoteControl");
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
-  // Form cài đặt Tên thiết bị & Mật khẩu cố định (DPAPI)
+  // Device name & Unattended access drafts
   const [deviceNameDraft, setDeviceNameDraft] = useState("");
   const [deviceNameDirty, setDeviceNameDirty] = useState(false);
   const deviceNameDirtyRef = useRef(false);
@@ -111,7 +118,7 @@ export const HomeDashboard: React.FC = () => {
   );
   const [savingUnattended, setSavingUnattended] = useState(false);
 
-  // Chat đa phiên phía Host khi có người điều khiển máy này
+  // Host multi-session chat
   const [hostChatSessionId, setHostChatSessionId] = useState<string | null>(
     null
   );
@@ -126,7 +133,7 @@ export const HomeDashboard: React.FC = () => {
   const [diagRefreshing, setDiagRefreshing] = useState(false);
   const [settingsErrorMsg, setSettingsErrorMsg] = useState<string | null>(null);
 
-  // Trạng thái Tự động Cập nhật (Auto-Updater)
+  // Auto-updater state
   const [updater, setUpdater] = useState<UpdaterUiSnapshot | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
@@ -135,7 +142,13 @@ export const HomeDashboard: React.FC = () => {
     null
   );
 
-  const reloadSnapshot = async () => {
+  const perfMode: PerformanceMode =
+    snapshot?.settings.performance_mode ?? "balanced";
+  const theme: "dark" | "light" =
+    snapshot?.settings.theme === "light" ? "light" : "dark";
+  const isLight = theme === "light";
+
+  const reloadSnapshot = useCallback(async (forceLan = false) => {
     try {
       const snap = await mvApi.getNodeSnapshot();
       setSnapshot(snap);
@@ -145,22 +158,25 @@ export const HomeDashboard: React.FC = () => {
       setDeviceNameDraft((prev) =>
         deviceNameDirtyRef.current ? prev : snap.settings.device_name
       );
-      const peers = await mvApi.listLanDevices();
-      setLanPeers(peers);
+      if (
+        (forceLan || activeTabRef.current === "remote") &&
+        snap.settings.enable_lan_discovery
+      ) {
+        const peers = await mvApi.listLanDevices();
+        setLanPeers(peers);
+      }
     } catch {
       // ignore transient init
     }
-  };
+  }, []);
 
+  // Event subscriptions (mounted once)
   useEffect(() => {
-    void reloadSnapshot();
+    void reloadSnapshot(true);
     void mvApi.getUpdateStatus().then(setUpdater).catch(() => {});
-    const pollId = window.setInterval(() => {
-      void reloadSnapshot();
-    }, 3500);
 
     const unsubs: Array<() => void> = [
-      mvApi.subscribeEvent("node:ready", () => void reloadSnapshot()),
+      mvApi.subscribeEvent("node:ready", () => void reloadSnapshot(true)),
       mvApi.subscribeEvent("node:dht-status", () => void reloadSnapshot()),
       mvApi.subscribeEvent("service:state-changed", () => void reloadSnapshot()),
       mvApi.subscribeEvent("host:session-started", () => void reloadSnapshot()),
@@ -227,19 +243,58 @@ export const HomeDashboard: React.FC = () => {
     ];
 
     return () => {
-      window.clearInterval(pollId);
       unsubs.forEach((u) => u());
     };
-  }, []);
+  }, [reloadSnapshot]);
 
-  const theme: "dark" | "light" =
-    snapshot?.settings.theme === "light" ? "light" : "dark";
-  const isLight = theme === "light";
-
+  // Smart Visibility-Aware Polling: pauses completely when hidden in tray/minimized
   useEffect(() => {
-    const requestedSolid = snapshot?.settings.backdrop_material === "solid";
-    applyThemeDom(isLight, requestedSolid ? "solid" : activeBackdrop);
-  }, [isLight, activeBackdrop, snapshot?.settings.backdrop_material]);
+    const intervalMs =
+      perfMode === "low_spec" ? 12000 : perfMode === "balanced" ? 6000 : 5000;
+    let timerId: number | null = null;
+
+    const startPolling = () => {
+      if (timerId !== null || document.hidden) return;
+      timerId = window.setInterval(() => {
+        if (!document.hidden) {
+          void reloadSnapshot();
+        }
+      }, intervalMs);
+    };
+
+    const stopPolling = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        void reloadSnapshot();
+        startPolling();
+      }
+    };
+
+    startPolling();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [perfMode, reloadSnapshot]);
+
+  // Synchronize root DOM theme, backdrop, and performance attributes atomically
+  useEffect(() => {
+    const effectiveBackdrop =
+      perfMode === "low_spec" ||
+      snapshot?.settings.backdrop_material === "solid"
+        ? "solid"
+        : activeBackdrop;
+    applyThemeDom(isLight, effectiveBackdrop, perfMode);
+  }, [isLight, activeBackdrop, snapshot?.settings.backdrop_material, perfMode]);
 
   const copyText = async (text: string, tag: "id" | "pw" | "both") => {
     await navigator.clipboard.writeText(text);
@@ -309,7 +364,7 @@ export const HomeDashboard: React.FC = () => {
       setSnapshot((prev) => (prev ? { ...prev, settings: updatedCfg } : prev));
       setUnattendedPwInput("");
       setUnattendedStatusMsg(
-        "Đã mã hóa khóa bằng Windows DPAPI và xuất bản khe cố định thành công!"
+        "Đã mã hóa khóa bằng Windows DPAPI và xuất bản khe cố định thành công."
       );
     } catch (err) {
       setUnattendedStatusMsg(String(err));
@@ -486,174 +541,203 @@ export const HomeDashboard: React.FC = () => {
   };
 
   const isNodeReady = Boolean(snapshot && snapshot.partner_id !== "---------");
+  const savedPeersCount = snapshot?.settings.saved_peers.length ?? 0;
+
+  const networkSummary = (() => {
+    if (!isNodeReady) {
+      return { dot: "amber" as const, label: "Đang khởi tạo P2P..." };
+    }
+    const diag = snapshot?.diagnostics;
+    const rttSuffix =
+      diag?.stun_rtt_ms != null ? ` • ${diag.stun_rtt_ms}ms` : "";
+    if (!diag) {
+      return {
+        dot: "emerald" as const,
+        label: snapshot?.dht_published ? "P2P Trực tuyến" : "LAN Sẵn sàng",
+      };
+    }
+    switch (diag.topology) {
+      case "OpenDirect":
+        return { dot: "emerald" as const, label: `NAT Mở${rttSuffix}` };
+      case "ConeNatFriendly":
+        return { dot: "emerald" as const, label: `P2P Sẵn sàng${rttSuffix}` };
+      case "SymmetricStrict":
+        return { dot: "amber" as const, label: `Symmetric NAT${rttSuffix}` };
+      default:
+        return { dot: "accent" as const, label: "Mạng nội bộ LAN" };
+    }
+  })();
+
+  const showLowSpecSuggestion =
+    !lowSpecHintDismissed &&
+    perfMode !== "low_spec" &&
+    snapshot?.hardware_profile?.recommended_mode === "low_spec";
 
   return (
-    <div className="w-screen h-screen flex flex-col overflow-hidden mv-window-shell text-mv-fg ring-1 ring-inset ring-mv-subtle">
-      <Titlebar
-        appVersion={snapshot?.app_version}
-        dhtPublished={snapshot?.dht_published ?? false}
-        diagnostics={snapshot?.diagnostics ?? null}
-        pureP2p={!(snapshot?.settings.enable_fallback_relay ?? true)}
-        theme={theme}
-        onToggleTheme={() =>
-          void handleSaveSettings({
-            theme: isLight ? "dark" : "light",
-          })
-        }
-        updateAvailableVersion={visibleAvailableUpdate?.version ?? null}
-        isDownloadingUpdate={updater?.downloading ?? false}
-        minimizeToTray={snapshot?.settings.minimize_to_tray ?? true}
-        onOpenUpdateModal={() => {
-          setUpdateErrorMsg(null);
-          setUpdateModalOpen(true);
-        }}
-      />
+    <MotionConfig reducedMotion={perfMode === "low_spec" ? "always" : "user"}>
+      <div className="w-screen h-screen flex flex-col overflow-hidden mv-window-shell text-mv-fg border border-mv-subtle">
+        <Titlebar
+          appVersion={snapshot?.app_version}
+          theme={theme}
+          onToggleTheme={() =>
+            void handleSaveSettings({
+              theme: isLight ? "dark" : "light",
+            })
+          }
+          performanceMode={perfMode}
+          onToggleLowSpec={() =>
+            void handleSaveSettings({
+              performance_mode: perfMode === "low_spec" ? "balanced" : "low_spec",
+            })
+          }
+          updateAvailableVersion={visibleAvailableUpdate?.version ?? null}
+          isDownloadingUpdate={updater?.downloading ?? false}
+          minimizeToTray={snapshot?.settings.minimize_to_tray ?? true}
+          onOpenUpdateModal={() => {
+            setUpdateErrorMsg(null);
+            setUpdateModalOpen(true);
+          }}
+        />
 
-      <div className="flex-1 flex min-h-0 relative">
-        {/* Left Navigation Rail (224px Frosted Linear / Raycast Rail) */}
-        <aside className="w-[224px] border-r border-mv-subtle bg-mv-rail backdrop-blur-2xl p-3 flex flex-col justify-between shrink-0 z-10">
-          <div className="space-y-3.5">
-            {/* Local Workstation Identity Glass Card */}
-            <div className="px-3 py-2.5 rounded-xl bg-mv-elevated/75 border border-mv-subtle shadow-[inset_0_1px_0_var(--mv-specular-top)]">
-              <div className="text-[9.5px] font-bold uppercase tracking-widest text-mv-muted">
-                Trạm Máy Cục Bộ
+        <div className="flex-1 flex min-h-0 relative">
+          {/* Left Studio Navigation Rail */}
+          <aside className="w-[228px] border-r border-mv-subtle bg-mv-rail px-3 py-3.5 flex flex-col justify-between shrink-0 z-10">
+            <div className="space-y-4">
+              {/* Quiet Local Workstation Summary */}
+              <div className="px-2.5 py-2 rounded-lg">
+                <div className="text-[13px] font-semibold text-mv-fg truncate">
+                  {snapshot?.settings.device_name ?? "Đang khởi tạo..."}
+                </div>
+                <div className="flex items-center gap-1.5 mt-1 text-[11.5px] text-mv-secondary">
+                  <StatusDot
+                    color={isNodeReady ? "emerald" : "amber"}
+                    pulse={isNodeReady}
+                    size="xs"
+                  />
+                  <span className="truncate">
+                    {isNodeReady
+                      ? snapshot?.dht_published
+                        ? "DHT & LAN Trực tuyến"
+                        : "Mạng LAN sẵn sàng"
+                      : "Đang kết nối mạng..."}
+                  </span>
+                </div>
               </div>
-              <div className="text-xs font-bold text-mv-fg truncate mt-0.5">
-                {snapshot?.settings.device_name ?? "Đang khởi tạo..."}
-              </div>
-              <div className="flex items-center gap-1.5 mt-1.5 text-[10.5px] text-mv-emerald-fg font-medium">
-                <StatusDot color="emerald" pulse size="xs" />
-                <span>Ed25519 Sẵn sàng</span>
-              </div>
+
+              <div className="h-px bg-mv-subtle mx-1" />
+
+              <nav className="space-y-1">
+                {(
+                  [
+                    ["remote", MonitorSmartphone, "Điều khiển", 0],
+                    ["contacts", BookUser, "Thiết bị đã lưu", savedPeersCount],
+                    ["transfer", FolderSync, "Truyền tệp", 0],
+                    ["audit", History, "Nhật ký", 0],
+                    ["settings", Settings, "Cài đặt", 0],
+                  ] as Array<[NavTab, React.ElementType, string, number]>
+                ).map(([key, Icon, label, count]) => {
+                  const active = activeTab === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setActiveTab(key)}
+                      className={`w-full px-2.5 py-2 rounded-lg text-[13px] flex items-center justify-between gap-2 transition-colors duration-100 cursor-pointer border ${
+                        active
+                          ? "bg-mv-panel text-mv-fg font-semibold border-mv-subtle shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                          : "border-transparent text-mv-secondary font-medium hover:text-mv-fg hover:bg-mv-hover"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className={`w-4 h-4 shrink-0 ${
+                            active ? "text-mv-accent-fg" : "text-mv-muted"
+                          }`}
+                        />
+                        <span className="truncate">{label}</span>
+                      </span>
+                      {count > 0 && (
+                        <span className="font-mono text-[10.5px] px-1.5 py-0.2 rounded bg-mv-elevated text-mv-secondary tabular-nums">
+                          {count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
             </div>
 
-            <nav className="space-y-1">
-              {(
-                [
-                  ["remote", MonitorSmartphone, "Điều khiển máy"],
-                  ["contacts", BookUser, "Sổ địa chỉ P2P"],
-                  ["transfer", FolderSync, "Truyền tệp nhanh"],
-                  ["audit", History, "Nhật ký bảo mật"],
-                  ["settings", Settings, "Cài đặt hệ thống"],
-                ] as Array<[NavTab, React.ElementType, string]>
-              ).map(([key, Icon, label]) => {
-                const active = activeTab === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setActiveTab(key)}
-                    className={`relative w-full px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2.5 transition-colors duration-150 cursor-pointer group ${
-                      active
-                        ? "text-mv-fg"
-                        : "text-mv-secondary hover:text-mv-fg hover:bg-mv-hover/70"
-                    }`}
-                  >
-                    {active && (
-                      <>
-                        <motion.span
-                          layoutId="mv-nav-active-pill"
-                          transition={MV_SPRING_SNAPPY}
-                          className="absolute inset-0 rounded-xl bg-mv-accent-soft border border-mv-accent-border shadow-[inset_0_1px_0_var(--mv-specular-top),0_4px_16px_-6px_rgba(99,102,241,0.45)]"
-                        />
-                        <motion.span
-                          layoutId="mv-nav-active-bar"
-                          transition={MV_SPRING_SNAPPY}
-                          className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-gradient-to-b from-indigo-400 via-sky-400 to-violet-400 shadow-[0_0_10px_rgba(56,189,248,0.85)]"
-                        />
-                      </>
-                    )}
-                    <Icon
-                      className={`relative z-10 w-4 h-4 shrink-0 transition-colors ${
-                        active
-                          ? "text-mv-accent-fg drop-shadow-[0_0_6px_rgba(129,140,248,0.65)]"
-                          : "text-mv-muted group-hover:text-mv-fg"
-                      }`}
+            {/* Bottom Compact UAC Status + Explicit Quit */}
+            <div className="space-y-2 pt-3 border-t border-mv-subtle">
+              <div className="px-2.5 py-2 rounded-lg mv-surface-recessed space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-mv-secondary flex items-center gap-1.5">
+                    <Shield className="w-3.5 h-3.5 text-mv-muted shrink-0" />
+                    <span>Dịch vụ UAC</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium">
+                    <StatusDot
+                      color={
+                        snapshot?.service_state === "Running"
+                          ? "emerald"
+                          : snapshot?.is_elevated_admin
+                          ? "accent"
+                          : "amber"
+                      }
+                      size="xs"
                     />
-                    <span className="relative z-10 truncate">{label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
+                    <span
+                      className={
+                        snapshot?.service_state === "Running"
+                          ? "text-mv-emerald-fg"
+                          : "text-mv-secondary"
+                      }
+                    >
+                      {snapshot?.service_state === "Running"
+                        ? "Hoạt động"
+                        : snapshot?.service_state === "Stopped"
+                        ? "Đang dừng"
+                        : snapshot?.is_elevated_admin
+                        ? "Admin"
+                        : "Chưa bật"}
+                    </span>
+                  </span>
+                </div>
 
-          {/* Bottom UAC Session 0 Security Card + Explicit Quit */}
-          <div className="space-y-2">
-            <div className="p-3 rounded-xl mv-glass-recessed text-xs space-y-2">
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-semibold text-[11px] text-mv-secondary flex items-center gap-1.5 whitespace-nowrap">
-                  <Shield className="w-3.5 h-3.5 text-mv-accent-fg shrink-0" />
-                  UAC Service
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap border ${
-                    snapshot?.service_state === "Running"
-                      ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                {snapshot?.service_state !== "Running" && (
+                  <button
+                    type="button"
+                    disabled={serviceBusy}
+                    onClick={() => void handleManageService(true)}
+                    className="w-full py-1.5 rounded-md mv-btn-secondary text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {serviceBusy
+                      ? "Đang xử lý..."
                       : snapshot?.service_state === "Stopped"
-                      ? "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
-                      : snapshot?.is_elevated_admin
-                      ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
-                      : "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
-                  }`}
-                >
-                  {snapshot?.service_state === "Running"
-                    ? "Hoạt động"
-                    : snapshot?.service_state === "Stopped"
-                    ? "Đang dừng"
-                    : snapshot?.is_elevated_admin
-                    ? "Admin"
-                    : "Chuẩn"}
-                </span>
+                      ? "Khởi động UAC Service"
+                      : "Bật Dịch vụ UAC"}
+                  </button>
+                )}
               </div>
-              <p className="text-[10.5px] leading-snug text-mv-muted font-mono">
-                {snapshot?.service_state === "Running"
-                  ? "Session 0 • Xuyên UAC & Win+L"
-                  : snapshot?.service_state === "Stopped"
-                  ? "Dịch vụ đã cài nhưng đang dừng."
-                  : "Bật dịch vụ nền để điều khiển hộp thoại UAC."}
-              </p>
-              {snapshot?.service_state !== "Running" && (
+
+              {(snapshot?.settings.minimize_to_tray ?? true) && (
                 <button
                   type="button"
-                  disabled={serviceBusy}
-                  onClick={() => void handleManageService(true)}
-                  className="w-full py-1.5 rounded-lg mv-btn-aurora text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  onClick={() => void mvApi.quitApplication()}
+                  title="Đóng hoàn toàn ứng dụng và dừng dịch vụ nền MinViewerService"
+                  className="w-full px-2.5 py-1.5 rounded-lg mv-btn-ghost hover:bg-mv-danger-soft hover:text-mv-danger-fg text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  {serviceBusy
-                    ? "Đang xử lý..."
-                    : snapshot?.service_state === "Stopped"
-                    ? "Khởi động lại Dịch vụ UAC"
-                    : "Bật Dịch vụ UAC"}
+                  <Power className="w-3.5 h-3.5" />
+                  <span>Thoát hoàn toàn</span>
                 </button>
               )}
             </div>
+          </aside>
 
-            {(snapshot?.settings.minimize_to_tray ?? true) && (
-              <button
-                type="button"
-                onClick={() => void mvApi.quitApplication()}
-                title="Đóng hoàn toàn ứng dụng và dừng sạch Dịch vụ nền MinViewerService"
-                className="w-full px-3 py-2 rounded-xl border border-mv-subtle bg-mv-elevated/55 hover:bg-mv-danger-soft hover:border-mv-danger-border hover:text-mv-danger-fg text-[11px] font-semibold text-mv-secondary flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Power className="w-3.5 h-3.5" />
-                <span>Thoát hoàn toàn</span>
-              </button>
-            )}
-          </div>
-        </aside>
-
-        {/* Main Workspace Stage */}
-        <main className="flex-1 overflow-y-auto px-5 py-4 relative">
-          <AnimatePresence>
-            {visibleAvailableUpdate && !updateBannerDismissed && (
-              <motion.div
-                key="update-banner"
-                initial={{ opacity: 0, y: -10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                transition={{ duration: 0.22, ease: MV_EASE_OUT }}
-                className="max-w-5xl mx-auto mb-3.5"
-              >
+          {/* Main Workspace Canvas */}
+          <main className="flex-1 overflow-y-auto px-7 py-6 relative">
+            <div className="max-w-5xl mx-auto space-y-5">
+              {visibleAvailableUpdate && !updateBannerDismissed && (
                 <UpdateBanner
                   update={visibleAvailableUpdate}
                   downloading={updater?.downloading ?? false}
@@ -664,536 +748,510 @@ export const HomeDashboard: React.FC = () => {
                   }}
                   onDismissSession={() => setUpdateBannerDismissed(true)}
                 />
-              </motion.div>
-            )}
-          </AnimatePresence>
+              )}
 
-          <AnimatePresence mode="wait" initial={false}>
-            {activeTab === "remote" && (
-              <motion.div
-                key="tab-remote"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2, ease: MV_EASE_OUT }}
-                className="max-w-5xl mx-auto space-y-3.5"
-              >
-                {/* Top P2P Mesh Network Telemetry Strip */}
-                <AuroraCard
-                  tone={isNodeReady ? "emerald" : "default"}
-                  className="rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0 shadow-[inset_0_1px_0_var(--mv-specular-top)]">
-                      <ShieldCheck className="w-4 h-4 text-mv-accent-fg" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-mv-fg">
-                          {isNodeReady
-                            ? "Mạng P2P Trực Tuyến"
-                            : "Đang Khởi Tạo Nút P2P..."}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1.5 font-mono text-[9.5px] font-bold px-2 py-0.5 rounded-full border uppercase ${
-                            isNodeReady
-                              ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
-                              : "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
-                          }`}
-                        >
-                          <StatusDot
-                            color={isNodeReady ? "emerald" : "amber"}
-                            pulse
-                            size="xs"
-                          />
-                          {isNodeReady ? "READY" : "INIT"}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono text-mv-muted truncate mt-0.5">
-                        Ed25519:{" "}
-                        <span className="text-mv-secondary">
-                          {formatEndpointFingerprint(snapshot?.endpoint_id_hex)}
-                        </span>{" "}
-                        • Rendezvous:{" "}
-                        <span className="text-mv-emerald-fg">
-                          {snapshot?.dht_published
-                            ? "DHT + LAN Connected"
-                            : "LAN Multicast"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-4 text-[11px]">
-                    <div className="hidden sm:block text-right">
-                      <div className="text-[9.5px] font-bold uppercase tracking-wider text-mv-muted">
-                        Độ trễ STUN
-                      </div>
-                      <div className="font-mono font-bold text-mv-fg tabular-nums">
-                        {snapshot?.diagnostics?.stun_rtt_ms != null
-                          ? `${snapshot.diagnostics.stun_rtt_ms} ms`
-                          : snapshot?.diagnostics
-                          ? "Nội bộ LAN"
-                          : "Đang đo..."}
-                      </div>
-                    </div>
-                    <div className="hidden lg:block text-right">
-                      <div className="text-[9.5px] font-bold uppercase tracking-wider text-mv-muted">
-                        Chế độ mã hóa
-                      </div>
-                      <div className="font-mono font-bold text-mv-emerald-fg">
-                        SPAKE2 + ChaCha20
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={diagRefreshing}
-                      onClick={() => void handleRefreshDiagnostics()}
-                      className="px-3 py-1.5 rounded-xl mv-btn-glass text-xs font-semibold text-mv-fg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${
-                          diagRefreshing ? "animate-spin" : ""
-                        }`}
-                      />
-                      <span>Làm mới</span>
-                    </button>
-                  </div>
-                </AuroraCard>
-
-                {/* 2-Column Command Deck */}
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-                  {/* Left Card: Cho phép điều khiển máy này */}
-                  <AuroraCard
-                    as="section"
-                    tone="accent"
-                    className="rounded-2xl p-4 flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2 mb-3">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Monitor className="w-4 h-4 text-mv-accent-fg shrink-0" />
-                          <h2 className="text-xs font-bold uppercase tracking-wider text-mv-fg truncate">
-                            Cho Phép Điều Khiển
-                          </h2>
-                        </div>
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg shrink-0 whitespace-nowrap">
-                          <StatusDot color="emerald" pulse size="xs" />
-                          Sẵn sàng nhận lệnh
-                        </span>
-                      </div>
-
-                      {/* Unified Recessed Glass Credential Vault */}
-                      <div className="rounded-xl mv-glass-recessed p-3.5 space-y-2.5 mb-2.5">
-                        <div>
-                          <div className="flex items-center justify-between text-[10.5px] font-mono text-mv-muted mb-1">
-                            <span>ID CỦA BẠN (CỐ ĐỊNH)</span>
-                            {copiedField === "id" ? (
-                              <span className="text-mv-emerald-fg font-semibold flex items-center gap-1">
-                                <Check className="w-3 h-3" /> Đã chép ID
-                              </span>
-                            ) : (
-                              <span>LUHN-9 VERIFIED</span>
-                            )}
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[30px] leading-none font-bold tracking-wider font-mono tabular-nums mv-text-aurora select-text">
-                              {snapshot?.formatted_partner_id ?? "--- --- ---"}
-                            </span>
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.9 }}
-                              onClick={() =>
-                                snapshot &&
-                                void copyText(snapshot.formatted_partner_id, "id")
-                              }
-                              className="p-2 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg border border-transparent hover:border-mv-subtle transition-colors cursor-pointer"
-                              title="Sao chép ID của bạn"
-                            >
-                              {copiedField === "id" ? (
-                                <Check className="w-4 h-4 text-mv-emerald-fg" />
-                              ) : (
-                                <Copy className="w-4 h-4" />
-                              )}
-                            </motion.button>
-                          </div>
-                        </div>
-
-                        <div className="pt-2.5 border-t border-mv-subtle">
-                          <div className="flex items-center justify-between text-[10.5px] font-mono text-mv-muted mb-1">
-                            <span>MẬT KHẨU PHIÊN TẠM THỜI</span>
-                            {copiedField === "pw" ? (
-                              <span className="text-mv-emerald-fg font-semibold flex items-center gap-1">
-                                <Check className="w-3 h-3" /> Đã chép mật khẩu
-                              </span>
-                            ) : (
-                              <span className="text-mv-emerald-fg">
-                                SPAKE2 EPHEMERAL
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xl font-bold tracking-widest font-mono text-mv-emerald-fg select-text">
-                              {showPassword
-                                ? snapshot?.session_password ?? "••••••"
-                                : "••••••"}
-                            </span>
-                            <div className="flex items-center gap-0.5">
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.9 }}
-                                onClick={() => setShowPassword(!showPassword)}
-                                className="p-1.5 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-                                title={
-                                  showPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu"
-                                }
-                              >
-                                {showPassword ? (
-                                  <EyeOff className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Eye className="w-3.5 h-3.5" />
-                                )}
-                              </motion.button>
-                              <motion.button
-                                type="button"
-                                whileTap={{ rotate: 180, scale: 0.9 }}
-                                transition={MV_SPRING_SNAPPY}
-                                onClick={() => void handleRegeneratePassword()}
-                                className="p-1.5 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-                                title="Sinh mật khẩu ngẫu nhiên mới (thu hồi mật khẩu cũ ngay lập tức)"
-                              >
-                                <RefreshCw className="w-3.5 h-3.5" />
-                              </motion.button>
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.9 }}
-                                onClick={() =>
-                                  snapshot &&
-                                  void copyText(snapshot.session_password, "pw")
-                                }
-                                className="p-1.5 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-                                title="Sao chép mật khẩu"
-                              >
-                                {copiedField === "pw" ? (
-                                  <Check className="w-3.5 h-3.5 text-mv-emerald-fg" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </motion.button>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      <motion.button
-                        type="button"
-                        whileTap={{ scale: 0.985 }}
-                        onClick={() => {
-                          if (!snapshot) return;
-                          const invite = `MinViewer P2P\nID: ${snapshot.formatted_partner_id}\nMật khẩu: ${snapshot.session_password}`;
-                          void copyText(invite, "both");
-                        }}
-                        className={`w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                          copiedField === "both"
-                            ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg shadow-[0_0_18px_-4px_rgba(16,185,129,0.5)]"
-                            : "mv-btn-glass text-mv-fg"
-                        }`}
-                      >
-                        {copiedField === "both" ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Đã sao chép trọn bộ ID & Mật khẩu!</span>
-                          </>
-                        ) : (
-                          <>
-                            <Share2 className="w-3.5 h-3.5 text-mv-accent-fg" />
-                            <span>Sao chép nhanh cả ID + Mật khẩu gửi đối tác</span>
-                          </>
-                        )}
-                      </motion.button>
-                    </div>
-
-                    {/* Permission Matrix */}
-                    <div className="mt-3 pt-3 border-t border-mv-subtle">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted mb-2">
-                        Quyền được cấp cho phiên này
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5 text-[11.5px]">
-                        {(
-                          [
-                            ["allow_input", MousePointerClick, "Chuột & Phím"],
-                            ["allow_file_transfer", FolderSync, "Truyền tệp tin"],
-                            ["allow_clipboard", ClipboardCheck, "Đồng bộ Copy"],
-                            ["allow_audio", Volume2, "Nghe âm thanh"],
-                            [
-                              "allow_system_actions",
-                              Command,
-                              "Lệnh hệ thống nâng cao (Ctrl+Alt+Del, UAC)",
-                            ],
-                          ] as Array<
-                            [keyof HostPermissions, React.ElementType, string]
-                          >
-                        ).map(([k, Icon, label]) => {
-                          const on = snapshot?.settings.permissions[k] ?? true;
-                          return (
-                            <motion.button
-                              key={k}
-                              type="button"
-                              whileTap={{ scale: 0.98 }}
-                              onClick={() => void handlePermissionToggle(k)}
-                              className={`px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-all duration-150 cursor-pointer ${
-                                k === "allow_system_actions" ? "col-span-2" : ""
-                              } ${
-                                on
-                                  ? "bg-mv-recessed/90 border-mv-accent-border/45 text-mv-fg hover:border-mv-accent-border shadow-[inset_0_1px_0_var(--mv-specular-top)]"
-                                  : "bg-mv-recessed/40 border-mv-subtle text-mv-muted hover:border-mv-strong"
-                              }`}
-                            >
-                              <span className="flex items-center gap-2 truncate">
-                                <Icon
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    on ? "text-mv-accent-fg" : "text-mv-muted"
-                                  }`}
-                                />
-                                <span className="truncate font-medium">
-                                  {label}
-                                </span>
-                              </span>
-                              <span
-                                className={`w-4 h-4 rounded-[5px] border flex items-center justify-center shrink-0 transition-all ${
-                                  on
-                                    ? "bg-gradient-to-br from-indigo-500 to-sky-500 border-indigo-300/50 text-white shadow-[0_0_8px_-1px_rgba(99,102,241,0.6)]"
-                                    : "bg-mv-input border-mv-strong"
-                                }`}
-                              >
-                                {on && <Check className="w-3 h-3 stroke-[2.75]" />}
-                              </span>
-                            </motion.button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </AuroraCard>
-
-                  {/* Right Card: Điều khiển máy tính khác */}
-                  <AuroraCard
-                    as="section"
-                    tone="default"
-                    className="rounded-2xl p-4 flex flex-col justify-between"
-                  >
-                    <form
-                      onSubmit={(e) => void handleConnectSubmit(e)}
-                      className="space-y-3"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <MonitorSmartphone className="w-4 h-4 text-mv-accent-fg shrink-0" />
-                          <h2 className="text-xs font-bold uppercase tracking-wider text-mv-fg">
-                            Điều Khiển Máy Tính Khác
-                          </h2>
-                        </div>
-                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-mv-recessed border border-mv-subtle text-mv-muted">
-                          QUIC Direct Connect
-                        </span>
-                      </div>
-
-                      <div>
-                        <div className="flex items-center justify-between text-[10.5px] font-bold uppercase tracking-wider text-mv-secondary mb-1.5">
-                          <label htmlFor="partner-id-input">ID ĐỐI TÁC</label>
-                          {rawTargetDigits.length === 9 && (
-                            <span
-                              className={
-                                isTargetIdChecksumValid
-                                  ? "text-mv-emerald-fg font-mono"
-                                  : "text-mv-danger-fg font-mono"
-                              }
-                            >
-                              {isTargetIdChecksumValid
-                                ? "✓ ĐỊNH DẠNG HỢP LỆ"
-                                : "✗ SAI SỐ KIỂM TRA"}
-                            </span>
-                          )}
-                        </div>
-                        <input
-                          id="partner-id-input"
-                          type="text"
-                          inputMode="numeric"
-                          value={targetIdInput}
-                          onChange={(e) => {
-                            setConnectError(null);
-                            setTargetIdInput(
-                              formatPartnerIdDisplay(e.target.value)
-                            );
-                          }}
-                          placeholder="914 208 635"
-                          className="w-full px-3.5 py-2.5 rounded-xl mv-input-glass text-xl font-bold tracking-wider font-mono tabular-nums text-mv-fg placeholder:text-mv-muted/45"
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="partner-pw-input"
-                          className="block text-[10.5px] font-bold uppercase tracking-wider text-mv-secondary mb-1.5"
-                        >
-                          MẬT KHẨU ĐỐI TÁC
-                        </label>
-                        <div className="relative">
-                          <KeyRound className="w-4 h-4 text-mv-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
-                          <input
-                            id="partner-pw-input"
-                            type={showTargetPassword ? "text" : "password"}
-                            value={targetPassword}
-                            onChange={(e) => {
-                              setConnectError(null);
-                              setTargetPassword(e.target.value);
-                            }}
-                            placeholder="Nhập mật khẩu phiên hoặc cố định"
-                            className="w-full pl-10 pr-9 py-2.5 rounded-xl mv-input-glass text-xs font-mono text-mv-fg placeholder:text-mv-muted/60"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setShowTargetPassword(!showTargetPassword)
-                            }
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-mv-muted hover:text-mv-fg cursor-pointer"
-                            title={
-                              showTargetPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu"
-                            }
-                          >
-                            {showTargetPassword ? (
-                              <EyeOff className="w-3.5 h-3.5" />
-                            ) : (
-                              <Eye className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div>
-                        <div className="text-[10.5px] font-bold uppercase tracking-wider text-mv-secondary mb-1.5">
-                          Chế độ phiên làm việc
-                        </div>
-                        <SegmentedControl
-                          fullWidth
-                          value={connectMode}
-                          onChange={setConnectMode}
-                          options={[
-                            { value: "RemoteControl", label: "Điều khiển" },
-                            { value: "ViewOnly", label: "Chỉ xem" },
-                            { value: "FileTransferOnly", label: "Truyền tệp" },
-                          ]}
-                        />
-                      </div>
-
-                      <AnimatePresence>
-                        {connectError && (
-                          <motion.div
-                            initial={{ opacity: 0, y: -4 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            exit={{ opacity: 0, y: -4 }}
-                            className="px-3 py-2 rounded-xl bg-mv-danger-soft border border-mv-danger-border text-xs text-mv-danger-fg leading-relaxed"
-                          >
-                            {connectError}
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
-
-                      <button
-                        type="submit"
-                        disabled={connecting}
-                        className="w-full py-2.5 rounded-xl mv-btn-aurora disabled:opacity-50 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        {connecting ? (
-                          <>
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                            <span>Đang đục lỗ NAT & xác thực SPAKE2...</span>
-                          </>
-                        ) : (
-                          <>
-                            <span>Bắt đầu Kết nối P2P</span>
-                            <ArrowRight className="w-4 h-4" />
-                          </>
-                        )}
-                      </button>
-                    </form>
-
-                    <div className="mt-4 pt-3 border-t border-mv-subtle flex items-center justify-between text-[11px] font-mono text-mv-muted">
-                      <span className="flex items-center gap-1.5">
-                        <Lock className="w-3 h-3 text-mv-emerald-fg" />
-                        Zero-Knowledge SPAKE2 + QUIC TLS 1.3
-                      </span>
-                      <span>LAN &lt; 15ms</span>
-                    </div>
-                  </AuroraCard>
-                </div>
-
-                {/* Bottom LAN Discovery Strip */}
-                <AuroraCard
-                  as="section"
-                  tone="emerald"
-                  className="rounded-2xl px-4 py-3.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                    <div className="flex items-center gap-2">
-                      <Radio className="w-4 h-4 text-mv-emerald-fg" />
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-mv-fg">
-                        Thiết Bị Trực Tuyến Trong Cùng Mạng LAN ({lanPeers.length})
-                      </h3>
-                    </div>
-                    <span className="font-mono text-[10px] px-2.5 py-0.5 rounded-full bg-mv-recessed border border-mv-subtle text-mv-secondary">
-                      Chữ ký số Ed25519 Verified
+              {showLowSpecSuggestion && (
+                <div className="px-4 py-2.5 rounded-xl bg-mv-amber-soft border border-mv-amber-border flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+                  <div className="flex items-center gap-2.5 text-mv-amber-fg min-w-0">
+                    <Zap className="w-4 h-4 shrink-0" />
+                    <span className="truncate">
+                      {snapshot?.hardware_profile?.low_spec_reason ??
+                        "Phát hiện cấu hình phù hợp với Chế độ máy yếu để chạy mượt hơn."}
                     </span>
                   </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleSaveSettings({ performance_mode: "low_spec" })
+                      }
+                      className="px-3 py-1 rounded-md mv-btn-primary text-[12px] font-medium cursor-pointer"
+                    >
+                      Bật Chế độ máy yếu
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLowSpecHintDismissed(true)}
+                      className="p-1 rounded-md text-mv-amber-fg hover:bg-mv-hover cursor-pointer"
+                      title="Ẩn gợi ý"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
-                  {lanPeers.length === 0 ? (
-                    <div className="py-3 px-3 rounded-xl mv-glass-recessed text-center text-xs text-mv-secondary">
-                      Chưa phát hiện máy tính nào khác đang mở MinViewer trong cùng mạng Wi-Fi / Ethernet nội bộ.
+              {activeTab === "remote" && (
+                <div className="space-y-5">
+                  {/* Minimalist Page Header + Single Consolidated Network Status */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
+                        Điều khiển từ xa
+                      </h1>
+                      <p className="text-[12.5px] text-mv-secondary mt-0.5">
+                        Kết nối trực tiếp P2P mã hóa đầu-cuối, không qua máy chủ trung gian
+                      </p>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
-                      {lanPeers.map((peer) => (
-                        <motion.button
-                          key={peer.partner_id}
-                          type="button"
-                          whileHover={{ y: -2 }}
-                          whileTap={{ scale: 0.985 }}
-                          transition={MV_SPRING_SNAPPY}
-                          onClick={() => handleQuickSelectPeer(peer.partner_id)}
-                          className="group p-2.5 rounded-xl border border-mv-subtle bg-mv-recessed/85 hover:border-mv-accent-border hover:bg-mv-elevated/80 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer shadow-[inset_0_1px_0_var(--mv-specular-top)]"
-                        >
+
+                    <div className="flex items-center gap-1.5">
+                      <div
+                        title={`Ed25519: ${formatEndpointFingerprint(
+                          snapshot?.endpoint_id_hex
+                        )} • QUIC TLS 1.3 + SPAKE2`}
+                        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-mv-panel border border-mv-subtle text-[12px] font-medium text-mv-fg"
+                      >
+                        <StatusDot
+                          color={networkSummary.dot}
+                          pulse={isNodeReady}
+                          size="xs"
+                        />
+                        <span className="tabular-nums">
+                          {networkSummary.label}
+                        </span>
+                        <span className="text-mv-muted">•</span>
+                        <span className="inline-flex items-center gap-1 text-mv-emerald-fg font-mono text-[11px]">
+                          <Lock className="w-3 h-3" />
+                          E2EE
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={diagRefreshing}
+                        onClick={() => void handleRefreshDiagnostics()}
+                        title="Kiểm tra lại trạng thái mạng & độ trễ STUN"
+                        className="p-2 rounded-lg mv-btn-secondary text-mv-secondary hover:text-mv-fg cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            diagRefreshing
+                              ? "animate-spin mv-spin-essential"
+                              : ""
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 2-Column Hero Command Deck */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                    {/* Left Card: Allow Remote Control */}
+                    <StudioCard
+                      as="section"
+                      className="rounded-xl p-5 flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-4">
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="w-8 h-8 rounded-lg bg-mv-panel border border-mv-subtle flex items-center justify-center shrink-0">
-                              <Laptop className="w-4 h-4 text-mv-accent-fg" />
+                            <div className="w-8 h-8 rounded-lg bg-mv-accent-soft border border-mv-accent-border flex items-center justify-center shrink-0">
+                              <Monitor className="w-4 h-4 text-mv-accent-fg" />
                             </div>
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-mv-fg truncate flex items-center gap-1.5">
-                                <StatusDot color="emerald" size="xs" />
-                                <span className="truncate">{peer.hostname}</span>
-                              </div>
-                              <div className="text-[11px] text-mv-accent-fg font-mono tabular-nums">
-                                {formatPartnerIdDisplay(peer.partner_id)}
-                              </div>
-                            </div>
+                            <h2 className="text-[14.5px] font-semibold text-mv-fg truncate">
+                              Cho phép điều khiển máy này
+                            </h2>
                           </div>
-                          <div className="w-6 h-6 rounded-lg bg-mv-panel border border-mv-subtle group-hover:border-mv-accent-border group-hover:text-mv-accent-fg flex items-center justify-center text-mv-secondary shrink-0 transition-all group-hover:translate-x-0.5">
-                            <ArrowRight className="w-3.5 h-3.5" />
-                          </div>
-                        </motion.button>
-                      ))}
-                    </div>
-                  )}
-                </AuroraCard>
-              </motion.div>
-            )}
+                          <StudioBadge tone="emerald">
+                            <StatusDot color="emerald" size="xs" />
+                            Sẵn sàng
+                          </StudioBadge>
+                        </div>
 
-            {activeTab === "contacts" && (
-              <motion.div
-                key="tab-contacts"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2, ease: MV_EASE_OUT }}
-              >
+                        {/* Clean Recessed Credential Block */}
+                        <div className="rounded-xl mv-surface-recessed p-4 space-y-3.5 mb-3.5">
+                          <div>
+                            <div className="flex items-center justify-between text-[11.5px] text-mv-secondary mb-1.5">
+                              <span>ID của bạn</span>
+                              {copiedField === "id" && (
+                                <span className="text-mv-emerald-fg font-medium flex items-center gap-1">
+                                  <Check className="w-3 h-3" /> Đã sao chép
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[29px] leading-none font-semibold tracking-[0.06em] font-mono tabular-nums text-mv-fg select-text">
+                                {snapshot?.formatted_partner_id ?? "--- --- ---"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  snapshot &&
+                                  void copyText(
+                                    snapshot.formatted_partner_id,
+                                    "id"
+                                  )
+                                }
+                                className="p-2 rounded-lg mv-btn-ghost cursor-pointer"
+                                title="Sao chép ID của bạn"
+                              >
+                                {copiedField === "id" ? (
+                                  <Check className="w-4 h-4 text-mv-emerald-fg" />
+                                ) : (
+                                  <Copy className="w-4 h-4" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="pt-3.5 border-t border-mv-subtle">
+                            <div className="flex items-center justify-between text-[11.5px] text-mv-secondary mb-1.5">
+                              <span>Mật khẩu phiên tạm thời</span>
+                              {copiedField === "pw" && (
+                                <span className="text-mv-emerald-fg font-medium flex items-center gap-1">
+                                  <Check className="w-3 h-3" /> Đã sao chép
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[20px] leading-none font-semibold tracking-[0.14em] font-mono text-mv-fg select-text">
+                                {showPassword
+                                  ? snapshot?.session_password ?? "••••••"
+                                  : "••••••"}
+                              </span>
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowPassword(!showPassword)}
+                                  className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
+                                  title={
+                                    showPassword
+                                      ? "Ẩn mật khẩu"
+                                      : "Hiện mật khẩu"
+                                  }
+                                >
+                                  {showPassword ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRegeneratePassword()}
+                                  className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
+                                  title="Tạo mật khẩu mới (thu hồi mật khẩu cũ ngay)"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    snapshot &&
+                                    void copyText(snapshot.session_password, "pw")
+                                  }
+                                  className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
+                                  title="Sao chép mật khẩu"
+                                >
+                                  {copiedField === "pw" ? (
+                                    <Check className="w-3.5 h-3.5 text-mv-emerald-fg" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!snapshot) return;
+                            const invite = `MinViewer P2P\nID: ${snapshot.formatted_partner_id}\nMật khẩu: ${snapshot.session_password}`;
+                            void copyText(invite, "both");
+                          }}
+                          className={`w-full py-2 px-3 rounded-lg border text-[12.5px] font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                            copiedField === "both"
+                              ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                              : "mv-btn-secondary"
+                          }`}
+                        >
+                          {copiedField === "both" ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Đã sao chép ID & Mật khẩu</span>
+                            </>
+                          ) : (
+                            <>
+                              <Share2 className="w-3.5 h-3.5 text-mv-secondary" />
+                              <span>Sao chép nhanh ID & Mật khẩu</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {/* Clean Permission Grid */}
+                      <div className="mt-4 pt-4 border-t border-mv-subtle">
+                        <div className="text-[11.5px] font-medium text-mv-secondary mb-2.5">
+                          Quyền cấp cho đối tác
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 text-[12px]">
+                          {(
+                            [
+                              ["allow_input", MousePointerClick, "Chuột & Phím"],
+                              ["allow_file_transfer", FolderSync, "Truyền tệp"],
+                              ["allow_clipboard", ClipboardCheck, "Clipboard"],
+                              ["allow_audio", Volume2, "Âm thanh"],
+                              [
+                                "allow_system_actions",
+                                Command,
+                                "Lệnh hệ thống (Ctrl+Alt+Del, UAC)",
+                              ],
+                            ] as Array<
+                              [keyof HostPermissions, React.ElementType, string]
+                            >
+                          ).map(([k, Icon, label]) => {
+                            const on = snapshot?.settings.permissions[k] ?? true;
+                            return (
+                              <button
+                                key={k}
+                                type="button"
+                                onClick={() => void handlePermissionToggle(k)}
+                                className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                  k === "allow_system_actions" ? "col-span-2" : ""
+                                } ${
+                                  on
+                                    ? "bg-mv-recessed border-mv-strong text-mv-fg"
+                                    : "bg-transparent border-mv-subtle text-mv-muted hover:border-mv-strong"
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 truncate">
+                                  <Icon
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      on ? "text-mv-accent-fg" : "text-mv-muted"
+                                    }`}
+                                  />
+                                  <span className="truncate font-medium">
+                                    {label}
+                                  </span>
+                                </span>
+                                <span
+                                  className={`w-4 h-4 rounded-[4px] border flex items-center justify-center shrink-0 ${
+                                    on
+                                      ? "bg-mv-accent border-mv-accent text-white"
+                                      : "bg-mv-input border-mv-strong"
+                                  }`}
+                                >
+                                  {on && (
+                                    <Check className="w-3 h-3 stroke-[2.75]" />
+                                  )}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </StudioCard>
+
+                    {/* Right Card: Connect to Partner */}
+                    <StudioCard
+                      as="section"
+                      className="rounded-xl p-5 flex flex-col justify-between"
+                    >
+                      <form
+                        onSubmit={(e) => void handleConnectSubmit(e)}
+                        className="space-y-4"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-lg bg-mv-elevated border border-mv-subtle flex items-center justify-center shrink-0">
+                            <MonitorSmartphone className="w-4 h-4 text-mv-fg" />
+                          </div>
+                          <h2 className="text-[14.5px] font-semibold text-mv-fg">
+                            Kết nối tới máy khác
+                          </h2>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="partner-id-input"
+                            className="block text-[12px] font-medium text-mv-secondary mb-1.5"
+                          >
+                            ID đối tác
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="partner-id-input"
+                              type="text"
+                              inputMode="numeric"
+                              value={targetIdInput}
+                              onChange={(e) => {
+                                setConnectError(null);
+                                setTargetIdInput(
+                                  formatPartnerIdDisplay(e.target.value)
+                                );
+                              }}
+                              placeholder="914 208 635"
+                              className="w-full pl-3.5 pr-10 py-2.5 rounded-lg mv-input text-[19px] font-semibold tracking-[0.06em] font-mono tabular-nums text-mv-fg placeholder:text-mv-muted/45"
+                            />
+                            {rawTargetDigits.length === 9 && (
+                              <span
+                                className="absolute right-3 top-1/2 -translate-y-1/2"
+                                title={
+                                  isTargetIdChecksumValid
+                                    ? "Định dạng ID hợp lệ"
+                                    : "Sai số kiểm tra chống gõ nhầm"
+                                }
+                              >
+                                {isTargetIdChecksumValid ? (
+                                  <CheckCircle2 className="w-4 h-4 text-mv-emerald-fg" />
+                                ) : (
+                                  <AlertCircle className="w-4 h-4 text-mv-danger-fg" />
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="partner-pw-input"
+                            className="block text-[12px] font-medium text-mv-secondary mb-1.5"
+                          >
+                            Mật khẩu đối tác
+                          </label>
+                          <div className="relative">
+                            <KeyRound className="w-4 h-4 text-mv-muted absolute left-3 top-1/2 -translate-y-1/2" />
+                            <input
+                              id="partner-pw-input"
+                              type={showTargetPassword ? "text" : "password"}
+                              value={targetPassword}
+                              onChange={(e) => {
+                                setConnectError(null);
+                                setTargetPassword(e.target.value);
+                              }}
+                              placeholder="Mật khẩu phiên hoặc cố định"
+                              className="w-full pl-9 pr-9 py-2.5 rounded-lg mv-input text-[13px] font-mono text-mv-fg placeholder:text-mv-muted/60"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowTargetPassword(!showTargetPassword)
+                              }
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-mv-muted hover:text-mv-fg cursor-pointer"
+                              title={
+                                showTargetPassword
+                                  ? "Ẩn mật khẩu"
+                                  : "Hiện mật khẩu"
+                              }
+                            >
+                              {showTargetPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="text-[12px] font-medium text-mv-secondary mb-1.5">
+                            Chế độ làm việc
+                          </div>
+                          <SegmentedControl
+                            fullWidth
+                            value={connectMode}
+                            onChange={setConnectMode}
+                            options={[
+                              { value: "RemoteControl", label: "Điều khiển" },
+                              { value: "ViewOnly", label: "Chỉ xem" },
+                              { value: "FileTransferOnly", label: "Truyền tệp" },
+                            ]}
+                          />
+                        </div>
+
+                        {connectError && (
+                          <div className="px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg leading-relaxed">
+                            {connectError}
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={connecting}
+                          className="w-full py-2.5 rounded-lg mv-btn-primary disabled:opacity-50 text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          {connecting ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin mv-spin-essential" />
+                              <span>Đang kết nối & xác thực SPAKE2...</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Bắt đầu kết nối</span>
+                              <ArrowRight className="w-4 h-4" />
+                            </>
+                          )}
+                        </button>
+                      </form>
+
+                      <div className="mt-5 pt-3.5 border-t border-mv-subtle flex items-center justify-between text-[11.5px] text-mv-muted">
+                        <span className="flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-mv-emerald-fg" />
+                          <span>Bảo mật SPAKE2 + QUIC TLS 1.3</span>
+                        </span>
+                        {perfMode === "low_spec" && (
+                          <span className="font-mono text-[11px] text-mv-emerald-fg">
+                            30 FPS nhẹ
+                          </span>
+                        )}
+                      </div>
+                    </StudioCard>
+                  </div>
+
+                  {/* Quiet LAN Discovery Section */}
+                  <section className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Radio className="w-4 h-4 text-mv-emerald-fg" />
+                        <h3 className="text-[13px] font-semibold text-mv-fg">
+                          Thiết bị trong cùng mạng LAN
+                        </h3>
+                        <StudioBadge mono>{lanPeers.length}</StudioBadge>
+                      </div>
+                      <span className="text-[11.5px] text-mv-muted">
+                        Tự động phát hiện qua mạng nội bộ
+                      </span>
+                    </div>
+
+                    {lanPeers.length === 0 ? (
+                      <div className="px-4 py-3 rounded-xl mv-surface-recessed text-[12.5px] text-mv-secondary">
+                        Chưa phát hiện máy tính nào khác đang mở MinViewer trong cùng mạng Wi-Fi / Ethernet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                        {lanPeers.map((peer) => (
+                          <StudioCard
+                            key={peer.partner_id}
+                            interactive
+                            className="rounded-xl p-3 flex items-center justify-between gap-2.5 cursor-pointer"
+                            onClick={() => handleQuickSelectPeer(peer.partner_id)}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="w-8 h-8 rounded-lg bg-mv-recessed border border-mv-subtle flex items-center justify-center shrink-0">
+                                <Laptop className="w-4 h-4 text-mv-accent-fg" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-[12.5px] font-semibold text-mv-fg truncate flex items-center gap-1.5">
+                                  <StatusDot color="emerald" size="xs" />
+                                  <span className="truncate">
+                                    {peer.hostname}
+                                  </span>
+                                </div>
+                                <div className="text-[11.5px] text-mv-secondary font-mono tabular-nums">
+                                  {formatPartnerIdDisplay(peer.partner_id)}
+                                </div>
+                              </div>
+                            </div>
+                            <ArrowRight className="w-4 h-4 text-mv-muted shrink-0" />
+                          </StudioCard>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {activeTab === "contacts" && (
                 <ContactsTab
                   snapshot={snapshot}
                   onUpdateSavedPeers={(updated) =>
@@ -1208,17 +1266,9 @@ export const HomeDashboard: React.FC = () => {
                   }
                   onQuickConnect={handleQuickSelectPeer}
                 />
-              </motion.div>
-            )}
+              )}
 
-            {activeTab === "transfer" && (
-              <motion.div
-                key="tab-transfer"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2, ease: MV_EASE_OUT }}
-              >
+              {activeTab === "transfer" && (
                 <QuickTransferTab
                   targetIdInput={targetIdInput}
                   onChangeTargetId={(val) => {
@@ -1238,29 +1288,11 @@ export const HomeDashboard: React.FC = () => {
                     void handleConnectSubmit(undefined, "FileTransferOnly")
                   }
                 />
-              </motion.div>
-            )}
+              )}
 
-            {activeTab === "audit" && (
-              <motion.div
-                key="tab-audit"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2, ease: MV_EASE_OUT }}
-              >
-                <AuditLogTab snapshot={snapshot} />
-              </motion.div>
-            )}
+              {activeTab === "audit" && <AuditLogTab snapshot={snapshot} />}
 
-            {activeTab === "settings" && snapshot && (
-              <motion.div
-                key="tab-settings"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2, ease: MV_EASE_OUT }}
-              >
+              {activeTab === "settings" && snapshot && (
                 <SystemSettingsTab
                   snapshot={snapshot}
                   activeBackdrop={activeBackdrop}
@@ -1295,56 +1327,56 @@ export const HomeDashboard: React.FC = () => {
                   serviceBusy={serviceBusy}
                   onManageService={(ins) => void handleManageService(ins)}
                 />
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </main>
+              )}
+            </div>
+          </main>
+        </div>
+
+        <HostActiveBanner
+          sessions={snapshot?.active_host_sessions ?? []}
+          unreadBySession={hostUnreadBySession}
+          onTogglePauseScreen={(sid, next) =>
+            void mvApi.hostPauseScreen(sid, next).then(() => reloadSnapshot())
+          }
+          onOpenChat={(sid) => {
+            setHostChatSessionId(sid);
+            setHostUnreadBySession((prev) => ({ ...prev, [sid]: 0 }));
+          }}
+          onDisconnect={(sid) =>
+            void mvApi.disconnectSession(sid, true).then(() => reloadSnapshot())
+          }
+        />
+
+        <ChatWidget
+          open={hostChatSessionId !== null}
+          peerName={
+            snapshot?.active_host_sessions.find(
+              (s) => s.session_id === hostChatSessionId
+            )?.viewer_name ?? "Người điều khiển"
+          }
+          messages={
+            hostChatSessionId ? hostMessages[hostChatSessionId] ?? [] : []
+          }
+          onSend={(t) => void handleHostSendChat(t)}
+          onClose={() => setHostChatSessionId(null)}
+        />
+
+        <UpdateModal
+          open={updateModalOpen}
+          update={updater?.available ?? null}
+          language={snapshot?.settings.language}
+          activeSessionsCount={totalActiveP2pSessions}
+          downloading={updater?.downloading ?? false}
+          progress={updater?.progress ?? null}
+          errorMsg={updateErrorMsg}
+          onClose={() => setUpdateModalOpen(false)}
+          onConfirmUpdate={(forceDisconnect) =>
+            void handleConfirmUpdate(forceDisconnect)
+          }
+          onCancelDownload={() => void mvApi.cancelUpdateDownload()}
+          onSkipVersion={(ver) => void handleSkipUpdateVersion(ver)}
+        />
       </div>
-
-      <HostActiveBanner
-        sessions={snapshot?.active_host_sessions ?? []}
-        unreadBySession={hostUnreadBySession}
-        onTogglePauseScreen={(sid, next) =>
-          void mvApi.hostPauseScreen(sid, next).then(() => reloadSnapshot())
-        }
-        onOpenChat={(sid) => {
-          setHostChatSessionId(sid);
-          setHostUnreadBySession((prev) => ({ ...prev, [sid]: 0 }));
-        }}
-        onDisconnect={(sid) =>
-          void mvApi.disconnectSession(sid, true).then(() => reloadSnapshot())
-        }
-      />
-
-      <ChatWidget
-        open={hostChatSessionId !== null}
-        peerName={
-          snapshot?.active_host_sessions.find(
-            (s) => s.session_id === hostChatSessionId
-          )?.viewer_name ?? "Người điều khiển"
-        }
-        messages={
-          hostChatSessionId ? hostMessages[hostChatSessionId] ?? [] : []
-        }
-        onSend={(t) => void handleHostSendChat(t)}
-        onClose={() => setHostChatSessionId(null)}
-      />
-
-      <UpdateModal
-        open={updateModalOpen}
-        update={updater?.available ?? null}
-        language={snapshot?.settings.language}
-        activeSessionsCount={totalActiveP2pSessions}
-        downloading={updater?.downloading ?? false}
-        progress={updater?.progress ?? null}
-        errorMsg={updateErrorMsg}
-        onClose={() => setUpdateModalOpen(false)}
-        onConfirmUpdate={(forceDisconnect) =>
-          void handleConfirmUpdate(forceDisconnect)
-        }
-        onCancelDownload={() => void mvApi.cancelUpdateDownload()}
-        onSkipVersion={(ver) => void handleSkipUpdateVersion(ver)}
-      />
-    </div>
+    </MotionConfig>
   );
 };

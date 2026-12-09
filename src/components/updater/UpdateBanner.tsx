@@ -1,7 +1,7 @@
 import React from "react";
 import { ArrowUpCircle, ShieldCheck, X } from "lucide-react";
 import type { UpdateAvailableInfo } from "../../types/protocol";
-import { AuroraCard } from "../ui/Primitives";
+import { StudioBadge, StudioCard } from "../ui/Primitives";
 
 export function formatFileSizeMb(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 MB";
@@ -26,37 +26,35 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   const isPortable = update.install_flavor === "Portable";
 
   return (
-    <AuroraCard
+    <StudioCard
       tone="emerald"
-      className="rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+      className="rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
     >
-      <div className="flex items-center gap-2.5 min-w-0">
-        <div className="w-8 h-8 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0">
+      <div className="flex items-center gap-3 min-w-0">
+        <div className="w-8 h-8 rounded-lg bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center shrink-0">
           <ArrowUpCircle className="w-4 h-4 text-mv-emerald-fg" />
         </div>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold text-mv-fg">
-              Phiên bản mới MinViewer v{update.version} đã sẵn sàng!
+            <span className="text-[13px] font-semibold text-mv-fg">
+              MinViewer v{update.version} đã sẵn sàng
             </span>
             {update.mandatory && (
-              <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg">
-                Bản cập nhật bắt buộc
-              </span>
+              <StudioBadge tone="amber">Bắt buộc</StudioBadge>
             )}
-            <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded-full bg-mv-recessed border border-mv-subtle text-mv-secondary">
+            <StudioBadge mono>
               {formatFileSizeMb(update.size_bytes)} •{" "}
-              {isPortable ? "Portable tự động" : "Setup tự động"}
-            </span>
-            <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-mv-emerald-fg">
+              {isPortable ? "Portable" : "Setup"}
+            </StudioBadge>
+            <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-mv-emerald-fg">
               <ShieldCheck className="w-3 h-3" />
-              Ed25519 Signed
+              Ed25519
             </span>
           </div>
-          <div className="text-[11px] text-mv-secondary truncate mt-0.5">
+          <div className="text-[12px] text-mv-secondary truncate mt-0.5">
             {downloading
-              ? `Đang tải gói cập nhật an toàn (${(progressPercent ?? 0).toFixed(0)}%)... Nhấn để xem chi tiết.`
-              : "Tự động bảo toàn 100% ID 9 số, cấu hình cá nhân và khởi động lại ngay sau khi xác nhận."}
+              ? `Đang tải gói cập nhật (${(progressPercent ?? 0).toFixed(0)}%)... Nhấn để xem chi tiết.`
+              : "Tự động bảo toàn ID 9 số và cấu hình cá nhân sau khi cập nhật."}
           </div>
         </div>
       </div>
@@ -65,7 +63,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         <button
           type="button"
           onClick={onOpenModal}
-          className="px-3.5 py-1.5 rounded-xl mv-btn-aurora text-xs font-semibold cursor-pointer"
+          className="px-3.5 py-1.5 rounded-lg mv-btn-primary text-[12px] font-medium cursor-pointer"
         >
           {downloading ? "Xem tiến trình" : "Xem & Cập nhật"}
         </button>
@@ -73,13 +71,13 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={onDismissSession}
-            title="Ẩn thông báo trong phiên mở ứng dụng này"
+            title="Ẩn thông báo trong phiên này"
             className="p-1.5 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         )}
       </div>
-    </AuroraCard>
+    </StudioCard>
   );
 };

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { MotionConfig } from "motion/react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -24,15 +24,15 @@ import {
 } from "lucide-react";
 import {
   applyThemeDom,
-  AuroraCard,
   BrandMark,
   CheckOption,
-  MV_EASE_OUT,
-  MV_SPRING_SNAPPY,
   SegmentedControl,
   StatusDot,
+  StudioBadge,
+  StudioCard,
   ToggleSwitch,
 } from "../components/ui/Primitives";
+import type { PerformanceMode } from "../types/protocol";
 import {
   type BootEnvironmentInfo,
   type ExecutionSummary,
@@ -55,6 +55,9 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
   );
   const [theme, setTheme] = useState<"dark" | "light">(
     boot.existingSettings?.theme ?? "dark"
+  );
+  const [performanceMode, setPerformanceMode] = useState<PerformanceMode>(
+    boot.existingSettings?.performanceMode ?? "balanced"
   );
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
 
@@ -112,9 +115,11 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
   const isLight = theme === "light";
 
   useEffect(() => {
-    applyThemeDom(isLight, getNativeBackdrop());
+    const backdrop =
+      performanceMode === "low_spec" ? "solid" : getNativeBackdrop();
+    applyThemeDom(isLight, backdrop, performanceMode);
     installerBridge.setTheme(!isLight);
-  }, [isLight]);
+  }, [isLight, performanceMode]);
 
   useEffect(() => {
     return installerBridge.subscribe((ev) => {
@@ -215,6 +220,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
     theme,
     language: lang,
     preferredCodec,
+    performanceMode,
     installService: mode === "portable" ? false : installService,
     configureFirewall: mode === "portable" ? false : configureFirewall,
     launchAtStartup: mode === "portable" ? false : launchAtStartup,
@@ -258,251 +264,220 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
       : 12;
 
   return (
-    <div className="w-screen h-screen rounded-xl border border-mv-strong mv-window-shell text-mv-fg flex flex-col overflow-hidden transition-colors duration-150">
-      {/* Windows 11 Draggable Frameless Glass Header */}
-      <header
-        onMouseDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          installerBridge.dragWindow();
-        }}
-        className="h-11 pl-4 pr-0 flex items-center justify-between bg-mv-rail backdrop-blur-2xl border-b border-mv-subtle mv-aurora-divider shrink-0 cursor-default z-20"
-      >
-        <div className="flex items-center gap-2.5 pointer-events-none">
-          <BrandMark size="sm" />
-          <div className="flex items-center gap-2">
-            <span className="font-bold tracking-tight text-[13px] text-mv-fg">
+    <MotionConfig
+      reducedMotion={performanceMode === "low_spec" ? "always" : "user"}
+    >
+      <div className="w-screen h-screen rounded-xl border border-mv-strong mv-window-shell text-mv-fg flex flex-col overflow-hidden">
+        {/* Clean Frameless Studio Header */}
+        <header
+          onMouseDown={(e) => {
+            if ((e.target as HTMLElement).closest("button")) return;
+            installerBridge.dragWindow();
+          }}
+          className="h-10 pl-4 pr-0 flex items-center justify-between bg-mv-rail border-b border-mv-subtle shrink-0 cursor-default z-20"
+        >
+          <div className="flex items-center gap-2 pointer-events-none">
+            <BrandMark size="sm" />
+            <span className="font-semibold tracking-tight text-[13px] text-mv-fg">
               MinViewer
             </span>
-            <span className="font-mono text-[10px] font-medium px-2 py-0.5 rounded-full bg-mv-elevated/80 border border-mv-subtle text-mv-secondary">
-              {t.setupBadge} • v{boot.version}
+            <span className="text-[11.5px] text-mv-muted">
+              • {t.setupBadge} v{boot.version}
             </span>
           </div>
-        </div>
 
-        <div className="flex items-center h-full gap-1.5">
-          <SegmentedControl
-            size="xs"
-            value={lang}
-            onChange={setLang}
-            options={[
-              { value: "vi", label: "VI" },
-              { value: "en", label: "EN" },
-            ]}
-          />
+          <div className="flex items-center h-full gap-1.5">
+            <SegmentedControl
+              size="xs"
+              value={lang}
+              onChange={setLang}
+              options={[
+                { value: "vi", label: "VI" },
+                { value: "en", label: "EN" },
+              ]}
+            />
 
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.9 }}
-            onClick={() => setTheme(isLight ? "dark" : "light")}
-            title={isLight ? "Aurora Dark" : "Frosted Light"}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-          >
-            {isLight ? (
-              <Moon className="w-3.5 h-3.5" />
-            ) : (
-              <Sun className="w-3.5 h-3.5" />
-            )}
-          </motion.button>
+            <button
+              type="button"
+              onClick={() => setTheme(isLight ? "dark" : "light")}
+              title={isLight ? "Obsidian Studio" : "Paper Studio"}
+              className="w-7 h-7 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
+            >
+              {isLight ? (
+                <Moon className="w-3.5 h-3.5" />
+              ) : (
+                <Sun className="w-3.5 h-3.5" />
+              )}
+            </button>
 
-          <div className="h-4 w-px bg-mv-subtle ml-0.5" />
+            <div className="h-3.5 w-px bg-mv-subtle ml-0.5" />
 
-          <button
-            type="button"
-            onClick={() => installerBridge.minimizeWindow()}
-            className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-            title="Minimize"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={() => installerBridge.minimizeWindow()}
+              className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
+              title="Minimize"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
 
-          <button
-            type="button"
-            disabled={installing}
-            onClick={() => installerBridge.closeWindow()}
-            className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white disabled:opacity-35 transition-colors cursor-pointer"
-            title="Close"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              disabled={installing}
+              onClick={() => installerBridge.closeWindow()}
+              className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white disabled:opacity-35 transition-colors cursor-pointer"
+              title="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
 
-      {/* Main Split Stage */}
-      <div className="flex-1 flex min-h-0">
-        {/* Left Step Rail + Live Network Node Preview */}
-        <aside className="w-[248px] border-r border-mv-subtle bg-mv-rail backdrop-blur-2xl p-4 flex flex-col justify-between shrink-0">
-          <div>
-            <div className="text-[10px] font-bold uppercase tracking-widest text-mv-muted mb-3 px-1">
-              {t.workflowHeader}
-            </div>
+        {/* Main Split Stage */}
+        <div className="flex-1 flex min-h-0">
+          {/* Left Step Rail + Compact Identity Preview */}
+          <aside className="w-[242px] border-r border-mv-subtle bg-mv-rail p-4 flex flex-col justify-between shrink-0">
+            <div>
+              <div className="text-[11px] font-semibold text-mv-muted mb-2.5 px-2">
+                {t.workflowHeader}
+              </div>
 
-            <div className="relative space-y-1">
-              {t.steps.map((s, idx) => {
-                const isCurrent = step === idx;
-                const isDone =
-                  step > idx || (idx === 3 && completedSummary !== null);
-                return (
-                  <button
-                    key={s.title}
-                    type="button"
-                    disabled={installing || idx > step}
-                    onClick={() => {
-                      if (!installing && idx < 3) setStep(idx as 0 | 1 | 2);
-                    }}
-                    className={`relative w-full text-left px-2.5 py-2 rounded-xl flex items-center gap-3 transition-colors ${
-                      !installing && idx <= step && idx < 3
-                        ? "cursor-pointer hover:bg-mv-hover/65"
-                        : "cursor-default"
-                    }`}
-                  >
-                    {isCurrent && (
-                      <>
-                        <motion.span
-                          layoutId="setup-step-pill"
-                          transition={MV_SPRING_SNAPPY}
-                          className="absolute inset-0 rounded-xl bg-mv-accent-soft border border-mv-accent-border shadow-[inset_0_1px_0_var(--mv-specular-top)]"
-                        />
-                        <motion.span
-                          layoutId="setup-step-bar"
-                          transition={MV_SPRING_SNAPPY}
-                          className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-gradient-to-b from-indigo-400 via-sky-400 to-violet-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]"
-                        />
-                      </>
-                    )}
-                    <div
-                      className={`relative z-10 w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-mono font-bold shrink-0 border transition-colors ${
-                        isDone
-                          ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
-                          : isCurrent
-                          ? "bg-gradient-to-br from-indigo-500 to-sky-500 border-white/30 text-white shadow-[0_0_12px_-2px_rgba(99,102,241,0.7)]"
-                          : "bg-mv-recessed border-mv-strong text-mv-muted"
+              <div className="space-y-1">
+                {t.steps.map((s, idx) => {
+                  const isCurrent = step === idx;
+                  const isDone =
+                    step > idx || (idx === 3 && completedSummary !== null);
+                  return (
+                    <button
+                      key={s.title}
+                      type="button"
+                      disabled={installing || idx > step}
+                      onClick={() => {
+                        if (!installing && idx < 3) setStep(idx as 0 | 1 | 2);
+                      }}
+                      className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2.5 transition-colors border ${
+                        isCurrent
+                          ? "bg-mv-panel border-mv-subtle text-mv-fg"
+                          : "border-transparent"
+                      } ${
+                        !installing && idx <= step && idx < 3
+                          ? "cursor-pointer hover:bg-mv-hover"
+                          : "cursor-default"
                       }`}
                     >
-                      {isDone ? <Check className="w-3.5 h-3.5" /> : idx + 1}
-                    </div>
-                    <div className="relative z-10 min-w-0">
                       <div
-                        className={`text-xs font-bold truncate ${
-                          isCurrent || isDone
-                            ? "text-mv-fg"
-                            : "text-mv-secondary"
+                        className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border ${
+                          isDone
+                            ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
+                            : isCurrent
+                            ? "bg-mv-accent border-mv-accent text-white"
+                            : "bg-mv-recessed border-mv-strong text-mv-muted"
                         }`}
                       >
-                        {s.title}
+                        {isDone ? <Check className="w-3.5 h-3.5" /> : idx + 1}
                       </div>
-                      <div
-                        className={`text-[10.5px] truncate ${
-                          isCurrent
-                            ? "text-mv-accent-fg font-medium"
-                            : isDone
-                            ? "text-mv-emerald-fg"
-                            : "text-mv-muted"
-                        }`}
-                      >
-                        {s.desc}
+                      <div className="min-w-0">
+                        <div
+                          className={`text-[12.5px] font-semibold truncate ${
+                            isCurrent || isDone
+                              ? "text-mv-fg"
+                              : "text-mv-secondary"
+                          }`}
+                        >
+                          {s.title}
+                        </div>
+                        <div className="text-[11px] text-mv-muted truncate">
+                          {s.desc}
+                        </div>
                       </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Live Network Node Identity Glass Card */}
-          <div className="rounded-xl mv-glass-recessed p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="text-[9.5px] font-bold uppercase tracking-wider text-mv-muted truncate">
-                {t.livePreviewTitle}
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-mv-emerald-fg shrink-0 whitespace-nowrap">
-                <StatusDot color="emerald" pulse size="xs" />
-                {t.readyOnline}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-mv-panel border border-mv-subtle flex items-center justify-center text-mv-accent-fg shrink-0">
-                <Monitor className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-mv-fg truncate">
-                  {deviceName.trim() || boot.defaultDeviceName}
-                </div>
-                <div className="text-[10px] text-mv-muted truncate">
-                  {boot.osVersion}
-                </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="rounded-lg px-2.5 py-1.5 bg-mv-panel/80 border border-mv-subtle flex items-center justify-between gap-2">
-              <div>
-                <div className="text-[9.5px] text-mv-muted">
-                  {t.partnerIdLabel}
-                </div>
-                <div className="text-xs font-mono font-bold tracking-wider mv-text-aurora">
-                  842 ••• •••
-                </div>
-              </div>
-              <span className="font-mono text-[9.5px] px-1.5 py-0.5 rounded-full bg-mv-accent-soft text-mv-accent-fg border border-mv-accent-border">
-                {t.fixedBadge}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap gap-1">
-              <span
-                className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-semibold ${
-                  mode === "portable"
-                    ? "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg"
-                    : "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
-                }`}
-              >
-                {mode === "portable"
-                  ? "Portable"
-                  : mode === "office247"
-                  ? "Host 24/7"
-                  : "Personal"}
-              </span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border border-mv-subtle bg-mv-panel text-mv-secondary font-medium">
-                {preferredCodec === "DirtyTilesJpeg" ? "4:4:4 Crisp" : "H.264"}
-              </span>
-              {installService && mode !== "portable" ? (
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg font-semibold">
-                  UAC Service
+            {/* Clean Workstation Preview Card */}
+            <div className="rounded-xl mv-surface-recessed p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] font-medium text-mv-muted truncate">
+                  {t.livePreviewTitle}
                 </span>
-              ) : (
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border border-mv-subtle bg-mv-panel text-mv-muted">
-                  QUIC E2EE
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-mv-emerald-fg shrink-0">
+                  <StatusDot color="emerald" size="xs" />
+                  {t.readyOnline}
                 </span>
-              )}
-            </div>
-          </div>
-        </aside>
+              </div>
 
-        {/* Right Interactive Content Stage */}
-        <main className="flex-1 flex flex-col justify-between p-5 min-w-0">
-          <AnimatePresence mode="wait" initial={false}>
-            {/* STEP 0: Smart Deployment Presets */}
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-mv-panel border border-mv-subtle flex items-center justify-center text-mv-accent-fg shrink-0">
+                  <Monitor className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-semibold text-mv-fg truncate">
+                    {deviceName.trim() || boot.defaultDeviceName}
+                  </div>
+                  <div className="text-[11px] text-mv-muted truncate">
+                    {boot.osVersion}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-lg px-2.5 py-1.5 bg-mv-panel border border-mv-subtle flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] text-mv-muted">
+                    {t.partnerIdLabel}
+                  </div>
+                  <div className="text-[12px] font-mono font-semibold tracking-wide text-mv-fg whitespace-nowrap">
+                    842 ••• •••
+                  </div>
+                </div>
+                <StudioBadge tone="accent" mono className="shrink-0">
+                  {t.fixedBadge}
+                </StudioBadge>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <StudioBadge
+                  mono
+                  tone={mode === "portable" ? "amber" : "accent"}
+                >
+                  {mode === "portable"
+                    ? "Portable"
+                    : mode === "office247"
+                    ? "Host 24/7"
+                    : "Personal"}
+                </StudioBadge>
+                {performanceMode === "low_spec" && (
+                  <StudioBadge mono tone="emerald">
+                    Low-Spec
+                  </StudioBadge>
+                )}
+                {installService && mode !== "portable" && (
+                  <StudioBadge mono tone="emerald">
+                    UAC
+                  </StudioBadge>
+                )}
+              </div>
+            </div>
+          </aside>
+
+          {/* Right Interactive Content Stage */}
+          <main className="flex-1 flex flex-col justify-between p-6 min-w-0">
+            {/* STEP 0: Deployment Presets */}
             {step === 0 && (
-              <motion.div
-                key="setup-step-0"
-                initial={{ opacity: 0, x: 10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -10 }}
-                transition={{ duration: 0.18, ease: MV_EASE_OUT }}
-                className="flex-1 flex flex-col justify-between min-h-0"
-              >
-                <div className="space-y-3 overflow-y-auto pr-1">
+              <div className="flex-1 flex flex-col justify-between min-h-0">
+                <div className="space-y-3.5 overflow-y-auto pr-1">
                   <div>
-                    <h1 className="text-[17px] font-bold tracking-tight text-mv-fg">
+                    <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-mv-fg">
                       {t.step1Heading}
                     </h1>
-                    <p className="text-xs text-mv-secondary mt-0.5">
+                    <p className="text-[12.5px] text-mv-secondary mt-0.5">
                       {t.step1Sub}
                     </p>
                   </div>
 
                   {boot.existingVersion && (
-                    <div className="px-3 py-2 rounded-xl border border-mv-accent-border bg-mv-accent-soft text-[11px] text-mv-fg flex items-center gap-2">
+                    <div className="px-3.5 py-2 rounded-lg border border-mv-accent-border bg-mv-accent-soft text-[12px] text-mv-fg flex items-center gap-2">
                       <Info className="w-3.5 h-3.5 text-mv-accent-fg shrink-0" />
                       <span>{t.updateDetected(boot.existingVersion)}</span>
                     </div>
@@ -514,42 +489,38 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         {
                           id: "personal" as const,
                           icon: UserCheck,
-                          badgeClass:
-                            "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg",
+                          tone: "accent" as const,
                           data: t.presets.personal,
                         },
                         {
                           id: "office247" as const,
                           icon: Building2,
-                          badgeClass:
-                            "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg",
+                          tone: "emerald" as const,
                           data: t.presets.office247,
                         },
                         {
                           id: "portable" as const,
                           icon: Zap,
-                          badgeClass:
-                            "bg-mv-amber-soft border-mv-amber-border text-mv-amber-fg",
+                          tone: "amber" as const,
                           data: t.presets.portable,
                         },
                       ] as const
                     ).map((item) => {
                       const selected = mode === item.id;
                       return (
-                        <AuroraCard
+                        <StudioCard
                           key={item.id}
+                          interactive
                           tone={selected ? "accent" : "default"}
                           onClick={() => applyPreset(item.id)}
-                          className={`w-full text-left p-3.5 rounded-2xl transition-all flex items-start gap-3 cursor-pointer ${
-                            selected
-                              ? "border-mv-accent-border ring-1 ring-indigo-400/40"
-                              : ""
+                          className={`w-full text-left p-4 rounded-xl flex items-start gap-3 cursor-pointer ${
+                            selected ? "bg-mv-accent-soft/50" : ""
                           }`}
                         >
                           <div
-                            className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-all ${
+                            className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
                               selected
-                                ? "border-indigo-300/60 bg-gradient-to-br from-indigo-500 to-sky-500 shadow-[0_0_10px_-2px_rgba(99,102,241,0.7)]"
+                                ? "border-mv-accent bg-mv-accent"
                                 : "border-mv-strong bg-mv-input"
                             }`}
                           >
@@ -560,19 +531,17 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
                           <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-bold text-mv-fg">
+                              <span className="text-[13.5px] font-semibold text-mv-fg">
                                 {item.data.title}
                               </span>
-                              <span
-                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${item.badgeClass}`}
-                              >
+                              <StudioBadge tone={item.tone}>
                                 {item.data.badge}
-                              </span>
+                              </StudioBadge>
                             </div>
-                            <p className="text-[11px] text-mv-secondary mt-1 leading-relaxed">
+                            <p className="text-[12px] text-mv-secondary mt-1 leading-relaxed">
                               {item.data.desc}
                             </p>
-                            <div className="flex flex-wrap items-center gap-3 mt-2 text-[10.5px] text-mv-muted">
+                            <div className="flex flex-wrap items-center gap-3 mt-2 text-[11.5px] text-mv-muted">
                               {item.data.highlights.map((hl) => (
                                 <span
                                   key={hl}
@@ -584,31 +553,31 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                               ))}
                             </div>
                           </div>
-                        </AuroraCard>
+                        </StudioCard>
                       );
                     })}
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-mv-subtle flex items-center justify-between gap-3 shrink-0">
+                <div className="pt-3.5 border-t border-mv-subtle flex items-center justify-between gap-3 shrink-0">
                   <button
                     type="button"
                     onClick={() => setStep(1)}
-                    className="px-3.5 py-2 rounded-xl mv-btn-glass text-xs font-semibold text-mv-fg flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                   >
                     <span>{t.customizeBtn}</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
 
                   <div className="flex items-center gap-3">
-                    <span className="hidden sm:inline font-mono text-[11px] text-mv-muted">
+                    <span className="hidden sm:inline font-mono text-[11.5px] text-mv-muted">
                       {t.sizeEstimate(reqMb)}
                     </span>
                     <button
                       type="button"
                       disabled={insufficientDisk}
                       onClick={triggerExecution}
-                      className="px-4 py-2 rounded-xl mv-btn-aurora disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-2 cursor-pointer"
+                      className="px-4 py-2 rounded-lg mv-btn-primary disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold flex items-center gap-2 cursor-pointer"
                     >
                       {requiresAdmin && <Shield className="w-3.5 h-3.5" />}
                       <span>
@@ -620,42 +589,35 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     </button>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
 
-            {/* STEP 1: Personalize Workstation Identity, Theme & Codec */}
+            {/* STEP 1: Personalize Device, Theme, Performance Mode & Codec */}
             {step === 1 && (
-              <motion.div
-                key="setup-step-1"
-                initial={{ opacity: 0, x: 10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -10 }}
-                transition={{ duration: 0.18, ease: MV_EASE_OUT }}
-                className="flex-1 flex flex-col justify-between min-h-0"
-              >
-                <div className="space-y-2.5 overflow-y-auto pr-1">
+              <div className="flex-1 flex flex-col justify-between min-h-0">
+                <div className="space-y-3 overflow-y-auto pr-1">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-mv-accent-soft border border-mv-accent-border text-mv-accent-fg">
+                      <StudioBadge tone="accent" mono>
                         {t.stepTag(2)}
-                      </span>
-                      <h2 className="text-[15px] font-bold text-mv-fg">
+                      </StudioBadge>
+                      <h2 className="text-[16px] font-semibold text-mv-fg">
                         {t.step2Heading}
                       </h2>
                     </div>
-                    <p className="text-xs text-mv-secondary mt-0.5">
+                    <p className="text-[12px] text-mv-secondary mt-0.5">
                       {t.step2Sub}
                     </p>
                   </div>
 
-                  {/* Device Name + Quick Chips */}
-                  <AuroraCard className="rounded-2xl px-3.5 py-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <label className="font-semibold text-mv-fg">
+                  {/* Device Name */}
+                  <StudioCard className="rounded-xl px-4 py-3 space-y-2">
+                    <div className="flex items-center justify-between text-[12px]">
+                      <label className="font-medium text-mv-fg">
                         {t.deviceNameLabel}
                       </label>
                       {deviceName.trim().length > 0 && (
-                        <span className="font-mono text-[10.5px] text-mv-emerald-fg">
+                        <span className="font-mono text-[11px] text-mv-emerald-fg">
                           {t.validLabel}
                         </span>
                       )}
@@ -666,18 +628,18 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       value={deviceName}
                       onChange={(e) => setDeviceName(e.target.value)}
                       placeholder={t.deviceNamePlaceholder}
-                      className="w-full px-3 py-1.5 rounded-xl mv-input-glass text-xs font-mono font-semibold text-mv-fg"
+                      className="w-full px-3 py-1.5 rounded-lg mv-input text-[12.5px] font-mono font-medium text-mv-fg"
                     />
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {t.nameSuggestions.map((chip) => (
                         <button
                           key={chip}
                           type="button"
                           onClick={() => setDeviceName(chip)}
-                          className={`text-[10.5px] px-2.5 py-0.5 rounded-lg border transition-all cursor-pointer ${
+                          className={`text-[11px] px-2.5 py-0.5 rounded-md border transition-colors cursor-pointer ${
                             deviceName === chip
-                              ? "mv-btn-aurora font-semibold"
-                              : "bg-mv-elevated/70 border-mv-subtle text-mv-secondary hover:text-mv-fg hover:border-mv-strong"
+                              ? "mv-btn-primary font-medium"
+                              : "bg-mv-elevated border-mv-subtle text-mv-secondary hover:text-mv-fg"
                           }`}
                         >
                           {chip}
@@ -686,7 +648,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       <button
                         type="button"
                         onClick={() => setDeviceName(boot.defaultDeviceName)}
-                        className="text-[10.5px] px-2.5 py-0.5 rounded-lg border border-mv-subtle bg-mv-elevated/70 text-mv-secondary hover:text-mv-fg flex items-center gap-1 transition-colors cursor-pointer"
+                        className="text-[11px] px-2.5 py-0.5 rounded-md border border-mv-subtle bg-mv-elevated text-mv-secondary hover:text-mv-fg flex items-center gap-1 cursor-pointer"
                       >
                         <RotateCcw className="w-2.5 h-2.5" />
                         <span>
@@ -694,84 +656,58 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         </span>
                       </button>
                     </div>
-                  </AuroraCard>
+                  </StudioCard>
 
-                  {/* Visual Theme Picker */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[10px] font-bold uppercase tracking-wider text-mv-muted">
-                      {t.themeLabel}
-                    </label>
-                    <div className="grid grid-cols-2 gap-2.5">
-                      {(
-                        [
-                          {
-                            id: "dark" as const,
-                            title: t.themeDarkTitle,
-                            desc: t.themeDarkDesc,
-                            shell:
-                              "bg-gradient-to-br from-[#0b1024] via-[#090d1b] to-[#0f172a] border-indigo-400/35",
-                            bar: "bg-white/12 border border-white/15",
-                          },
-                          {
-                            id: "light" as const,
-                            title: t.themeLightTitle,
-                            desc: t.themeLightDesc,
-                            shell:
-                              "bg-gradient-to-br from-[#eef4ff] via-[#f8fafd] to-[#e0f2fe] border-indigo-300/60",
-                            bar: "bg-white/85 border border-slate-200",
-                          },
-                        ] as const
-                      ).map((opt) => {
-                        const active = theme === opt.id;
-                        return (
-                          <AuroraCard
-                            key={opt.id}
-                            tone={active ? "accent" : "default"}
-                            onClick={() => setTheme(opt.id)}
-                            className={`p-2.5 rounded-2xl text-left cursor-pointer ${
-                              active ? "ring-1 ring-indigo-400/45" : ""
-                            }`}
-                          >
-                            <div className="flex items-center justify-between mb-1.5">
-                              <span className="text-xs font-bold text-mv-fg">
-                                {opt.title}
-                              </span>
-                              <span
-                                className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center ${
-                                  active
-                                    ? "border-indigo-300/60 bg-gradient-to-br from-indigo-500 to-sky-500"
-                                    : "border-mv-strong"
-                                }`}
-                              >
-                                {active && (
-                                  <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                                )}
-                              </span>
-                            </div>
-                            <div
-                              className={`h-8 rounded-lg border mb-1.5 px-2 py-1.5 flex flex-col justify-between ${opt.shell}`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="h-1 w-10 rounded-full bg-gradient-to-r from-indigo-400 to-sky-400" />
-                                <span className="flex gap-1">
-                                  <span className="w-1 h-1 rounded-full bg-slate-400/60" />
-                                  <span className="w-1 h-1 rounded-full bg-slate-400/60" />
-                                </span>
-                              </div>
-                              <div className={`h-2 w-3/4 rounded ${opt.bar}`} />
-                            </div>
-                            <div className="text-[10.5px] text-mv-secondary leading-snug">
-                              {opt.desc}
-                            </div>
-                          </AuroraCard>
-                        );
-                      })}
-                    </div>
+                  {/* Theme + Performance Mode */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <StudioCard className="rounded-xl p-3.5 space-y-2">
+                      <div className="text-[12px] font-semibold text-mv-fg">
+                        {t.themeLabel}
+                      </div>
+                      <SegmentedControl
+                        fullWidth
+                        size="xs"
+                        value={theme}
+                        onChange={setTheme}
+                        options={[
+                          { value: "dark", label: t.themeDarkTitle },
+                          { value: "light", label: t.themeLightTitle },
+                        ]}
+                      />
+                      <p className="text-[11px] text-mv-secondary leading-snug">
+                        {theme === "dark" ? t.themeDarkDesc : t.themeLightDesc}
+                      </p>
+                    </StudioCard>
+
+                    <StudioCard className="rounded-xl p-3.5 space-y-2">
+                      <div className="text-[12px] font-semibold text-mv-fg flex items-center justify-between">
+                        <span>{t.perfLabel}</span>
+                        <Zap className="w-3.5 h-3.5 text-mv-emerald-fg" />
+                      </div>
+                      <SegmentedControl
+                        fullWidth
+                        size="xs"
+                        value={performanceMode}
+                        onChange={setPerformanceMode}
+                        options={[
+                          { value: "balanced", label: t.perfBalancedShort },
+                          { value: "low_spec", label: t.perfLowSpecShort },
+                          { value: "full", label: t.perfFullShort },
+                        ]}
+                      />
+                      <p className="text-[11px] text-mv-secondary leading-snug">
+                        {performanceMode === "low_spec"
+                          ? t.perfLowSpecHint
+                          : performanceMode === "full"
+                          ? t.perfFullHint
+                          : t.perfBalancedHint}
+                      </p>
+                    </StudioCard>
                   </div>
 
                   {/* Preferred Codec */}
                   <div className="space-y-1.5">
-                    <label className="block text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+                    <label className="block text-[12px] font-medium text-mv-secondary">
                       {t.codecLabel}
                     </label>
                     <div className="grid grid-cols-2 gap-2.5">
@@ -793,37 +729,38 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       ).map((c) => {
                         const active = preferredCodec === c.id;
                         return (
-                          <AuroraCard
+                          <StudioCard
                             key={c.id}
+                            interactive
                             tone={active ? "accent" : "default"}
                             onClick={() => setPreferredCodec(c.id)}
-                            className={`p-2.5 rounded-2xl text-left cursor-pointer ${
-                              active ? "ring-1 ring-indigo-400/45" : ""
+                            className={`p-3 rounded-xl text-left cursor-pointer ${
+                              active ? "bg-mv-accent-soft/50" : ""
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-mv-fg">
+                              <span className="text-[12.5px] font-semibold text-mv-fg">
                                 {c.title}
                               </span>
-                              <span className="font-mono text-[9.5px] font-semibold px-2 py-0.5 rounded-full bg-mv-emerald-soft text-mv-emerald-fg">
+                              <StudioBadge tone="emerald" mono>
                                 {c.tag}
-                              </span>
+                              </StudioBadge>
                             </div>
-                            <div className="text-[10.5px] text-mv-secondary mt-0.5 leading-snug">
+                            <div className="text-[11px] text-mv-secondary mt-1 leading-snug">
                               {c.desc}
                             </div>
-                          </AuroraCard>
+                          </StudioCard>
                         );
                       })}
                     </div>
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-mv-subtle flex items-center justify-between shrink-0">
+                <div className="pt-3.5 border-t border-mv-subtle flex items-center justify-between shrink-0">
                   <button
                     type="button"
                     onClick={() => setStep(0)}
-                    className="px-3.5 py-2 rounded-xl mv-btn-glass text-xs font-semibold text-mv-fg flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     <span>{t.backBtn}</span>
@@ -833,7 +770,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     <button
                       type="button"
                       onClick={triggerExecution}
-                      className="px-4 py-2 rounded-xl mv-btn-aurora text-xs font-bold flex items-center gap-2 cursor-pointer"
+                      className="px-4 py-2 rounded-lg mv-btn-primary text-[12.5px] font-semibold flex items-center gap-2 cursor-pointer"
                     >
                       <span>{t.quickPortableBtn}</span>
                       <Play className="w-3 h-3 fill-current" />
@@ -842,45 +779,36 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     <button
                       type="button"
                       onClick={() => setStep(2)}
-                      className="px-4 py-2 rounded-xl mv-btn-aurora text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      className="px-4 py-2 rounded-lg mv-btn-primary text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <span>{t.nextBtn}</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   )}
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {/* STEP 2: System Integration & Folder */}
             {step === 2 && (
-              <motion.div
-                key="setup-step-2"
-                initial={{ opacity: 0, x: 10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -10 }}
-                transition={{ duration: 0.18, ease: MV_EASE_OUT }}
-                className="flex-1 flex flex-col justify-between min-h-0"
-              >
-                <div className="space-y-2.5 overflow-y-auto pr-1">
+              <div className="flex-1 flex flex-col justify-between min-h-0">
+                <div className="space-y-3 overflow-y-auto pr-1">
                   <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-mv-emerald-soft border border-mv-emerald-border text-mv-emerald-fg">
-                          {t.stepTag(3)}
-                        </span>
-                        <h2 className="text-[15px] font-bold text-mv-fg">
-                          {t.step3Heading}
-                        </h2>
-                      </div>
+                    <div className="flex items-center gap-2">
+                      <StudioBadge tone="emerald" mono>
+                        {t.stepTag(3)}
+                      </StudioBadge>
+                      <h2 className="text-[16px] font-semibold text-mv-fg">
+                        {t.step3Heading}
+                      </h2>
                     </div>
-                    <p className="text-xs text-mv-secondary mt-0.5">
+                    <p className="text-[12px] text-mv-secondary mt-0.5">
                       {t.step3Sub}
                     </p>
                   </div>
 
                   {/* Scope + Path + Disk Space Meter */}
-                  <AuroraCard className="px-3.5 py-3 rounded-2xl space-y-2">
+                  <StudioCard className="px-4 py-3.5 rounded-xl space-y-2.5">
                     <SegmentedControl
                       fullWidth
                       value={scope}
@@ -891,8 +819,8 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       ]}
                     />
 
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-mv-secondary">
+                    <div className="flex items-center justify-between text-[11.5px]">
+                      <span className="font-medium text-mv-secondary">
                         {t.installDirLabel}:
                       </span>
                       <span
@@ -912,12 +840,12 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         value={installDir}
                         onChange={(e) => setInstallDir(e.target.value)}
                         onBlur={() => installerBridge.queryDiskSpace(installDir)}
-                        className="flex-1 px-3 py-1.5 rounded-xl mv-input-glass text-xs font-mono text-mv-fg"
+                        className="flex-1 px-3 py-1.5 rounded-lg mv-input text-[12px] font-mono text-mv-fg"
                       />
                       <button
                         type="button"
                         onClick={() => installerBridge.pickFolder(installDir)}
-                        className="px-3 py-1.5 rounded-xl mv-btn-glass text-xs font-semibold text-mv-fg flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg mv-btn-secondary text-[12px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
                       >
                         <FolderOpen className="w-3.5 h-3.5 text-mv-accent-fg" />
                         <span>{t.browseBtn}</span>
@@ -926,27 +854,22 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
                     <div className="h-1.5 rounded-full bg-mv-recessed overflow-hidden">
                       <div
-                        className={`h-full rounded-full transition-all ${
-                          insufficientDisk
-                            ? "bg-mv-danger"
-                            : "bg-gradient-to-r from-emerald-500 to-teal-400"
+                        className={`h-full rounded-full ${
+                          insufficientDisk ? "bg-mv-danger" : "bg-mv-emerald"
                         }`}
                         style={{ width: `${diskBarPercent}%` }}
                       />
                     </div>
 
                     {insufficientDisk && (
-                      <div className="text-[10.5px] text-mv-danger-fg font-medium">
+                      <div className="text-[11px] text-mv-danger-fg font-medium">
                         {t.insufficientDiskWarn(reqMb)}
                       </div>
                     )}
-                  </AuroraCard>
+                  </StudioCard>
 
-                  {/* System Integration Fluent Switches */}
-                  <AuroraCard
-                    spotlight={false}
-                    className="rounded-2xl divide-y divide-mv-subtle overflow-hidden"
-                  >
+                  {/* System Integration Switches */}
+                  <StudioCard className="rounded-xl divide-y divide-mv-subtle overflow-hidden">
                     {[
                       {
                         checked: installService,
@@ -973,19 +896,19 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       <div
                         key={item.title}
                         onClick={() => item.onChange(!item.checked)}
-                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-mv-hover/45 transition-colors"
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-mv-hover transition-colors"
                       >
                         <div className="min-w-0">
-                          <div className="text-xs font-semibold text-mv-fg flex flex-wrap items-center gap-1.5">
+                          <div className="text-[12.5px] font-medium text-mv-fg flex flex-wrap items-center gap-1.5">
                             <span>{item.title}</span>
                             {item.admin && (
-                              <span className="font-mono text-[9.5px] px-1.5 py-0.5 rounded-full bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg font-semibold inline-flex items-center gap-0.5">
+                              <StudioBadge tone="amber" mono>
                                 <Shield className="w-2.5 h-2.5" />
                                 {t.adminBadge}
-                              </span>
+                              </StudioBadge>
                             )}
                           </div>
-                          <div className="text-[10.5px] text-mv-secondary mt-0.5">
+                          <div className="text-[11px] text-mv-secondary mt-0.5">
                             {item.desc}
                           </div>
                         </div>
@@ -997,7 +920,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       </div>
                     ))}
 
-                    <div className="px-3.5 py-2.5 flex flex-wrap items-center gap-5">
+                    <div className="px-4 py-2.5 flex flex-wrap items-center gap-5">
                       <CheckOption
                         checked={createDesktopShortcut}
                         onChange={setCreateDesktopShortcut}
@@ -1009,10 +932,10 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         label={t.toggles.startMenuTitle}
                       />
                     </div>
-                  </AuroraCard>
+                  </StudioCard>
 
                   <div
-                    className={`text-[11px] flex items-center gap-1.5 font-medium ${
+                    className={`text-[11.5px] flex items-center gap-1.5 font-medium ${
                       requiresAdmin ? "text-mv-amber-fg" : "text-mv-emerald-fg"
                     }`}
                   >
@@ -1025,11 +948,11 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-mv-subtle flex items-center justify-between shrink-0">
+                <div className="pt-3.5 border-t border-mv-subtle flex items-center justify-between shrink-0">
                   <button
                     type="button"
                     onClick={() => setStep(1)}
-                    className="px-3.5 py-2 rounded-xl mv-btn-glass text-xs font-semibold text-mv-fg flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     <span>{t.backBtn}</span>
@@ -1039,38 +962,31 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     type="button"
                     disabled={insufficientDisk}
                     onClick={triggerExecution}
-                    className="px-5 py-2 rounded-xl mv-btn-aurora disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold flex items-center gap-2 cursor-pointer"
+                    className="px-5 py-2 rounded-lg mv-btn-primary disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold flex items-center gap-2 cursor-pointer"
                   >
                     {requiresAdmin && <Shield className="w-3.5 h-3.5" />}
                     <span>{t.installNowBtn}</span>
                     <Play className="w-3 h-3 fill-current" />
                   </button>
                 </div>
-              </motion.div>
+              </div>
             )}
 
-            {/* STEP 3: Execution Progress & Personalized Ready Screen */}
+            {/* STEP 3: Execution Progress & Ready Screen */}
             {step === 3 && (
-              <motion.div
-                key="setup-step-3"
-                initial={{ opacity: 0, x: 10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -10 }}
-                transition={{ duration: 0.18, ease: MV_EASE_OUT }}
-                className="flex-1 flex flex-col justify-between min-h-0"
-              >
+              <div className="flex-1 flex flex-col justify-between min-h-0">
                 <div className="space-y-4 my-auto">
                   {installing && (
-                    <AuroraCard tone="accent" className="rounded-2xl p-6 space-y-4">
+                    <StudioCard tone="accent" className="rounded-xl p-6 space-y-4">
                       <div className="flex items-center gap-3">
                         <BrandMark size="md" />
                         <div>
-                          <h2 className="text-sm font-bold text-mv-fg">
+                          <h2 className="text-[14.5px] font-semibold text-mv-fg">
                             {mode === "portable"
                               ? t.step4PortableHeading
                               : t.step4InstallingHeading}
                           </h2>
-                          <p className="text-xs text-mv-secondary mt-0.5">
+                          <p className="text-[12.5px] text-mv-secondary mt-0.5">
                             {lang === "vi" ? progressMsg.vi : progressMsg.en}
                           </p>
                         </div>
@@ -1079,28 +995,28 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       <div className="space-y-1.5">
                         <div className="h-2 rounded-full bg-mv-recessed border border-mv-subtle overflow-hidden">
                           <div
-                            className="h-full mv-progress-bar rounded-full transition-all duration-300"
+                            className="h-full mv-progress-bar rounded-full"
                             style={{ width: `${progressPct}%` }}
                           />
                         </div>
-                        <div className="flex items-center justify-between text-[11px] font-mono text-mv-secondary tabular-nums">
+                        <div className="flex items-center justify-between text-[11.5px] font-mono text-mv-secondary tabular-nums">
                           <span>Zlib Payload Stream</span>
-                          <span className="text-mv-accent-fg font-bold">
+                          <span className="text-mv-accent-fg font-semibold">
                             {progressPct}%
                           </span>
                         </div>
                       </div>
-                    </AuroraCard>
+                    </StudioCard>
                   )}
 
                   {errorMsg && !installing && (
-                    <div className="p-4 rounded-2xl border border-mv-danger-border bg-mv-danger-soft space-y-2">
-                      <div className="text-sm font-bold text-mv-danger-fg">
+                    <div className="p-4 rounded-xl border border-mv-danger-border bg-mv-danger-soft space-y-2">
+                      <div className="text-[14px] font-semibold text-mv-danger-fg">
                         {lang === "vi"
                           ? "Không thể hoàn tất cài đặt"
                           : "Setup encountered an issue"}
                       </div>
-                      <p className="text-xs text-mv-fg break-words">
+                      <p className="text-[12.5px] text-mv-fg break-words">
                         {errorMsg}
                       </p>
                     </div>
@@ -1109,68 +1025,80 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                   {completedSummary && !installing && (
                     <div className="space-y-4">
                       <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-2xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center text-mv-emerald-fg shrink-0 shadow-[0_0_20px_-6px_rgba(16,185,129,0.6)]">
+                        <div className="w-10 h-10 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center text-mv-emerald-fg shrink-0">
                           <CheckCircle2 className="w-5 h-5" />
                         </div>
                         <div>
-                          <h2 className="text-[15px] font-bold text-mv-fg">
+                          <h2 className="text-[15.5px] font-semibold text-mv-fg">
                             {completedSummary.portable
                               ? t.step4PortableReadyHeading
                               : t.step4ReadyHeading}
                           </h2>
-                          <p className="text-xs text-mv-secondary">
+                          <p className="text-[12.5px] text-mv-secondary">
                             {t.step4ReadySub}
                           </p>
                         </div>
                       </div>
 
-                      <AuroraCard
+                      <StudioCard
                         tone="emerald"
-                        className="rounded-2xl p-4 grid grid-cols-2 gap-3 text-xs"
+                        className="rounded-xl p-4 grid grid-cols-2 gap-3 text-[12.5px]"
                       >
                         <div>
-                          <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+                          <div className="text-[11px] font-medium text-mv-muted">
                             {t.summaryLabels.device}
                           </div>
-                          <div className="font-bold text-mv-fg mt-0.5 truncate">
+                          <div className="font-semibold text-mv-fg mt-0.5 truncate">
                             {deviceName}
                           </div>
                         </div>
                         <div>
-                          <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+                          <div className="text-[11px] font-medium text-mv-muted">
                             {t.summaryLabels.appearance}
                           </div>
-                          <div className="font-bold text-mv-fg mt-0.5">
-                            {theme === "dark" ? "Aurora Dark" : "Frosted Light"}{" "}
-                            • {lang.toUpperCase()}
+                          <div className="font-semibold text-mv-fg mt-0.5">
+                            {theme === "dark" ? "Obsidian" : "Paper"} •{" "}
+                            {lang.toUpperCase()}
                           </div>
                         </div>
-                        <div className="col-span-2 pt-2 border-t border-mv-subtle">
-                          <div className="text-[10px] font-bold uppercase tracking-wider text-mv-muted">
+                        <div className="col-span-2 pt-2.5 border-t border-mv-subtle">
+                          <div className="text-[11px] font-medium text-mv-muted">
                             {t.summaryLabels.location}
                           </div>
-                          <div className="font-mono text-[11px] text-mv-secondary mt-0.5 truncate">
+                          <div className="font-mono text-[11.5px] text-mv-secondary mt-0.5 truncate">
                             {completedSummary.installDir}
                           </div>
                         </div>
                         <div className="col-span-2 flex flex-wrap gap-1.5 pt-1">
-                          <span className="px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-semibold bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg">
+                          <StudioBadge tone="accent" mono>
                             {preferredCodec === "DirtyTilesJpeg"
                               ? "4:4:4 Crisp Tiles"
                               : "H.264 Low-Latency"}
-                          </span>
+                          </StudioBadge>
+                          <StudioBadge
+                            tone={
+                              performanceMode === "low_spec"
+                                ? "emerald"
+                                : "neutral"
+                            }
+                            mono
+                          >
+                            {performanceMode === "low_spec"
+                              ? "Low-Spec Mode"
+                              : performanceMode === "full"
+                              ? "Full Visuals"
+                              : "Balanced Mode"}
+                          </StudioBadge>
                           {completedSummary.serviceInstalled && (
-                            <span className="px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-semibold bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg">
+                            <StudioBadge tone="emerald" mono>
                               MinViewerService Active
-                            </span>
+                            </StudioBadge>
                           )}
                           {completedSummary.firewallConfigured && (
-                            <span className="px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-semibold bg-mv-elevated border-mv-subtle text-mv-secondary">
-                              Firewall UDP/QUIC Ready
-                            </span>
+                            <StudioBadge mono>Firewall Ready</StudioBadge>
                           )}
                         </div>
-                      </AuroraCard>
+                      </StudioCard>
 
                       {!completedSummary.portable && (
                         <CheckOption
@@ -1183,8 +1111,8 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                   )}
                 </div>
 
-                <div className="pt-3 border-t border-mv-subtle flex items-center justify-between gap-2.5 shrink-0">
-                  <span className="font-mono text-[10.5px] text-mv-muted flex items-center gap-1.5">
+                <div className="pt-3.5 border-t border-mv-subtle flex items-center justify-between gap-2.5 shrink-0">
+                  <span className="font-mono text-[11px] text-mv-muted flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-mv-emerald-fg" />
                     Ed25519 • QUIC TLS 1.3
                   </span>
@@ -1194,7 +1122,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                       <button
                         type="button"
                         onClick={() => setStep(mode === "portable" ? 1 : 2)}
-                        className="px-4 py-2 rounded-xl mv-btn-glass text-mv-fg text-xs font-semibold cursor-pointer"
+                        className="px-4 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium cursor-pointer"
                       >
                         {t.retryBtn}
                       </button>
@@ -1214,7 +1142,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                             installerBridge.closeWindow();
                           }
                         }}
-                        className="px-5 py-2 rounded-xl mv-btn-aurora text-xs font-bold flex items-center gap-2 cursor-pointer"
+                        className="px-5 py-2 rounded-lg mv-btn-primary text-[12.5px] font-semibold flex items-center gap-2 cursor-pointer"
                       >
                         <span>
                           {launchOnExit ? t.finishAndLaunchBtn : t.closeBtn}
@@ -1224,11 +1152,11 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     )}
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
-        </main>
+          </main>
+        </div>
       </div>
-    </div>
+    </MotionConfig>
   );
 };
