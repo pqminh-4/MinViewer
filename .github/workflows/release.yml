@@ -90,8 +90,11 @@ jobs:
             "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             exit 0
           }
+          $ErrorActionPreference = "Continue"
           $Raw = gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --json assets 2>$null
-          if ($LASTEXITCODE -eq 0 -and ![string]::IsNullOrWhiteSpace($Raw)) {
+          $GhCode = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($GhCode -eq 0 -and ![string]::IsNullOrWhiteSpace($Raw)) {
             $Parsed = $Raw | ConvertFrom-Json
             if (@($Parsed.assets | Where-Object { $_.name -eq "latest.json" }).Count -gt 0) {
               Write-Host "Release ${{ steps.meta.outputs.tag }} already contains signed latest.json; skipping duplicate CI build."
@@ -100,6 +103,7 @@ jobs:
             }
           }
           "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          exit 0
 
       - name: "[Stage 1/3] Build inner binaries (minviewer.exe & mv-uninstall.exe)"
         if: steps.check_rel.outputs.skip_upload != 'true'
