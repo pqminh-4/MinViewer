@@ -63,7 +63,10 @@ fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Option<
     {
         return None;
     }
-    let end = (20 + msg_len).min(buf.len());
+    if 20 + msg_len > buf.len() {
+        return None;
+    }
+    let end = 20 + msg_len;
     let mut pos = 20;
     let mut fallback_mapped: Option<SocketAddr> = None;
 
@@ -114,11 +117,16 @@ fn is_usable_lan_v4(v4: Ipv4Addr) -> bool {
 }
 
 fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     !v6.is_loopback()
         && !v6.is_unspecified()
-        && (seg0 & 0xffc0) != 0xfe80
-        && (seg0 & 0xfe00) != 0xfc00
+        && !v6.is_multicast()
+        && v6.to_ipv4_mapped().is_none()
+        && (seg0 & 0xffc0) != 0xfe80 // Link-local
+        && (seg0 & 0xffc0) != 0xfec0 // Deprecated site-local
+        && (seg0 & 0xfe00) != 0xfc00 // Unique local (ULA)
+        && !(seg0 == 0x2001 && segs[1] == 0x0db8) // Documentation
 }
 
 /// Dò đầy đủ danh sách IP nội bộ (bao gồm cả Ethernet phụ, Wi-Fi, VPN như Tailscale/ZeroTier/Radmin) và IPv6 toàn cầu
@@ -185,10 +193,14 @@ pub fn detect_local_ips() -> (Vec<IpAddr>, Option<IpAddr>) {
 }
 
 async fn query_single_stun(sock: &UdpSocket, host_port: &str) -> Option<(SocketAddr, u32)> {
-    let target = tokio::net::lookup_host(host_port)
-        .await
-        .ok()?
-        .find(|a| a.is_ipv4())?;
+    let target = tokio::time::timeout(
+        Duration::from_millis(1200),
+        tokio::net::lookup_host(host_port),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .find(|a| a.is_ipv4())?;
 
     // Sinh Transaction ID 96-bit ngẫu nhiên theo chuẩn RFC 5389 §6 cho mỗi truy vấn
     let mut tx_id = [0u8; 12];
@@ -220,7 +232,9 @@ async fn query_single_stun(sock: &UdpSocket, host_port: &str) -> Option<(SocketA
 
 /// Thực hiện chẩn đoán NAT bất đồng bộ qua 2 máy chủ STUN độc lập trên cùng một cổng UDP
 pub async fn probe_network_diagnostics() -> NetworkDiagnostics {
-    let (local_ipv4s, global_ipv6) = detect_local_ips();
+    let (local_ipv4s, global_ipv6) = tokio::task::spawn_blocking(detect_local_ips)
+        .await
+        .unwrap_or_default();
 
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return NetworkDiagnostics {
@@ -247,11 +261,7 @@ pub async fn probe_network_diagnostics() -> NetworkDiagnostics {
 
     if mapped_results.is_empty() {
         return NetworkDiagnostics {
-            topology: if global_ipv6.is_some() {
-                NatTopology::OpenDirect
-            } else {
-                NatTopology::LanOnlyOrOffline
-            },
+            topology: NatTopology::LanOnlyOrOffline,
             public_ipv4: None,
             global_ipv6,
             local_ipv4s,
@@ -262,11 +272,17 @@ pub async fn probe_network_diagnostics() -> NetworkDiagnostics {
     let first = mapped_results[0];
     let is_public_local = local_ipv4s.contains(&first.ip());
 
-    let topology = if is_public_local || global_ipv6.is_some() {
+    let topology = if is_public_local {
         NatTopology::OpenDirect
-    } else if mapped_results.len() >= 2 && mapped_results[0].port() != mapped_results[1].port() {
+    } else if mapped_results.len() >= 2
+        && (mapped_results[0].ip() != mapped_results[1].ip()
+            || mapped_results[0].port() != mapped_results[1].port())
+    {
         NatTopology::SymmetricStrict
+    } else if mapped_results.len() >= 2 {
+        NatTopology::ConeNatFriendly
     } else {
+        // Chỉ 1 STUN phản hồi -> giả định Cone thận trọng thay vì khẳng định OpenDirect
         NatTopology::ConeNatFriendly
     };
 

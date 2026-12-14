@@ -1,9 +1,7 @@
 param(
     [Parameter(Mandatory = $false)]
     [ValidateSet("All", "BuildInner", "BuildOuter", "SignManifest")]
-    [string]$Stage = "All",
-    [Parameter(Mandatory = $false)]
-    [switch]$SkipFrontendBuild
+    [string]$Stage = "All"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,18 +9,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$PkgJson = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
-$TauriConf = Get-Content (Join-Path $Root "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
 $CargoRaw = Get-Content (Join-Path $Root "Cargo.toml") -Raw
 if ($CargoRaw -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
-    $CargoVer = $Matches[1]
+    $Ver = $Matches[1]
 } else {
-    throw "Cannot parse version in Cargo.toml"
-}
-
-$Ver = $PkgJson.version
-if (($Ver -ne $TauriConf.version) -or ($Ver -ne $CargoVer)) {
-    throw "Version mismatch! package.json=$Ver, tauri.conf.json=$($TauriConf.version), Cargo.toml=$CargoVer. Run: pnpm run bump:version $Ver"
+    throw "Cannot parse [workspace.package] version in Cargo.toml"
 }
 
 $SecretKeyFile = Join-Path $Root ".keys\updater-signing.key"
@@ -39,27 +30,25 @@ $OutPortable = Join-Path $ReleaseDir "MinViewer_${Ver}_x64_Portable.exe"
 $OutManifest = Join-Path $ReleaseDir "latest.json"
 
 if ($Stage -in @("All", "BuildInner")) {
-    Write-Host "==> [1/6] Generating cohesive MinViewer icon suite (App, Setup, Uninstall)..." -ForegroundColor Cyan
-    node "$Root\scripts\generate-icons.mjs"
-    if ($LASTEXITCODE -ne 0) { throw "Failed generating icons" }
-
     if ($HasSigningKey) {
-        Write-Host "==> [1.5/6] Preparing Ed25519 release signing tool (mv-sign-release) & syncing updater_pubkey.txt..." -ForegroundColor Cyan
+        Write-Host "==> [1/5] Preparing Ed25519 release signing tool (mv-sign-release) & syncing updater_pubkey.txt..." -ForegroundColor Cyan
+        $PubKeyPath = Join-Path $Root "crates\mv-updater\updater_pubkey.txt"
+        $OldPub = if (Test-Path $PubKeyPath) { (Get-Content $PubKeyPath -Raw).Trim() } else { "" }
+
         cargo build --release -p mv-updater --bin mv-sign-release
         if ($LASTEXITCODE -ne 0) { throw "Failed building mv-sign-release" }
-        & $SignBin sync-pubkey --out-pub (Join-Path $Root "crates\mv-updater\updater_pubkey.txt")
+        & $SignBin sync-pubkey --out-pub $PubKeyPath
         if ($LASTEXITCODE -ne 0) { throw "Failed syncing updater_pubkey.txt" }
+
+        $NewPub = if (Test-Path $PubKeyPath) { (Get-Content $PubKeyPath -Raw).Trim() } else { "" }
+        if ($OldPub -ne $NewPub) {
+            Write-Host "    updater_pubkey.txt changed; rebuilding mv-sign-release with updated pinned public key..." -ForegroundColor Yellow
+            cargo build --release -p mv-updater --bin mv-sign-release
+            if ($LASTEXITCODE -ne 0) { throw "Failed rebuilding mv-sign-release after pubkey sync" }
+        }
     }
 
-    if (!$SkipFrontendBuild.IsPresent) {
-        Write-Host "==> [2/6] Building main MinViewer frontend (dist/) and personalized Installer UI (dist-installer/)..." -ForegroundColor Cyan
-        pnpm run build
-        if ($LASTEXITCODE -ne 0) { throw "Failed building main frontend" }
-        pnpm run build:installer-ui
-        if ($LASTEXITCODE -ne 0) { throw "Failed building installer UI" }
-    }
-
-    Write-Host "==> [3/6] Building release core binary (minviewer.exe) & companion modern uninstaller (mv-uninstall.exe)..." -ForegroundColor Cyan
+    Write-Host "==> [2/5] Building 100% Pure Rust native MinViewer (minviewer.exe) & Uninstaller (mv-uninstall.exe)..." -ForegroundColor Cyan
     cargo build --release -p minviewer
     if ($LASTEXITCODE -ne 0) { throw "Failed building minviewer.exe" }
     cargo build --release -p mv-installer --bin mv-uninstall
@@ -68,7 +57,7 @@ if ($Stage -in @("All", "BuildInner")) {
     if (!(Test-Path $MainExe)) { throw "Missing $MainExe" }
     if (!(Test-Path $UninstExe)) { throw "Missing $UninstExe" }
 
-    Write-Host "==> [3.5/6] Authenticode Pass 1 (Inner Payloads: minviewer.exe & mv-uninstall.exe)..." -ForegroundColor Cyan
+    Write-Host "==> [2.5/5] Authenticode Pass 1 (Inner Payloads: minviewer.exe & mv-uninstall.exe)..." -ForegroundColor Cyan
     & "$Root\scripts\sign-windows-pe.ps1" -Files @($MainExe, $UninstExe) -IfConfigured
 }
 
@@ -76,7 +65,7 @@ if ($Stage -in @("All", "BuildOuter")) {
     if (!(Test-Path $MainExe)) { throw "Missing $MainExe (run BuildInner first)" }
     if (!(Test-Path $UninstExe)) { throw "Missing $UninstExe (run BuildInner first)" }
 
-    Write-Host "==> [4/6] Compiling personalized self-extracting installer (mv-setup.exe) with embedded Zlib payloads..." -ForegroundColor Cyan
+    Write-Host "==> [3/5] Compiling Pure Rust self-extracting installer (mv-setup.exe) with embedded Zlib payloads..." -ForegroundColor Cyan
     $env:MV_EMBED_PAYLOADS = "1"
     $env:MV_MAIN_EXE_PATH = $MainExe
     $env:MV_UNINSTALL_EXE_PATH = $UninstExe
@@ -91,7 +80,7 @@ if ($Stage -in @("All", "BuildOuter")) {
 
     if (!(Test-Path $SetupExe)) { throw "Missing $SetupExe" }
 
-    Write-Host "==> [5/6] Publishing Setup & Portable binaries to release/ directory..." -ForegroundColor Cyan
+    Write-Host "==> [4/5] Publishing Setup & Portable binaries to release/ directory..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
     Get-ChildItem -Path $ReleaseDir -Filter "PreViewer_*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Get-ChildItem -Path $ReleaseDir -Filter "MinViewer_*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "MinViewer_${Ver}_*" } | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -100,7 +89,7 @@ if ($Stage -in @("All", "BuildOuter")) {
     # Portable.exe is copied directly from MainExe (already Authenticode-signed in Pass 1)
     Copy-Item -Force $MainExe $OutPortable
 
-    Write-Host "==> [5.5/6] Authenticode Pass 2 (Outer Installer: $(Split-Path -Leaf $OutSetup))..." -ForegroundColor Cyan
+    Write-Host "==> [4.5/5] Authenticode Pass 2 (Outer Installer: $(Split-Path -Leaf $OutSetup))..." -ForegroundColor Cyan
     & "$Root\scripts\sign-windows-pe.ps1" -Files @($OutSetup) -IfConfigured
 }
 
@@ -109,7 +98,7 @@ if ($Stage -in @("All", "SignManifest")) {
     if (!(Test-Path $OutPortable)) { throw "Missing $OutPortable" }
 
     if ($HasSigningKey) {
-        Write-Host "==> [6/6] Signing final release artifacts (BLAKE3 + Ed25519) & generating release/latest.json..." -ForegroundColor Cyan
+        Write-Host "==> [5/5] Signing final release artifacts (BLAKE3 + Ed25519) & generating release/latest.json..." -ForegroundColor Cyan
         if (!(Test-Path $SignBin)) {
             cargo build --release -p mv-updater --bin mv-sign-release
             if ($LASTEXITCODE -ne 0) { throw "Failed building mv-sign-release" }
@@ -119,7 +108,11 @@ if ($Stage -in @("All", "SignManifest")) {
         & $SignBin verify --manifest $OutManifest --setup $OutSetup --portable $OutPortable
         if ($LASTEXITCODE -ne 0) { throw "Post-sign manifest verification failed" }
     } else {
-        Write-Host "==> [6/6] Skipping latest.json signature (run 'pnpm run updater:keygen' once to initialize Ed25519 signing keys)." -ForegroundColor Yellow
+        if (Test-Path $OutManifest) {
+            Remove-Item -Force $OutManifest -ErrorAction SilentlyContinue
+            Write-Host "    Removed stale release/latest.json because no signing key is configured." -ForegroundColor Yellow
+        }
+        Write-Host "==> [5/5] Skipping latest.json signature (run 'cargo run --release -p mv-updater --bin mv-sign-release -- keygen' once to initialize Ed25519 keys)." -ForegroundColor Yellow
     }
 
     $PublishedItems = @($OutSetup, $OutPortable)
@@ -127,5 +120,5 @@ if ($Stage -in @("All", "SignManifest")) {
     if (Test-Path $OutManifest) { $PublishedItems += $OutManifest }
 
     Get-Item $PublishedItems | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 3)}}, LastWriteTime | Format-Table -AutoSize
-    Write-Host " Personalized MinViewer Setup, Portable & Signed Auto-Update artifacts built successfully!" -ForegroundColor Green
+    Write-Host "Pure Rust Native MinViewer Setup, Portable & Signed Auto-Update artifacts built successfully!" -ForegroundColor Green
 }

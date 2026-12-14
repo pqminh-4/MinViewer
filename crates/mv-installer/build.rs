@@ -6,114 +6,53 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn collect_files_recursive(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(current) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_files_recursive(root, &p, out);
-        } else if let Ok(rel) = p.strip_prefix(root) {
-            let web_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
-            out.push((web_path, p));
-        }
-    }
-}
-
-fn guess_mime(web_path: &str) -> &'static str {
-    if web_path.ends_with(".html") {
-        "text/html; charset=utf-8"
-    } else if web_path.ends_with(".js") || web_path.ends_with(".mjs") {
-        "application/javascript; charset=utf-8"
-    } else if web_path.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if web_path.ends_with(".svg") {
-        "image/svg+xml"
-    } else if web_path.ends_with(".png") {
-        "image/png"
-    } else if web_path.ends_with(".ico") {
-        "image/x-icon"
-    } else if web_path.ends_with(".woff2") {
-        "font/woff2"
-    } else if web_path.ends_with(".woff") {
-        "font/woff"
-    } else if web_path.ends_with(".json") {
-        "application/json; charset=utf-8"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path) -> bool {
+fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: bool) -> bool {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-    let has_real = if let Some(p) = src.filter(|p| p.is_file()) {
-        if let Ok(bytes) = fs::read(p) {
-            let _ = encoder.write_all(&bytes);
-            true
-        } else {
+    let has_real = if let Some(p) = src {
+        if !p.is_file() {
+            if require_real {
+                panic!(
+                    "MV_EMBED_PAYLOADS=1 yêu cầu tệp nhị phân thực tế tại {} nhưng không tìm thấy!",
+                    p.display()
+                );
+            }
             let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
             false
+        } else {
+            match fs::read(p) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    encoder.write_all(&bytes).expect("compress payload");
+                    true
+                }
+                Ok(_) if require_real => {
+                    panic!("MV_EMBED_PAYLOADS=1: tệp nhị phân {} bị rỗng (0 byte)!", p.display());
+                }
+                Err(e) if require_real => {
+                    panic!(
+                        "MV_EMBED_PAYLOADS=1: không thể đọc tệp nhị phân {}: {e}",
+                        p.display()
+                    );
+                }
+                _ => {
+                    let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
+                    false
+                }
+            }
         }
     } else {
         let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
         false
     };
-    let compressed = encoder.finish().unwrap_or_default();
+    let compressed = encoder.finish().expect("finish zlib compression");
     fs::write(dest, compressed).expect("write compressed payload");
     has_real
-}
-
-fn generate_ui_assets_rs(manifest_dir: &Path, out_dir: &Path) {
-    let dist_dir = manifest_dir.join("..").join("..").join("dist-installer");
-    println!("cargo:rerun-if-changed={}", dist_dir.display());
-
-    let mut files = Vec::new();
-    if dist_dir.is_dir() {
-        collect_files_recursive(&dist_dir, &dist_dir, &mut files);
-    }
-
-    let mut code = String::new();
-    code.push_str("pub fn get_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n");
-    code.push_str("    let normalized = match path {\n");
-    code.push_str("        \"\" | \"/\" | \"/index.html\" => \"/installer.html\",\n");
-    code.push_str("        other => other,\n");
-    code.push_str("    };\n");
-    code.push_str("    match normalized {\n");
-
-    if files.is_empty() {
-        code.push_str(
-            "        \"/installer.html\" => Some((\"text/html; charset=utf-8\", b\"<!doctype html><html><body>MinViewer Installer UI Placeholder</body></html>\")),\n",
-        );
-    } else {
-        for (web_path, disk_path) in &files {
-            println!("cargo:rerun-if-changed={}", disk_path.display());
-            let mime = guess_mime(web_path);
-            let abs = fs::canonicalize(disk_path)
-                .unwrap_or_else(|_| disk_path.clone())
-                .to_string_lossy()
-                .replace('\\', "/");
-            // Strip Windows UNC prefix `//?/` for include_bytes! compatibility
-            let clean_abs = abs.strip_prefix("//?/").unwrap_or(&abs);
-            code.push_str(&format!(
-                "        {:?} => Some(({:?}, include_bytes!({:?}))),\n",
-                web_path, mime, clean_abs
-            ));
-        }
-    }
-
-    code.push_str("        _ => None,\n");
-    code.push_str("    }\n");
-    code.push_str("}\n");
-
-    fs::write(out_dir.join("ui_assets.rs"), code).expect("write ui_assets.rs");
 }
 
 fn parse_semver_tuple(ver: &str) -> (u16, u16, u16) {
     let clean = ver.split('-').next().unwrap_or(ver);
     let mut parts = clean.split('.').filter_map(|p| p.parse::<u16>().ok());
     let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(1);
+    let minor = parts.next().unwrap_or(5);
     let patch = parts.next().unwrap_or(0);
     (major, minor, patch)
 }
@@ -160,7 +99,7 @@ END
 }
 
 fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".to_string());
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -202,8 +141,13 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
 
     let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
 
-    if setup_ico.is_file() {
-        let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+    {
+        let icon_line = if setup_ico.is_file() {
+            let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+            format!("1 ICON \"{setup_ico_escaped}\"\n")
+        } else {
+            String::new()
+        };
         let setup_ver_rc = build_versioninfo_rc_block(
             &pkg_version,
             "MinViewer Setup Installer",
@@ -212,7 +156,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         );
         let setup_rc = out_dir.join("mv_setup.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{setup_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{setup_ver_rc}"
+            "#pragma code_page(65001)\n{icon_line}1 24 \"{manifest_escaped}\"\n\n{setup_ver_rc}"
         );
         let mut f = File::create(&setup_rc).expect("create mv_setup.rc");
         f.write_all(rc_body.as_bytes()).expect("write mv_setup.rc");
@@ -221,8 +165,13 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
             .unwrap();
     }
 
-    if uninstall_ico.is_file() {
-        let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+    {
+        let icon_line = if uninstall_ico.is_file() {
+            let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+            format!("1 ICON \"{uninst_ico_escaped}\"\n")
+        } else {
+            String::new()
+        };
         let uninst_ver_rc = build_versioninfo_rc_block(
             &pkg_version,
             "MinViewer Maintenance & Uninstaller",
@@ -231,7 +180,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         );
         let uninst_rc = out_dir.join("mv_uninstall.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{uninst_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{uninst_ver_rc}"
+            "#pragma code_page(65001)\n{icon_line}1 24 \"{manifest_escaped}\"\n\n{uninst_ver_rc}"
         );
         let mut f = File::create(&uninst_rc).expect("create mv_uninstall.rc");
         f.write_all(rc_body.as_bytes())
@@ -250,7 +199,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MV_MAIN_EXE_PATH");
     println!("cargo:rerun-if-env-changed=MV_UNINSTALL_EXE_PATH");
 
-    generate_ui_assets_rs(&manifest_dir, &out_dir);
+    // Biên dịch giao diện Slint bản địa cho cả SetupWindow và UninstallWindow (0% WebView2)
+    slint_build::compile("ui/installer.slint").expect("compile Slint installer UI");
 
     let embed_real = env::var("MV_EMBED_PAYLOADS").unwrap_or_default() == "1";
     let default_main = manifest_dir
@@ -288,6 +238,7 @@ fn main() {
             None
         },
         &main_zz,
+        embed_real,
     );
     let has_uninst = compress_file_or_placeholder(
         if embed_real {
@@ -296,6 +247,7 @@ fn main() {
             None
         },
         &uninst_zz,
+        embed_real,
     );
 
     let meta_rs = format!(

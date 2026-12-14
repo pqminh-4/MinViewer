@@ -14,6 +14,15 @@ on:
         description: "Release notes (English)"
         required: false
         default: ""
+      allow_overwrite:
+        description: "Cho phép ghi đè release nếu tag đã tồn tại"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -21,22 +30,11 @@ permissions:
 
 jobs:
   release-windows:
-    name: Build, Sign (SignPath Authenticode + Ed25519) & Upload GitHub Release
+    name: Build Pure Rust, Sign (SignPath + Ed25519) & Publish GitHub Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup pnpm & Node.js 22
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -44,40 +42,43 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
       - name: Resolve release metadata & SignPath status
         id: meta
         shell: pwsh
         env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
           SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         run: |
-          $Pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
-          $Ver = $Pkg.version.Trim()
-          if ("${{ github.ref_type }}" -eq "tag") {
+          $CargoRaw = Get-Content "Cargo.toml" -Raw
+          if ($CargoRaw -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $Ver = $Matches[1].Trim()
+          } else {
+            throw "Cannot parse [workspace.package] version in Cargo.toml"
+          }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ExpectedTag = "v$Ver"
-            if ("${{ github.ref_name }}" -ne $ExpectedTag) {
-              throw "Git tag '${{ github.ref_name }}' does not match package.json/Cargo.toml version '$ExpectedTag'!"
+            if ($env:GITHUB_REF_NAME -ne $ExpectedTag) {
+              throw "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$ExpectedTag'!"
             }
           }
           $HasSignPath = (![string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID)) -and (![string]::IsNullOrWhiteSpace($env:SIGNPATH_TOKEN))
+          $PolicySlug = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_POLICY)) { "release-signing" } else { $env:SIGNPATH_POLICY.Trim() }
+          $StrictAuth = $HasSignPath -and ($PolicySlug -ne "test-signing")
+
           "version=$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$Ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "has_signpath=$($HasSignPath.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "strict_authenticode=$($StrictAuth.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           if ($HasSignPath) {
-            Write-Host "SignPath Cloud HSM Authenticode signing is ENABLED (Org: $env:SIGNPATH_ORG_ID)." -ForegroundColor Green
+            Write-Host "SignPath Cloud HSM Authenticode signing is ENABLED (Org: $env:SIGNPATH_ORG_ID, Policy: $PolicySlug, Strict: $StrictAuth)." -ForegroundColor Green
           } else {
             Write-Warning "SignPath variables (SIGNPATH_ORGANIZATION_ID / SIGNPATH_API_TOKEN) are not set yet. Building without Authenticode HSM signature."
           }
 
-      - name: Build frontend bundles (dist & dist-installer)
-        run: |
-          pnpm run build
-          pnpm run build:installer-ui
-
-      - name: Run automated test suite
+      - name: Run automated Rust workspace test suite
         run: cargo test --workspace
 
       - name: Check if signed release assets are already published
@@ -85,19 +86,24 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            exit 0
-          }
           $ErrorActionPreference = "Continue"
-          $Raw = gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --json assets 2>$null
+          $Raw = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json assets 2>$null
           $GhCode = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           if ($GhCode -eq 0 -and ![string]::IsNullOrWhiteSpace($Raw)) {
             $Parsed = $Raw | ConvertFrom-Json
-            if (@($Parsed.assets | Where-Object { $_.name -eq "latest.json" }).Count -gt 0) {
-              Write-Host "Release ${{ steps.meta.outputs.tag }} already contains signed latest.json; skipping duplicate CI build."
+            $HasLatest = @($Parsed.assets | Where-Object { $_.name -eq "latest.json" }).Count -gt 0
+            if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+              if ($HasLatest -and $env:ALLOW_OVERWRITE -ne "true") {
+                throw "Release $($env:RELEASE_TAG) already exists with latest.json. Pass allow_overwrite=true on workflow_dispatch to replace it intentionally."
+              }
+            } elseif ($HasLatest) {
+              Write-Host "Release $($env:RELEASE_TAG) already contains signed latest.json; skipping duplicate CI build."
               "skip_upload=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
               exit 0
             }
@@ -105,16 +111,22 @@ jobs:
           "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           exit 0
 
-      - name: "[Stage 1/3] Build inner binaries (minviewer.exe & mv-uninstall.exe)"
+      - name: "[Stage 1/3] Verify updater Ed25519 key & build inner binaries (minviewer.exe & mv-uninstall.exe)"
         if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
         env:
           MV_UPDATER_SIGNING_KEY: ${{ secrets.MV_UPDATER_SIGNING_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:MV_UPDATER_SIGNING_KEY)) {
-            throw "Missing repository secret MV_UPDATER_SIGNING_KEY! Generate one locally via 'pnpm run updater:keygen' and add .keys/updater-signing.key to GitHub Actions Secrets."
+            throw "Missing repository secret MV_UPDATER_SIGNING_KEY!"
           }
-          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildInner -SkipFrontendBuild
+          $CommittedPub = (Get-Content "crates/mv-updater/updater_pubkey.txt" -Raw).Trim().ToLowerInvariant()
+          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildInner
+          if ($LASTEXITCODE -ne 0) { throw "BuildInner failed!" }
+          $SyncedPub = (Get-Content "crates/mv-updater/updater_pubkey.txt" -Raw).Trim().ToLowerInvariant()
+          if (![string]::IsNullOrWhiteSpace($CommittedPub) -and $CommittedPub -ne $SyncedPub) {
+            throw "Ed25519 key mismatch! Committed crates/mv-updater/updater_pubkey.txt ($CommittedPub) does not match secret MV_UPDATER_SIGNING_KEY ($SyncedPub)."
+          }
 
       - name: Upload unsigned inner binaries for SignPath Pass 1
         id: upload_inner
@@ -143,8 +155,10 @@ jobs:
       - name: Restore signed inner binaries into target/release
         if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
         shell: pwsh
+        env:
+          SIGNED_INNER_DIR: ${{ runner.temp }}/signed-inner
         run: |
-          $OutDir = "${{ runner.temp }}/signed-inner"
+          $OutDir = $env:SIGNED_INNER_DIR
           Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
             Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
           }
@@ -158,7 +172,8 @@ jobs:
         if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildOuter -SkipFrontendBuild
+          powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage BuildOuter
+          if ($LASTEXITCODE -ne 0) { throw "BuildOuter failed!" }
 
       - name: Upload unsigned Setup installer for SignPath Pass 2
         id: upload_setup
@@ -185,12 +200,15 @@ jobs:
       - name: Restore signed Setup installer into release/
         if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
         shell: pwsh
+        env:
+          SIGNED_SETUP_DIR: ${{ runner.temp }}/signed-setup
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $OutDir = "${{ runner.temp }}/signed-setup"
+          $OutDir = $env:SIGNED_SETUP_DIR
           Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
             Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
           }
-          $SetupName = "MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe"
+          $SetupName = "MinViewer_$($env:RELEASE_VERSION)_x64-setup.exe"
           $found = Get-ChildItem -Path $OutDir -Recurse -Filter $SetupName | Select-Object -First 1
           if ($null -eq $found) { throw "Signed $SetupName not found in SignPath output directory!" }
           Copy-Item -Force $found.FullName "release/$SetupName"
@@ -205,16 +223,20 @@ jobs:
           MV_RELEASE_NOTES_EN: ${{ inputs.notes_en }}
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Stage SignManifest
+          if ($LASTEXITCODE -ne 0) { throw "SignManifest failed!" }
 
-      - name: Verify Smart App Control & Release Security Gate
+      - name: Verify Smart App Control & Zero-WebView Security Gate
         if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
+        env:
+          STRICT_AUTHENTICODE: ${{ steps.meta.outputs.strict_authenticode }}
         run: |
-          if ("${{ steps.meta.outputs.has_signpath }}" -eq "true") {
+          if ($env:STRICT_AUTHENTICODE -eq "true") {
             powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1 -StrictAuthenticode
           } else {
             powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1
           }
+          if ($LASTEXITCODE -ne 0) { throw "Release security verification failed!" }
 
       - name: Publish artifacts & latest.json to GitHub Releases
         if: steps.check_rel.outputs.skip_upload != 'true'

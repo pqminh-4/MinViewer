@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 use windows::Win32::{
@@ -18,7 +18,8 @@ use windows::Win32::{
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
     },
     System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     },
 };
 
@@ -27,6 +28,14 @@ const TARGET_CHANNELS: u16 = 2;
 /// Khung 20ms ở 48kHz = 960 cặp mẫu Stereo
 const SAMPLES_PER_20MS_STEREO: usize = 960 * 2;
 
+unsafe fn query_default_render_device_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let pwstr = dev.GetId().ok()?;
+    let id = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    id
+}
+
 /// Vòng giám sát tự động khôi phục khi thiết bị loa/tai nghe mặc định thay đổi và tạm nghỉ khi tắt tiếng
 pub fn run_loopback_capture_supervisor(
     tx: mpsc::Sender<AudioFramePacket>,
@@ -34,14 +43,16 @@ pub fn run_loopback_capture_supervisor(
     capture_enabled: Arc<AtomicBool>,
 ) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        struct ComGuard;
+        let com_inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        struct ComGuard(bool);
         impl Drop for ComGuard {
             fn drop(&mut self) {
-                unsafe { CoUninitialize() };
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
             }
         }
-        let _com = ComGuard;
+        let _com = ComGuard(com_inited);
 
         let mut seq = 0u32;
         while !*shutdown_rx.borrow() && !tx.is_closed() {
@@ -74,6 +85,12 @@ unsafe fn run_single_device_session(
     let device = enumerator
         .GetDefaultAudioEndpoint(eRender, eConsole)
         .map_err(|e| AudioError::NoAudioEndpoint(e.to_string()))?;
+
+    let active_device_id = device.GetId().ok().and_then(|pwstr| {
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s
+    });
 
     let audio_client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
@@ -120,16 +137,33 @@ unsafe fn run_single_device_session(
     let mut adpcm_state = StereoAdpcmState::default();
     let mut consecutive_silent_packets = 0u32;
     let mut paused = false;
+    let mut last_device_check = Instant::now();
 
     while !*shutdown_rx.borrow() {
         if tx.is_closed() {
             return Ok(());
         }
 
+        // Phát hiện đổi thiết bị đầu ra mặc định (VD: Loa -> Tai nghe Bluetooth/HDMI) để tự động chuyển luồng thu
+        if last_device_check.elapsed() >= Duration::from_millis(500) {
+            last_device_check = Instant::now();
+            if let (Some(ref orig), Some(cur)) = (
+                &active_device_id,
+                query_default_render_device_id(&enumerator),
+            ) {
+                if orig != &cur {
+                    return Err(AudioError::Platform(
+                        "Thiết bị âm thanh mặc định đã thay đổi".into(),
+                    ));
+                }
+            }
+        }
+
         // Tạm dừng phần cứng WASAPI khi tắt tiếng hoặc tắt quyền nghe âm thanh (0% CPU)
         if !capture_enabled.load(Ordering::Relaxed) {
             if !paused {
                 let _ = audio_client.Stop();
+                let _ = audio_client.Reset();
                 pcm_accumulator.clear();
                 adpcm_state = StereoAdpcmState::default();
                 paused = true;
@@ -137,6 +171,7 @@ unsafe fn run_single_device_session(
             std::thread::sleep(Duration::from_millis(60));
             continue;
         } else if paused {
+            let _ = audio_client.Reset();
             audio_client
                 .Start()
                 .map_err(|e| AudioError::Platform(format!("IAudioClient Restart: {e}")))?;

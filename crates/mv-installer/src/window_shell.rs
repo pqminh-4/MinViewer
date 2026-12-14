@@ -1,174 +1,106 @@
 use crate::{
     decompress_zlib,
-    elevated_worker::{run_spec_with_single_uac_if_needed, ElevatedTaskSpec},
-    get_ui_asset,
+    elevated_worker::{
+        remove_installed_minviewer_files_safely, run_spec_with_single_uac_if_needed,
+        write_bytes_with_retry, ElevatedTaskSpec,
+    },
+    slint_ui::{InstTheme, SetupWindow, UninstallWindow},
     system_ops::{
         cleanup_legacy_previewer_user_artifacts, cleanup_stale_installer_temp_artifacts,
         cleanup_stale_minviewer_scope_artifacts, collect_boot_info, configure_user_autostart,
-        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path, has_hklm_uninstall_entry,
-        inspect_existing_installation_for_upgrade, is_current_process_elevated, pick_folder_dialog,
-        query_disk_free_bytes, register_deferred_temp_delete, start_menu_shortcut_path,
-        terminate_running_app_processes, user_appdata_minviewer_dir, wait_for_process_exit,
-        write_personalized_settings_to_dir, write_uninstall_registry, PRODUCT_REG_SUBKEY,
-        UNINSTALL_REG_SUBKEY,
+        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path_for_scope,
+        has_hklm_uninstall_entry, inspect_existing_installation_for_upgrade,
+        is_current_process_elevated, is_firewall_rule_configured, pick_folder_dialog,
+        query_disk_free_bytes, start_menu_shortcut_path_for_scope,
+        terminate_running_app_processes_for_dir, user_appdata_minviewer_dir,
+        validate_managed_install_dir, wait_for_process_exit, write_personalized_settings_to_dir,
+        write_uninstall_registry, PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
     },
-    webview_guard::ensure_webview2_runtime,
     AppMode, EmbeddedPayloads, ExecutionSummary, SetupPlanPayload, APP_BUNDLE_ID,
 };
-use http::{header::CONTENT_TYPE, Response, StatusCode};
+use mv_service::is_admin_protected_service_path;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use serde::Deserialize;
+use slint::winit_030::{
+    winit::event::WindowEvent as WinitWindowEvent, EventResult, WinitWindowAccessor,
+};
+use slint::{ComponentHandle, SharedString};
 use std::{
-    borrow::Cow,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
-use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::WindowBuilder,
-};
-use wry::{WebContext, WebViewBuilder};
 
-#[derive(Debug)]
-pub enum UserLoopEvent {
-    EvalJs(String),
-    DragWindow,
-    MinimizeWindow,
-    CloseWindow,
-    SetTheme(bool),
+pub type ProgressReporter = Arc<dyn Fn(usize, u32, &str, &str) + Send + Sync>;
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum FrontendIpcCmd {
-    WindowDrag,
-    WindowMinimize,
-    WindowClose,
-    SetTheme {
-        dark: bool,
-    },
-    PickFolder {
-        #[serde(rename = "currentDir")]
-        current_dir: String,
-    },
-    QueryDiskSpace {
-        path: String,
-    },
-    StartSetup {
-        plan: SetupPlanPayload,
-    },
-    LaunchInstalledApp {
-        #[serde(rename = "exePath")]
-        exe_path: String,
-        portable: bool,
-        #[serde(rename = "portableDataDir")]
-        portable_data_dir: Option<String>,
-    },
-    StartRepair {
-        #[serde(rename = "installService")]
-        install_service: bool,
-        #[serde(rename = "configureFirewall")]
-        configure_firewall: bool,
-    },
-    StartUninstall {
-        #[serde(rename = "removeUserData")]
-        remove_user_data: bool,
-    },
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-fn dispatch_host_event(proxy: &EventLoopProxy<UserLoopEvent>, payload: serde_json::Value) {
-    let script = format!("window.__mvDispatch && window.__mvDispatch({});", payload);
-    let _ = proxy.send_event(UserLoopEvent::EvalJs(script));
-}
-
-fn emit_progress(
-    proxy: &EventLoopProxy<UserLoopEvent>,
-    step_index: usize,
-    percent: u32,
-    vi: &str,
-    en: &str,
-) {
-    dispatch_host_event(
-        proxy,
-        serde_json::json!({
-            "event": "progress",
-            "stepIndex": step_index,
-            "percent": percent,
-            "messageVi": vi,
-            "messageEn": en,
-        }),
-    );
+fn select_installer_slint_backend() {
+    if std::env::var_os("SLINT_BACKEND").is_some() {
+        return;
+    }
+    // Bộ cài đặt & Gỡ cài đặt sử dụng CPU Software (~8 MB RAM, khởi động tức thì, không cần OpenGL driver)
+    if slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()
+        .is_err()
+    {
+        let _ = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("femtovg".into())
+            .select();
+    }
 }
 
 #[cfg(windows)]
-fn apply_win11_glass_backdrop(window: &tao::window::Window, is_dark: bool) -> &'static str {
+fn apply_win11_round_frame_hwnd(hwnd_raw: isize, is_dark: bool) {
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Dwm::{
-            DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-            DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_BB_ENABLE, DWM_BLURBEHIND,
-            DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+            DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
         },
-        UI::Controls::MARGINS,
     };
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let hwnd = HWND(win32.hwnd.get() as *mut _);
-            let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-            let dark_val: u32 = if is_dark { 1 } else { 0 };
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &pref as *const _ as *const _,
-                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark_val as *const _ as *const _,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let disable_bb = DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE,
-                    fEnable: false.into(),
-                    ..Default::default()
-                };
-                let _ = DwmEnableBlurBehindWindow(hwnd, &disable_bb);
-
-                let margins = MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                };
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-                let mica: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW;
-                if DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    &mica as *const _ as *const _,
-                    std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-                )
-                .is_ok()
-                {
-                    return "mica";
-                }
-            }
-        }
+    if hwnd_raw == 0 {
+        return;
     }
-    "fallback"
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let dark_val: u32 = if is_dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 #[cfg(not(windows))]
-fn apply_win11_glass_backdrop(_window: &tao::window::Window, _is_dark: bool) -> &'static str {
-    "fallback"
+fn apply_win11_round_frame_hwnd(_hwnd_raw: isize, _is_dark: bool) {}
+
+fn style_slint_window(win: &slint::Window, is_dark: bool) {
+    let _ = win.with_winit_window(|w| {
+        if let Ok(wh) = w.window_handle() {
+            if let RawWindowHandle::Win32(h) = wh.as_raw() {
+                apply_win11_round_frame_hwnd(h.hwnd.get(), is_dark);
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -181,38 +113,23 @@ pub fn show_native_error_box(title: &str, message: &str) {
     let wt = to_wide_nul(title);
     let wm = to_wide_nul(message);
     unsafe {
-        let _ = MessageBoxW(None, PCWSTR(wm.as_ptr()), PCWSTR(wt.as_ptr()), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(wm.as_ptr()),
+            PCWSTR(wt.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
-}
-
-fn write_bytes_with_retry(dst: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let mut last_err = None;
-    for attempt in 0..8 {
-        match fs::write(dst, bytes) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 7 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap())
 }
 
 pub fn ensure_real_embedded_payloads(has_real: bool) -> Result<(), String> {
     if !has_real {
         return Err(
-            "Bộ cài đang chạy là bản biên dịch thử nghiệm (chưa nhúng gói nhị phân thực tế qua MV_EMBED_PAYLOADS=1). Hãy đóng gói bằng 'pnpm run build:installer'."
+            "Bộ cài đang chạy là bản biên dịch thử nghiệm (chưa nhúng gói nhị phân thực tế qua MV_EMBED_PAYLOADS=1). Hãy đóng gói bằng 'scripts/build-release.ps1'."
                 .into(),
         );
     }
     Ok(())
-}
-
-fn cleanup_temp_dir_on_exit(dir: &Path) {
-    register_deferred_temp_delete(dir);
 }
 
 /// Quy trình nâng cấp tự động không giao diện (`--auto-upgrade`), bảo toàn 100% cấu hình,
@@ -231,53 +148,42 @@ pub fn execute_auto_upgrade_headless(
     }
 
     let snap = inspect_existing_installation_for_upgrade(explicit_target_dir);
-    let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
-    let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
+    let target_dir = validate_managed_install_dir(&snap.target_dir)?;
 
-    terminate_running_app_processes();
-
-    let final_main_exe = snap.target_dir.join("minviewer.exe");
-    let final_uninst_exe = snap.target_dir.join("uninstall.exe");
+    let final_main_exe = target_dir.join("minviewer.exe");
+    let final_uninst_exe = target_dir.join("uninstall.exe");
+    let keep_service = snap.service_installed
+        && snap.per_machine
+        && is_admin_protected_service_path(&final_main_exe);
     let needs_admin = snap.per_machine || snap.service_installed || snap.firewall_configured;
 
     if needs_admin {
-        let staging_dir =
-            std::env::temp_dir().join(format!("mv_upgrade_stage_{}", std::process::id()));
-        fs::create_dir_all(&staging_dir)
-            .map_err(|e| format!("Không tạo được thư mục tạm nâng cấp: {e}"))?;
-        let staged_main = staging_dir.join("minviewer.exe");
-        let staged_uninst = staging_dir.join("uninstall.exe");
-        fs::write(&staged_main, &main_bytes)
-            .map_err(|e| format!("Lỗi giải nén tạm minviewer.exe: {e}"))?;
-        fs::write(&staged_uninst, &uninst_bytes)
-            .map_err(|e| format!("Lỗi giải nén tạm uninstall.exe: {e}"))?;
-
         let spec = ElevatedTaskSpec::Install {
-            staged_main_exe: staged_main.to_string_lossy().to_string(),
-            staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
-            target_install_dir: snap.target_dir.to_string_lossy().to_string(),
+            target_install_dir: target_dir.to_string_lossy().to_string(),
             per_machine_registry: snap.per_machine,
             clean_hklm_uninstall: false,
-            install_service: snap.service_installed,
+            install_service: keep_service,
             configure_firewall: snap.firewall_configured,
+            create_desktop_shortcut: snap.per_machine && snap.has_desktop_shortcut,
+            create_start_menu_shortcut: snap.per_machine && snap.has_start_menu_shortcut,
         };
 
-        let elevated_res =
-            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated());
-        let _ = fs::remove_dir_all(&staging_dir);
-        elevated_res?;
+        // Thực thi nâng quyền trực tiếp bằng payload nhúng trong chính exe đã ký (0 tệp trung gian %TEMP%)
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), Some(payloads))?;
 
         if !snap.per_machine {
+            let total_bytes = fs::metadata(&final_main_exe).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&final_uninst_exe).map(|m| m.len()).unwrap_or(0);
             #[cfg(windows)]
-            write_uninstall_registry(
-                false,
-                &snap.target_dir,
-                (main_bytes.len() + uninst_bytes.len()) as u64,
-            )?;
+            write_uninstall_registry(false, &target_dir, total_bytes)?;
         }
     } else {
-        fs::create_dir_all(&snap.target_dir)
-            .map_err(|e| format!("Không thể truy cập thư mục {}: {e}", snap.target_dir.display()))?;
+        let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
+        let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
+        terminate_running_app_processes_for_dir(Some(&target_dir));
+
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Không thể truy cập thư mục {}: {e}", target_dir.display()))?;
         write_bytes_with_retry(&final_main_exe, &main_bytes)
             .map_err(|e| format!("Không thể cập nhật {}: {e}", final_main_exe.display()))?;
         write_bytes_with_retry(&final_uninst_exe, &uninst_bytes)
@@ -286,7 +192,7 @@ pub fn execute_auto_upgrade_headless(
         #[cfg(windows)]
         write_uninstall_registry(
             false,
-            &snap.target_dir,
+            &target_dir,
             (main_bytes.len() + uninst_bytes.len()) as u64,
         )?;
     }
@@ -296,31 +202,33 @@ pub fn execute_auto_upgrade_headless(
         if snap.autostart_enabled {
             let _ = configure_user_autostart(true, &final_main_exe);
         }
-        let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-        if snap.has_desktop_shortcut {
-            if let Some(desk) = desktop_shortcut_path() {
-                let _ = create_windows_shortcut(&desk, &final_main_exe, &snap.target_dir, desc);
+        if !snap.per_machine {
+            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+            if snap.has_desktop_shortcut {
+                if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+                }
             }
-        }
-        if snap.has_start_menu_shortcut {
-            if let Some(sm) = start_menu_shortcut_path() {
-                let _ = create_windows_shortcut(&sm, &final_main_exe, &snap.target_dir, desc);
+            if snap.has_start_menu_shortcut {
+                if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+                }
             }
         }
     }
 
     if relaunch {
         let mut c = Command::new(&final_main_exe);
-        c.current_dir(&snap.target_dir);
+        c.current_dir(&target_dir);
         let _ = c.spawn();
     }
 
     Ok(ExecutionSummary {
         exe_path: final_main_exe.to_string_lossy().to_string(),
-        install_dir: snap.target_dir.to_string_lossy().to_string(),
+        install_dir: target_dir.to_string_lossy().to_string(),
         portable: false,
         portable_data_dir: None,
-        service_installed: snap.service_installed,
+        service_installed: keep_service,
         firewall_configured: snap.firewall_configured,
     })
 }
@@ -328,34 +236,35 @@ pub fn execute_auto_upgrade_headless(
 pub fn execute_setup_plan_headless_or_gui(
     plan: &SetupPlanPayload,
     payloads: &EmbeddedPayloads,
-    proxy: Option<&EventLoopProxy<UserLoopEvent>>,
+    reporter: Option<&ProgressReporter>,
 ) -> Result<ExecutionSummary, String> {
     ensure_real_embedded_payloads(crate::HAS_EMBEDDED_RELEASE_PAYLOADS)?;
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            0,
-            15,
-            "Đang giải nén nhân MinViewer...",
-            "Extracting MinViewer binary...",
-        );
+    let clean_device = plan.device_name.trim();
+    if clean_device.is_empty() || clean_device.chars().count() > 64 {
+        return Err("Tên hiển thị thiết bị không hợp lệ (cần từ 1 đến 64 ký tự).".into());
     }
-
-    let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
 
     // 1. Chế độ Chạy ngay không cần cài (Portable / QuickSupport)
     if plan.mode == "portable" {
+        if let Some(r) = reporter {
+            r(
+                0,
+                15,
+                "Đang giải nén nhân MinViewer thuần Rust...",
+                "Extracting native MinViewer binary...",
+            );
+        }
+        let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
         let portable_root = std::env::temp_dir().join("MinViewer-Portable");
-        let portable_data = portable_root.join("Data");
+        let portable_data = portable_root.join("MinViewer-Portable-Data");
         fs::create_dir_all(&portable_data)
             .map_err(|e| format!("Không tạo được thư mục tạm Portable: {e}"))?;
 
         write_personalized_settings_to_dir(&portable_data, plan)?;
 
         let portable_exe = portable_root.join("minviewer.exe");
-        // Nếu minviewer.exe portable đang chạy sẵn thì ghi sang tệp mới hoặc ghi đè an toàn
-        let target_exe = if fs::write(&portable_exe, &main_bytes).is_ok() {
+        let target_exe = if write_bytes_with_retry(&portable_exe, &main_bytes).is_ok() {
             portable_exe
         } else {
             let alt = portable_root.join(format!("minviewer-{}.exe", std::process::id()));
@@ -364,14 +273,8 @@ pub fn execute_setup_plan_headless_or_gui(
             alt
         };
 
-        if let Some(p) = proxy {
-            emit_progress(
-                p,
-                3,
-                100,
-                "Phiên Portable đã sẵn sàng!",
-                "Portable session ready!",
-            );
+        if let Some(r) = reporter {
+            r(3, 100, "Phiên Portable đã sẵn sàng!", "Portable session ready!");
         }
 
         return Ok(ExecutionSummary {
@@ -385,87 +288,108 @@ pub fn execute_setup_plan_headless_or_gui(
     }
 
     // 2. Chế độ Cài đặt Cá nhân hóa (Per-User hoặc Per-Machine / Office 24-7)
-    let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
-    let target_dir = PathBuf::from(plan.install_dir.trim());
+    let target_dir = validate_managed_install_dir(Path::new(plan.install_dir.trim()))?;
     let per_machine = plan.scope == "perMachine";
+    let final_main_exe = target_dir.join("minviewer.exe");
+    let final_uninst_exe = target_dir.join("uninstall.exe");
+
+    if plan.install_service && (!per_machine || !is_admin_protected_service_path(&final_main_exe)) {
+        return Err(
+            "Vì lý do bảo mật chống leo thang đặc quyền SYSTEM, Dịch vụ MinViewerService chỉ được phép cài đặt khi chọn phạm vi Toàn máy (Program Files)."
+                .into(),
+        );
+    }
+
+    // Kiểm tra dung lượng đĩa trống trước khi bắt đầu ghi tệp (tối thiểu 65 MB)
+    const REQUIRED_BYTES: u64 = 65 * 1024 * 1024;
+    let free_bytes = query_disk_free_bytes(&target_dir);
+    if free_bytes > 0 && free_bytes < REQUIRED_BYTES {
+        return Err(format!(
+            "Ổ đĩa đích không đủ dung lượng trống (còn {}, cần tối thiểu {}).",
+            format_mb(free_bytes),
+            format_mb(REQUIRED_BYTES)
+        ));
+    }
+
     let clean_hklm_uninstall = !per_machine && has_hklm_uninstall_entry();
     let needs_admin =
         per_machine || clean_hklm_uninstall || plan.install_service || plan.configure_firewall;
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            1,
-            38,
-            "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
-            "Writing your personalized profile...",
-        );
-    }
-
-    // Dừng tiến trình đang chạy và dọn sạch tàn dư bản PreViewer cũ hoặc scope HKCU cũ (nếu nâng lên perMachine)
-    terminate_running_app_processes();
-    cleanup_legacy_previewer_user_artifacts(&target_dir);
-    if per_machine {
-        cleanup_stale_minviewer_scope_artifacts(false, &target_dir);
-    }
-
-    // Luôn ghi cấu hình cá nhân hóa vào %APPDATA%\MinViewer dưới quyền User thực
-    let user_data_dir = user_appdata_minviewer_dir();
-    write_personalized_settings_to_dir(&user_data_dir, plan)?;
-
-    let final_main_exe = target_dir.join("minviewer.exe");
-    let final_uninst_exe = target_dir.join("uninstall.exe");
-
     if needs_admin {
-        if let Some(p) = proxy {
-            emit_progress(
-                p,
-                2,
-                62,
-                "Đang cấu hình tệp hệ thống, dịch vụ UAC & tường lửa...",
-                "Configuring system files, UAC service & firewall...",
+        if let Some(r) = reporter {
+            r(
+                1,
+                38,
+                "Đang xin quyền Administrator và cấu hình tệp hệ thống, dịch vụ UAC & tường lửa...",
+                "Requesting elevation and configuring system files, UAC service & firewall...",
             );
         }
 
-        let staging_dir = std::env::temp_dir().join(format!("mv_stage_{}", std::process::id()));
-        fs::create_dir_all(&staging_dir)
-            .map_err(|e| format!("Không tạo được thư mục tạm staging: {e}"))?;
-        let staged_main = staging_dir.join("minviewer.exe");
-        let staged_uninst = staging_dir.join("uninstall.exe");
-        fs::write(&staged_main, &main_bytes)
-            .map_err(|e| format!("Lỗi ghi tệp tạm minviewer.exe: {e}"))?;
-        fs::write(&staged_uninst, &uninst_bytes)
-            .map_err(|e| format!("Lỗi ghi tệp tạm uninstall.exe: {e}"))?;
-
+        // Chạy tác vụ nâng quyền TRƯỚC mọi thay đổi phía người dùng: nếu người dùng bấm Hủy UAC sẽ không làm hỏng bản cài cũ!
         let spec = ElevatedTaskSpec::Install {
-            staged_main_exe: staged_main.to_string_lossy().to_string(),
-            staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
             target_install_dir: target_dir.to_string_lossy().to_string(),
             per_machine_registry: per_machine,
             clean_hklm_uninstall,
             install_service: plan.install_service,
             configure_firewall: plan.configure_firewall,
+            create_desktop_shortcut: per_machine && plan.create_desktop_shortcut,
+            create_start_menu_shortcut: per_machine && plan.create_start_menu_shortcut,
         };
 
-        let elevated_res =
-            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated());
-        let _ = fs::remove_dir_all(&staging_dir);
-        elevated_res?;
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), Some(payloads))?;
+
+        if let Some(r) = reporter {
+            r(
+                2,
+                72,
+                "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
+                "Writing your personalized profile...",
+            );
+        }
+
+        cleanup_legacy_previewer_user_artifacts(&target_dir);
+        if per_machine {
+            cleanup_stale_minviewer_scope_artifacts(false, &target_dir);
+        }
+        let user_data_dir = user_appdata_minviewer_dir();
+        write_personalized_settings_to_dir(&user_data_dir, plan)?;
 
         if !per_machine {
+            let total_bytes = fs::metadata(&final_main_exe).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&final_uninst_exe).map(|m| m.len()).unwrap_or(0);
             #[cfg(windows)]
-            write_uninstall_registry(
-                false,
-                &target_dir,
-                (main_bytes.len() + uninst_bytes.len()) as u64,
-            )?;
+            write_uninstall_registry(false, &target_dir, total_bytes)?;
         }
     } else {
-        if let Some(p) = proxy {
-            emit_progress(
-                p,
+        if let Some(r) = reporter {
+            r(
+                0,
+                18,
+                "Đang giải nén nhân MinViewer thuần Rust...",
+                "Extracting native MinViewer binary...",
+            );
+        }
+        let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
+        let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
+
+        if let Some(r) = reporter {
+            r(
+                1,
+                42,
+                "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
+                "Writing your personalized profile...",
+            );
+        }
+
+        terminate_running_app_processes_for_dir(Some(&target_dir));
+        cleanup_legacy_previewer_user_artifacts(&target_dir);
+        let user_data_dir = user_appdata_minviewer_dir();
+        write_personalized_settings_to_dir(&user_data_dir, plan)?;
+
+        if let Some(r) = reporter {
+            r(
                 2,
-                65,
+                68,
                 "Đang sao chép tệp chương trình vào thư mục người dùng...",
                 "Installing application binaries...",
             );
@@ -473,9 +397,9 @@ pub fn execute_setup_plan_headless_or_gui(
 
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Không thể tạo thư mục {}: {e}", target_dir.display()))?;
-        fs::write(&final_main_exe, &main_bytes)
+        write_bytes_with_retry(&final_main_exe, &main_bytes)
             .map_err(|e| format!("Không thể ghi {}: {e}", final_main_exe.display()))?;
-        fs::write(&final_uninst_exe, &uninst_bytes)
+        write_bytes_with_retry(&final_uninst_exe, &uninst_bytes)
             .map_err(|e| format!("Không thể ghi {}: {e}", final_uninst_exe.display()))?;
 
         #[cfg(windows)]
@@ -486,9 +410,8 @@ pub fn execute_setup_plan_headless_or_gui(
         )?;
     }
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
+    if let Some(r) = reporter {
+        r(
             3,
             88,
             "Đang tạo lối tắt và cấu hình khởi động...",
@@ -499,21 +422,23 @@ pub fn execute_setup_plan_headless_or_gui(
     #[cfg(windows)]
     {
         let _ = configure_user_autostart(plan.launch_at_startup, &final_main_exe);
-        let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-        if plan.create_desktop_shortcut {
-            if let Some(desk) = desktop_shortcut_path() {
-                let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+        if !per_machine {
+            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+            if plan.create_desktop_shortcut {
+                if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+                }
             }
-        }
-        if plan.create_start_menu_shortcut {
-            if let Some(sm) = start_menu_shortcut_path() {
-                let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+            if plan.create_start_menu_shortcut {
+                if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+                }
             }
         }
     }
 
-    if let Some(p) = proxy {
-        emit_progress(p, 4, 100, "Cài đặt hoàn tất!", "Installation complete!");
+    if let Some(r) = reporter {
+        r(4, 100, "Cài đặt hoàn tất!", "Installation complete!");
     }
 
     Ok(ExecutionSummary {
@@ -529,21 +454,10 @@ pub fn execute_setup_plan_headless_or_gui(
 pub fn execute_uninstall_workflow(
     install_dir: &Path,
     remove_user_data: bool,
-    proxy: Option<&EventLoopProxy<UserLoopEvent>>,
+    reporter: Option<&ProgressReporter>,
 ) -> Result<(), String> {
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            0,
-            25,
-            "Đang dừng tiến trình MinViewer đang hoạt động...",
-            "Stopping active MinViewer processes...",
-        );
-    }
+    let validated_dir = validate_managed_install_dir(install_dir)?;
 
-    terminate_running_app_processes();
-
-    // Kiểm tra xem cần quyền Admin không (dịch vụ đang cài hoặc nằm trong Program Files / HKLM)
     let needs_admin = {
         #[cfg(windows)]
         {
@@ -554,11 +468,9 @@ pub fn execute_uninstall_workflow(
             let has_hklm =
                 read_reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "DisplayName").is_some();
             let has_svc = query_system_service_state() != SystemServiceState::NotInstalled;
-            let in_progfiles = install_dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("program files");
-            has_hklm || has_svc || in_progfiles
+            let has_fw = is_firewall_rule_configured();
+            let in_progfiles = is_admin_protected_service_path(&validated_dir.join("minviewer.exe"));
+            has_hklm || has_svc || has_fw || in_progfiles
         }
         #[cfg(not(windows))]
         {
@@ -567,26 +479,33 @@ pub fn execute_uninstall_workflow(
     };
 
     if needs_admin {
-        if let Some(p) = proxy {
-            emit_progress(
-                p,
+        if let Some(r) = reporter {
+            r(
                 1,
-                58,
+                45,
                 "Đang gỡ bỏ dịch vụ MinViewerService, tường lửa & tệp hệ thống...",
                 "Removing MinViewerService, firewall rules & system files...",
             );
         }
         let spec = ElevatedTaskSpec::Uninstall {
-            install_dir: install_dir.to_string_lossy().to_string(),
+            install_dir: validated_dir.to_string_lossy().to_string(),
         };
-        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated())?;
-    } else if install_dir.is_dir() {
-        let _ = fs::remove_dir_all(install_dir);
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), None)?;
+    } else {
+        if let Some(r) = reporter {
+            r(
+                0,
+                25,
+                "Đang dừng tiến trình MinViewer đang hoạt động...",
+                "Stopping active MinViewer processes...",
+            );
+        }
+        terminate_running_app_processes_for_dir(Some(&validated_dir));
+        remove_installed_minviewer_files_safely(&validated_dir);
     }
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
+    if let Some(r) = reporter {
+        r(
             2,
             85,
             "Đang dọn dẹp lối tắt và khóa đăng ký...",
@@ -597,14 +516,14 @@ pub fn execute_uninstall_workflow(
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-        let _ = configure_user_autostart(false, &install_dir.join("minviewer.exe"));
+        let _ = configure_user_autostart(false, &validated_dir.join("minviewer.exe"));
         delete_reg_tree(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY);
         delete_reg_tree(HKEY_CURRENT_USER, PRODUCT_REG_SUBKEY);
 
-        if let Some(desk) = desktop_shortcut_path() {
+        if let Some(desk) = desktop_shortcut_path_for_scope(false) {
             let _ = fs::remove_file(desk);
         }
-        if let Some(sm) = start_menu_shortcut_path() {
+        if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
             let _ = fs::remove_file(sm);
         }
 
@@ -619,20 +538,21 @@ pub fn execute_uninstall_workflow(
         }
     }
 
-    if let Some(p) = proxy {
-        emit_progress(p, 3, 100, "Đã gỡ cài đặt hoàn tất!", "Uninstalled cleanly!");
+    if let Some(r) = reporter {
+        r(3, 100, "Đã gỡ cài đặt hoàn tất!", "Uninstalled cleanly!");
     }
 
     Ok(())
 }
 
+/// Khởi chạy giao diện Bộ cài / Gỡ cài đặt thuần Rust Slint 1.19 (0% WebView2)
 pub fn run_gui_window(
     app_mode: AppMode,
     explicit_origin: Option<PathBuf>,
     payloads: Option<EmbeddedPayloads>,
 ) -> Result<(), String> {
     cleanup_stale_installer_temp_artifacts();
-    ensure_webview2_runtime()?;
+    select_installer_slint_backend();
 
     let boot = collect_boot_info(app_mode, explicit_origin.as_deref());
     let initial_is_dark = boot
@@ -641,301 +561,521 @@ pub fn run_gui_window(
         .and_then(|s| s.theme.as_deref())
         .map(|t| !t.eq_ignore_ascii_case("light"))
         .unwrap_or(true);
-    let boot_json = serde_json::to_string(&boot).map_err(|e| e.to_string())?;
+    let initial_is_en = boot
+        .existing_settings
+        .as_ref()
+        .and_then(|s| s.language.as_deref())
+        .map(|l| l.eq_ignore_ascii_case("en"))
+        .unwrap_or_else(|| !boot.os_lang.to_ascii_lowercase().starts_with("vi"));
 
-    let event_loop = EventLoopBuilder::<UserLoopEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
+    match app_mode {
+        AppMode::Setup => run_setup_slint(boot, payloads, initial_is_dark, initial_is_en),
+        AppMode::Uninstall => {
+            run_uninstall_slint(boot, explicit_origin, initial_is_dark, initial_is_en)
+        }
+    }
+}
 
-    let (width, height, title) = match app_mode {
-        AppMode::Setup => (860.0, 575.0, "MinViewer — Bộ cài Cá nhân hóa"),
-        AppMode::Uninstall => (780.0, 510.0, "MinViewer — Quản lý & Gỡ cài đặt"),
-    };
+fn run_setup_slint(
+    boot: crate::BootEnvironmentInfo,
+    payloads: Option<EmbeddedPayloads>,
+    initial_is_dark: bool,
+    initial_is_en: bool,
+) -> Result<(), String> {
+    let win = SetupWindow::new().map_err(|e| format!("Không thể mở giao diện Setup: {e}"))?;
+    {
+        let th = win.global::<InstTheme>();
+        th.set_dark(initial_is_dark);
+        th.set_is_en(initial_is_en);
+    }
 
-    let window = WindowBuilder::new()
-        .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height))
-        .with_resizable(false)
-        .with_decorations(false)
-        .with_transparent(true)
-        .build(&event_loop)
-        .map_err(|e| format!("Không thể khởi tạo cửa sổ giao diện: {e}"))?;
+    win.set_version_label(SharedString::from(format!("v{}", boot.version)));
+    win.set_user_install_dir(SharedString::from(&boot.user_install_dir));
+    win.set_machine_install_dir(SharedString::from(&boot.machine_install_dir));
 
-    let active_backdrop = apply_win11_glass_backdrop(&window, initial_is_dark);
-    let init_script = format!(
-        "window.__MV_INSTALLER_BOOT__ = {boot_json}; window.__MV_INSTALLER_BACKDROP__ = \"{active_backdrop}\";"
-    );
-
-    let mode_slug = match app_mode {
-        AppMode::Setup => "setup",
-        AppMode::Uninstall => "uninstall",
-    };
-    let wv2_data_dir = std::env::temp_dir()
-        .join("MinViewer-Installer-WV2")
-        .join(format!("{mode_slug}-{}", std::process::id()));
-    let _ = fs::create_dir_all(&wv2_data_dir);
-    let wv2_cleanup_dir = wv2_data_dir.clone();
-    let mut web_context = WebContext::new(Some(wv2_data_dir));
-
-    let shared_payloads = payloads.map(Arc::new);
-    let install_origin_for_ipc = boot
+    let init_dir = boot
         .existing_install_dir
         .clone()
-        .map(PathBuf::from)
-        .or(explicit_origin);
-    let proxy_for_ipc = proxy.clone();
+        .unwrap_or_else(|| boot.user_install_dir.clone());
+    win.set_install_dir(SharedString::from(&init_dir));
 
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_transparent(true)
-        .with_initialization_script(&init_script)
-        .with_custom_protocol("mvsetup".to_string(), move |_wv_id, request| {
-            let uri_path = request.uri().path();
-            if let Some((mime, bytes)) = get_ui_asset(uri_path) {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, mime)
-                    .body(Cow::Borrowed(bytes))
-                    .unwrap()
-            } else {
-                Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Cow::Borrowed(&b"Not Found"[..]))
-                    .unwrap()
+    let is_existing_machine = boot.existing_scope.as_deref() == Some("perMachine");
+    let has_existing_service = boot.service_state != "NotInstalled";
+    if is_existing_machine {
+        win.set_mode(SharedString::from("office247"));
+        win.set_scope(SharedString::from("perMachine"));
+        win.set_install_service(has_existing_service);
+        win.set_configure_firewall(boot.firewall_configured);
+    } else {
+        win.set_mode(SharedString::from("personal"));
+        win.set_scope(SharedString::from("currentUser"));
+        win.set_install_service(false);
+        win.set_configure_firewall(boot.firewall_configured);
+    }
+    if let Some(ex_ver) = boot.existing_version.as_ref() {
+        win.set_existing_version_num(SharedString::from(ex_ver));
+    }
+
+    let dev_name = boot
+        .existing_settings
+        .as_ref()
+        .and_then(|s| s.device_name.clone())
+        .unwrap_or_else(|| boot.default_device_name.clone());
+    win.set_device_name(SharedString::from(dev_name));
+
+    if let Some(perf) = boot
+        .existing_settings
+        .as_ref()
+        .and_then(|s| s.performance_mode.clone())
+    {
+        win.set_performance_mode(SharedString::from(perf));
+    }
+    if let Some(codec) = boot
+        .existing_settings
+        .as_ref()
+        .and_then(|s| s.preferred_codec.clone())
+    {
+        win.set_preferred_codec(SharedString::from(codec));
+    }
+
+    win.set_disk_req_str(SharedString::from(format_mb(boot.estimated_required_bytes)));
+    win.set_disk_free_str(SharedString::from(format_gb(boot.free_space_bytes)));
+    win.set_launch_at_startup(boot.autostart_enabled);
+
+    let finished_portable_data: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    {
+        let ww = win.as_weak();
+        win.on_drag_window(move || {
+            if let Some(w) = ww.upgrade() {
+                let _ = w.window().with_winit_window(|wwin| {
+                    let _ = wwin.drag_window();
+                });
             }
-        })
-        .with_ipc_handler(move |req| {
-            let Ok(cmd) = serde_json::from_str::<FrontendIpcCmd>(req.body()) else {
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_minimize_window(move || {
+            if let Some(w) = ww.upgrade() {
+                let _ = w.window().with_winit_window(|wwin| wwin.set_minimized(true));
+            }
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_close_window(move || {
+            if let Some(w) = ww.upgrade() {
+                if w.get_running() {
+                    return;
+                }
+                let _ = w.hide();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.window().on_winit_window_event(move |_wwin, ev| {
+            if matches!(ev, WinitWindowEvent::CloseRequested) {
+                if let Some(w) = ww.upgrade() {
+                    if w.get_running() {
+                        return EventResult::PreventDefault;
+                    }
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_theme_toggled(move |dark| {
+            if let Some(w) = ww.upgrade() {
+                style_slint_window(w.window(), dark);
+            }
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_install_dir_changed(move |dir_str| {
+            if let Some(w) = ww.upgrade() {
+                let free = query_disk_free_bytes(Path::new(dir_str.as_str()));
+                w.set_disk_free_str(SharedString::from(format_gb(free)));
+            }
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_pick_folder(move || {
+            let Some(w) = ww.upgrade() else { return };
+            let cur = w.get_install_dir().to_string();
+            let ww2 = ww.clone();
+            std::thread::spawn(move || {
+                #[cfg(windows)]
+                if let Some(chosen) = pick_folder_dialog(&cur) {
+                    let target = if chosen
+                        .file_name()
+                        .map(|n| n.eq_ignore_ascii_case("MinViewer"))
+                        .unwrap_or(false)
+                    {
+                        chosen
+                    } else {
+                        chosen.join("MinViewer")
+                    };
+                    let free = query_disk_free_bytes(&target);
+                    let path_str = target.to_string_lossy().to_string();
+                    let free_label = format_gb(free);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w2) = ww2.upgrade() {
+                            w2.set_install_dir(SharedString::from(path_str));
+                            w2.set_disk_free_str(SharedString::from(free_label));
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    let shared_payloads = payloads.map(Arc::new);
+    {
+        let ww = win.as_weak();
+        let pl = shared_payloads.clone();
+        let pdata = finished_portable_data.clone();
+        win.on_start_install(move || {
+            let Some(w) = ww.upgrade() else { return };
+            let Some(pl_ref) = pl.clone() else {
+                w.set_error_message(SharedString::from(
+                    "Không có dữ liệu gói cài đặt nhúng (MV_EMBED_PAYLOADS=1).",
+                ));
                 return;
             };
-            match cmd {
-                FrontendIpcCmd::WindowDrag => {
-                    let _ = proxy_for_ipc.send_event(UserLoopEvent::DragWindow);
-                }
-                FrontendIpcCmd::WindowMinimize => {
-                    let _ = proxy_for_ipc.send_event(UserLoopEvent::MinimizeWindow);
-                }
-                FrontendIpcCmd::WindowClose => {
-                    let _ = proxy_for_ipc.send_event(UserLoopEvent::CloseWindow);
-                }
-                FrontendIpcCmd::SetTheme { dark } => {
-                    let _ = proxy_for_ipc.send_event(UserLoopEvent::SetTheme(dark));
-                }
-                FrontendIpcCmd::PickFolder { current_dir } => {
-                    let p = proxy_for_ipc.clone();
-                    std::thread::spawn(move || {
-                        #[cfg(windows)]
-                        if let Some(chosen) = pick_folder_dialog(&current_dir) {
-                            let target = if chosen
-                                .file_name()
-                                .map(|n| n.eq_ignore_ascii_case("MinViewer"))
-                                .unwrap_or(false)
-                            {
-                                chosen
-                            } else {
-                                chosen.join("MinViewer")
-                            };
-                            let free = query_disk_free_bytes(&target);
-                            dispatch_host_event(
-                                &p,
-                                serde_json::json!({
-                                    "event": "folderPicked",
-                                    "path": target.to_string_lossy(),
-                                    "freeSpaceBytes": free,
-                                }),
-                            );
+            let th = w.global::<InstTheme>();
+            let plan = SetupPlanPayload {
+                mode: w.get_mode().to_string(),
+                install_dir: w.get_install_dir().to_string(),
+                scope: w.get_scope().to_string(),
+                device_name: w.get_device_name().to_string(),
+                theme: if th.get_dark() { "dark".into() } else { "light".into() },
+                language: if th.get_is_en() { "en".into() } else { "vi".into() },
+                preferred_codec: w.get_preferred_codec().to_string(),
+                performance_mode: Some(w.get_performance_mode().to_string()),
+                install_service: w.get_install_service(),
+                configure_firewall: w.get_configure_firewall(),
+                launch_at_startup: w.get_launch_at_startup(),
+                create_desktop_shortcut: w.get_create_desktop_shortcut(),
+                create_start_menu_shortcut: w.get_create_start_menu_shortcut(),
+            };
+            let is_en = th.get_is_en();
+
+            w.set_running(true);
+            w.set_completed(false);
+            w.set_error_message(SharedString::new());
+            w.set_progress_percent(8);
+
+            let ww2 = ww.clone();
+            let pdata2 = pdata.clone();
+            std::thread::spawn(move || {
+                let ww_prog = ww2.clone();
+                let reporter: ProgressReporter = Arc::new(move |_step, pct, vi, en| {
+                    let msg = if is_en { en } else { vi }.to_string();
+                    let wwp = ww_prog.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = wwp.upgrade() {
+                            w.set_progress_percent(pct as i32);
+                            w.set_progress_message(SharedString::from(msg));
                         }
                     });
-                }
-                FrontendIpcCmd::QueryDiskSpace { path } => {
-                    let free = query_disk_free_bytes(Path::new(&path));
-                    dispatch_host_event(
-                        &proxy_for_ipc,
-                        serde_json::json!({
-                            "event": "diskSpaceUpdated",
-                            "path": path,
-                            "freeSpaceBytes": free,
-                        }),
-                    );
-                }
-                FrontendIpcCmd::StartSetup { plan } => {
-                    let Some(pl) = shared_payloads.clone() else {
-                        return;
-                    };
-                    let p = proxy_for_ipc.clone();
-                    std::thread::spawn(move || {
-                        match execute_setup_plan_headless_or_gui(&plan, &pl, Some(&p)) {
-                            Ok(summary) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "completed",
-                                        "summary": summary,
-                                    }),
-                                );
-                            }
-                            Err(err) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "error",
-                                        "message": err,
-                                    }),
-                                );
-                            }
+                });
+
+                match execute_setup_plan_headless_or_gui(&plan, &pl_ref, Some(&reporter)) {
+                    Ok(summary) => {
+                        if let Ok(mut guard) = pdata2.lock() {
+                            *guard = summary.portable_data_dir.clone();
                         }
-                    });
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ww2.upgrade() {
+                                w.set_running(false);
+                                w.set_completed(true);
+                                w.set_progress_percent(100);
+                                w.set_finished_exe_path(SharedString::from(summary.exe_path));
+                                w.set_finished_install_dir(SharedString::from(summary.install_dir));
+                                w.set_finished_portable(summary.portable);
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ww2.upgrade() {
+                                w.set_running(false);
+                                w.set_error_message(SharedString::from(err));
+                            }
+                        });
+                    }
                 }
-                FrontendIpcCmd::LaunchInstalledApp {
-                    exe_path,
-                    portable,
-                    portable_data_dir,
-                } => {
+            });
+        });
+    }
+
+    {
+        let ww = win.as_weak();
+        let pdata = finished_portable_data;
+        win.on_launch_installed(move || {
+            if let Some(w) = ww.upgrade() {
+                let exe_path = w.get_finished_exe_path().to_string();
+                let portable = w.get_finished_portable();
+                if !exe_path.is_empty() {
                     let mut c = Command::new(&exe_path);
                     if let Some(dir) = Path::new(&exe_path).parent() {
                         c.current_dir(dir);
                     }
                     if portable {
                         c.arg("--portable");
-                        if let Some(data_dir) = portable_data_dir {
-                            c.env("MINVIEWER_DATA_DIR", data_dir);
+                        if let Ok(guard) = pdata.lock() {
+                            if let Some(data_dir) = guard.as_ref() {
+                                c.env("MINVIEWER_DATA_DIR", data_dir);
+                            }
                         }
                     }
                     let _ = c.spawn();
-                    let _ = proxy_for_ipc.send_event(UserLoopEvent::CloseWindow);
                 }
-                FrontendIpcCmd::StartRepair {
-                    install_service,
-                    configure_firewall,
-                } => {
-                    let Some(dir) = install_origin_for_ipc.clone() else {
-                        return;
-                    };
-                    let p = proxy_for_ipc.clone();
-                    std::thread::spawn(move || {
-                        emit_progress(
-                            &p,
-                            0,
-                            35,
-                            "Đang khôi phục lối tắt & quy tắc hệ thống...",
-                            "Restoring shortcuts & system rules...",
-                        );
-                        let main_exe = dir.join("minviewer.exe");
-                        #[cfg(windows)]
-                        {
-                            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-                            if let Some(desk) = desktop_shortcut_path() {
-                                let _ = create_windows_shortcut(&desk, &main_exe, &dir, desc);
-                            }
-                            if let Some(sm) = start_menu_shortcut_path() {
-                                let _ = create_windows_shortcut(&sm, &main_exe, &dir, desc);
-                            }
-                        }
-                        let res = if install_service || configure_firewall {
-                            let spec = ElevatedTaskSpec::Repair {
-                                install_dir: dir.to_string_lossy().to_string(),
-                                install_service,
-                                configure_firewall,
-                            };
-                            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated())
-                        } else {
-                            Ok(())
-                        };
-
-                        match res {
-                            Ok(()) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "maintenanceCompleted",
-                                        "action": "repair",
-                                        "exePath": main_exe.to_string_lossy(),
-                                    }),
-                                );
-                            }
-                            Err(err) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "error",
-                                        "message": err,
-                                    }),
-                                );
-                            }
-                        }
-                    });
-                }
-                FrontendIpcCmd::StartUninstall { remove_user_data } => {
-                    let Some(dir) = install_origin_for_ipc.clone() else {
-                        return;
-                    };
-                    let p = proxy_for_ipc.clone();
-                    std::thread::spawn(move || {
-                        match execute_uninstall_workflow(&dir, remove_user_data, Some(&p)) {
-                            Ok(()) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "maintenanceCompleted",
-                                        "action": "uninstall",
-                                        "exePath": null,
-                                    }),
-                                );
-                            }
-                            Err(err) => {
-                                dispatch_host_event(
-                                    &p,
-                                    serde_json::json!({
-                                        "event": "error",
-                                        "message": err,
-                                    }),
-                                );
-                            }
-                        }
-                    });
-                }
+                let _ = w.hide();
             }
-        })
-        .with_url("http://mvsetup.localhost/installer.html")
-        .build(&window)
-        .map_err(|e| format!("Không thể khởi tạo WebView bộ cài: {e}"))?;
+            let _ = slint::quit_event_loop();
+        });
+    }
 
-    let mut webview_opt = Some(webview);
+    win.show()
+        .map_err(|e| format!("Không thể hiển thị cửa sổ Setup: {e}"))?;
+    style_slint_window(win.window(), initial_is_dark);
+    win.run()
+        .map_err(|e| format!("Vòng lặp giao diện Setup lỗi: {e}"))?;
+    Ok(())
+}
 
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                let _ = webview_opt.take();
-                cleanup_temp_dir_on_exit(&wv2_cleanup_dir);
-                *control_flow = ControlFlow::Exit;
+fn run_uninstall_slint(
+    boot: crate::BootEnvironmentInfo,
+    explicit_origin: Option<PathBuf>,
+    initial_is_dark: bool,
+    initial_is_en: bool,
+) -> Result<(), String> {
+    let win =
+        UninstallWindow::new().map_err(|e| format!("Không thể mở giao diện Gỡ cài đặt: {e}"))?;
+    {
+        let th = win.global::<InstTheme>();
+        th.set_dark(initial_is_dark);
+        th.set_is_en(initial_is_en);
+    }
+
+    let install_dir = boot
+        .existing_install_dir
+        .clone()
+        .map(PathBuf::from)
+        .or(explicit_origin)
+        .unwrap_or_else(|| PathBuf::from(&boot.user_install_dir));
+
+    let can_repair_service = is_admin_protected_service_path(&install_dir.join("minviewer.exe"));
+    win.set_version_label(SharedString::from(format!("v{}", boot.version)));
+    win.set_install_dir(SharedString::from(install_dir.to_string_lossy().to_string()));
+    win.set_service_state_code(SharedString::from(&boot.service_state));
+    win.set_firewall_configured(boot.firewall_configured);
+    win.set_autostart_enabled(boot.autostart_enabled);
+    win.set_can_repair_service(can_repair_service);
+    win.set_repair_service(can_repair_service && boot.service_state != "NotInstalled");
+    win.set_repair_firewall(boot.firewall_configured);
+
+    {
+        let ww = win.as_weak();
+        win.on_drag_window(move || {
+            if let Some(w) = ww.upgrade() {
+                let _ = w.window().with_winit_window(|wwin| {
+                    let _ = wwin.drag_window();
+                });
             }
-            Event::UserEvent(ue) => match ue {
-                UserLoopEvent::EvalJs(js) => {
-                    if let Some(wv) = webview_opt.as_ref() {
-                        let _ = wv.evaluate_script(&js);
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_minimize_window(move || {
+            if let Some(w) = ww.upgrade() {
+                let _ = w.window().with_winit_window(|wwin| wwin.set_minimized(true));
+            }
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_close_window(move || {
+            if let Some(w) = ww.upgrade() {
+                if w.get_running() {
+                    return;
+                }
+                let _ = w.hide();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.window().on_winit_window_event(move |_wwin, ev| {
+            if matches!(ev, WinitWindowEvent::CloseRequested) {
+                if let Some(w) = ww.upgrade() {
+                    if w.get_running() {
+                        return EventResult::PreventDefault;
                     }
                 }
-                UserLoopEvent::DragWindow => {
-                    let _ = window.drag_window();
+            }
+            EventResult::Propagate
+        });
+    }
+    {
+        let ww = win.as_weak();
+        win.on_theme_toggled(move |dark| {
+            if let Some(w) = ww.upgrade() {
+                style_slint_window(w.window(), dark);
+            }
+        });
+    }
+    {
+        let ww = win.as_weak();
+        let dir = install_dir.clone();
+        win.on_start_repair(move || {
+            let Some(w) = ww.upgrade() else { return };
+            if w.get_running() {
+                return;
+            }
+            let install_service = w.get_can_repair_service() && w.get_repair_service();
+            let configure_firewall = w.get_repair_firewall();
+            let is_en = w.global::<InstTheme>().get_is_en();
+            w.set_running(true);
+            w.set_was_repair(true);
+            w.set_completed(false);
+            w.set_error_message(SharedString::new());
+            w.set_progress_percent(30);
+            w.set_progress_message(SharedString::from(if is_en {
+                "Restoring shortcuts & system rules..."
+            } else {
+                "Đang khôi phục lối tắt & quy tắc hệ thống..."
+            }));
+
+            let ww2 = ww.clone();
+            let dir2 = dir.clone();
+            std::thread::spawn(move || {
+                let main_exe = dir2.join("minviewer.exe");
+                let res = if install_service || configure_firewall {
+                    let spec = ElevatedTaskSpec::Repair {
+                        install_dir: dir2.to_string_lossy().to_string(),
+                        install_service,
+                        configure_firewall,
+                    };
+                    run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), None)
+                } else {
+                    Ok(())
+                };
+
+                #[cfg(windows)]
+                if res.is_ok() && !is_admin_protected_service_path(&main_exe) {
+                    let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+                    if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                        let _ = create_windows_shortcut(&desk, &main_exe, &dir2, desc);
+                    }
+                    if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                        let _ = create_windows_shortcut(&sm, &main_exe, &dir2, desc);
+                    }
                 }
-                UserLoopEvent::MinimizeWindow => {
-                    window.set_minimized(true);
-                }
-                UserLoopEvent::CloseWindow => {
-                    let _ = webview_opt.take();
-                    cleanup_temp_dir_on_exit(&wv2_cleanup_dir);
-                    *control_flow = ControlFlow::Exit;
-                }
-                UserLoopEvent::SetTheme(dark) => {
-                    let _ = apply_win11_glass_backdrop(&window, dark);
-                }
-            },
-            _ => {}
-        }
-    });
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ww2.upgrade() {
+                        w.set_running(false);
+                        match res {
+                            Ok(()) => {
+                                w.set_progress_percent(100);
+                                w.set_completed(true);
+                                w.set_progress_message(SharedString::from(if is_en {
+                                    "Repair finished cleanly!"
+                                } else {
+                                    "Khôi phục hoàn tất!"
+                                }));
+                            }
+                            Err(err) => {
+                                w.set_error_message(SharedString::from(err));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ww = win.as_weak();
+        let dir = install_dir.clone();
+        win.on_start_uninstall(move || {
+            let Some(w) = ww.upgrade() else { return };
+            if w.get_running() {
+                return;
+            }
+            let remove_user_data = w.get_remove_user_data();
+            let is_en = w.global::<InstTheme>().get_is_en();
+            w.set_running(true);
+            w.set_was_repair(false);
+            w.set_completed(false);
+            w.set_error_message(SharedString::new());
+            w.set_progress_percent(15);
+
+            let ww2 = ww.clone();
+            let dir2 = dir.clone();
+            std::thread::spawn(move || {
+                let ww_p = ww2.clone();
+                let reporter: ProgressReporter = Arc::new(move |_step, pct, vi, en| {
+                    let msg = if is_en { en } else { vi }.to_string();
+                    let wwp = ww_p.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = wwp.upgrade() {
+                            w.set_progress_percent(pct as i32);
+                            w.set_progress_message(SharedString::from(msg));
+                        }
+                    });
+                });
+
+                let res = execute_uninstall_workflow(&dir2, remove_user_data, Some(&reporter));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ww2.upgrade() {
+                        w.set_running(false);
+                        match res {
+                            Ok(()) => {
+                                w.set_progress_percent(100);
+                                w.set_completed(true);
+                            }
+                            Err(err) => {
+                                w.set_error_message(SharedString::from(err));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ww = win.as_weak();
+        let dir = install_dir;
+        win.on_launch_repaired(move || {
+            let exe = dir.join("minviewer.exe");
+            if exe.is_file() {
+                let mut c = Command::new(&exe);
+                c.current_dir(&dir);
+                let _ = c.spawn();
+            }
+            if let Some(w) = ww.upgrade() {
+                let _ = w.hide();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    win.show()
+        .map_err(|e| format!("Không thể hiển thị cửa sổ Gỡ cài đặt: {e}"))?;
+    style_slint_window(win.window(), initial_is_dark);
+    win.run()
+        .map_err(|e| format!("Vòng lặp giao diện Gỡ cài đặt lỗi: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]

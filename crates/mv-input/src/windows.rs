@@ -52,37 +52,67 @@ pub fn check_token_elevated() -> bool {
     }
 }
 
-/// Kiểm tra Desktop đang hoạt động (`Default` vs `Winlogon` UAC/LockScreen) và tự động gắn Thread hiện tại vào đó nếu có quyền.
+/// Đọc tên Desktop từ handle `HDESK` qua `GetUserObjectInformationW(UOI_NAME)`
+unsafe fn desktop_name(hdesk: windows::Win32::System::StationsAndDesktops::HDESK) -> Option<String> {
+    let mut name_buf = [0u16; 128];
+    let mut needed = 0u32;
+    GetUserObjectInformationW(
+        HANDLE(hdesk.0),
+        UOI_NAME,
+        Some(name_buf.as_mut_ptr() as *mut _),
+        (name_buf.len() * 2) as u32,
+        Some(&mut needed),
+    )
+    .ok()?;
+    let end = name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(name_buf.len());
+    Some(String::from_utf16_lossy(&name_buf[..end]))
+}
+
+/// Kiểm tra Desktop đang hoạt động (`Default` vs `Winlogon` / `Screen-saver`) và chỉ gọi `SetThreadDesktop`
+/// khi tên desktop thực sự khác với desktop hiện tại của luồng.
 /// Trả về `(is_on_secure_desktop, can_access_active_desktop)`.
 pub fn sync_thread_to_active_desktop() -> (bool, bool) {
     unsafe {
-        let desired = DESKTOP_ACCESS_FLAGS(0x01FF);
-        let Ok(input_desk) = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, desired) else {
-            // OpenInputDesktop thất bại thường do Windows đang hiển thị hộp thoại UAC Winlogon mà tiến trình chưa chạy quyền SYSTEM
-            return (true, false);
+        // Yêu cầu quyền tối thiểu cần thiết thay vì DESKTOP_ALL_ACCESS (0x01FF) để tránh ERROR_ACCESS_DENIED trên tài khoản hạn chế
+        let desired_rw = DESKTOP_ACCESS_FLAGS(0x01C7);
+        let input_desk = match OpenInputDesktop(
+            windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+            false,
+            desired_rw,
+        )
+        .or_else(|_| OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, DESKTOP_ACCESS_FLAGS(0x00C1)))
+        {
+            Ok(d) => d,
+            Err(_) => {
+                // OpenInputDesktop thất bại thường do Windows đang hiển thị hộp thoại UAC Winlogon mà tiến trình chưa chạy quyền SYSTEM
+                return (true, false);
+            }
         };
 
-        let mut name_buf = [0u16; 128];
-        let mut needed = 0u32;
-        let _ = GetUserObjectInformationW(
-            HANDLE(input_desk.0),
-            UOI_NAME,
-            Some(name_buf.as_mut_ptr() as *mut _),
-            (name_buf.len() * 2) as u32,
-            Some(&mut needed),
-        );
-        let end = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
-        let desk_name = String::from_utf16_lossy(&name_buf[..end]);
-        let is_secure = desk_name.eq_ignore_ascii_case("Winlogon");
+        let desk_name = desktop_name(input_desk).unwrap_or_default();
+        let is_secure = desk_name.eq_ignore_ascii_case("Winlogon")
+            || desk_name.eq_ignore_ascii_case("Screen-saver");
 
+        let mut accessible = true;
         if let Ok(cur_desk) = GetThreadDesktop(GetCurrentThreadId()) {
-            if cur_desk.0 != input_desk.0 && SetThreadDesktop(input_desk).is_ok() {
-                debug!(desktop = %desk_name, "Đã chuyển luồng làm việc sang Desktop hiện hành");
+            let cur_name = desktop_name(cur_desk).unwrap_or_default();
+            if !cur_name.eq_ignore_ascii_case(&desk_name) {
+                match SetThreadDesktop(input_desk) {
+                    Ok(()) => {
+                        debug!(from = %cur_name, to = %desk_name, "Đã chuyển luồng làm việc sang Desktop hiện hành");
+                    }
+                    Err(_) => {
+                        accessible = false;
+                    }
+                }
             }
         }
 
         let _ = CloseDesktop(input_desk);
-        (is_secure, true)
+        (is_secure, accessible)
     }
 }
 
@@ -108,6 +138,17 @@ impl WindowsInputInjector {
         y_norm: f32,
         monitor_index: Option<u8>,
     ) -> (i32, i32) {
+        let xn = if x_norm.is_finite() {
+            x_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let yn = if y_norm.is_finite() {
+            y_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
@@ -115,19 +156,19 @@ impl WindowsInputInjector {
 
         let (px, py) = if let Some(idx) = monitor_index {
             if let Some(m) = self.monitors.iter().find(|m| m.index == idx) {
-                let target_x = m.virtual_x as f32 + x_norm.clamp(0.0, 1.0) * (m.width.saturating_sub(1) as f32);
-                let target_y = m.virtual_y as f32 + y_norm.clamp(0.0, 1.0) * (m.height.saturating_sub(1) as f32);
+                let target_x = m.virtual_x as f32 + xn * (m.width.saturating_sub(1) as f32);
+                let target_y = m.virtual_y as f32 + yn * (m.height.saturating_sub(1) as f32);
                 (target_x, target_y)
             } else {
                 (
-                    vx as f32 + x_norm.clamp(0.0, 1.0) * (vw.saturating_sub(1) as f32),
-                    vy as f32 + y_norm.clamp(0.0, 1.0) * (vh.saturating_sub(1) as f32),
+                    vx as f32 + xn * (vw.saturating_sub(1) as f32),
+                    vy as f32 + yn * (vh.saturating_sub(1) as f32),
                 )
             }
         } else {
             (
-                vx as f32 + x_norm.clamp(0.0, 1.0) * (vw.saturating_sub(1) as f32),
-                vy as f32 + y_norm.clamp(0.0, 1.0) * (vh.saturating_sub(1) as f32),
+                vx as f32 + xn * (vw.saturating_sub(1) as f32),
+                vy as f32 + yn * (vh.saturating_sub(1) as f32),
             )
         };
 
@@ -352,24 +393,28 @@ impl InputInjector for WindowsInputInjector {
                 self.release_all_pressed_keys();
                 Ok(())
             }
-            InputEvent::SpecialAction(action) => match action {
-                SpecialSystemAction::ShowDesktop => Self::vk_tap_combo(&[VK_LWIN, VK_D]),
-                SpecialSystemAction::OpenTaskManager => {
-                    Self::vk_tap_combo(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE])
-                }
-                SpecialSystemAction::ToggleStartMenu => Self::vk_tap_combo(&[VK_LWIN]),
-                SpecialSystemAction::LockWorkstation => {
-                    unsafe {
-                        let _ = LockWorkStation();
+            InputEvent::SpecialAction(action) => {
+                // Nhả toàn bộ phím modifier đang giữ để không làm sai lệch tổ hợp phím hệ thống
+                self.release_all_pressed_keys();
+                match action {
+                    SpecialSystemAction::ShowDesktop => Self::vk_tap_combo(&[VK_LWIN, VK_D]),
+                    SpecialSystemAction::OpenTaskManager => {
+                        Self::vk_tap_combo(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE])
                     }
-                    Ok(())
+                    SpecialSystemAction::ToggleStartMenu => Self::vk_tap_combo(&[VK_LWIN]),
+                    SpecialSystemAction::LockWorkstation => {
+                        unsafe {
+                            let _ = LockWorkStation();
+                        }
+                        Ok(())
+                    }
+                    SpecialSystemAction::CtrlAltDelete => {
+                        // Tải động sas.dll!SendSAS(FALSE) (không gắn static PE import)
+                        trigger_software_sas();
+                        Ok(())
+                    }
                 }
-                SpecialSystemAction::CtrlAltDelete => {
-                    // Gọi hàm SendSAS(FALSE) trong sas.dll nếu đang chạy dưới đặc quyền Dịch vụ Hệ thống (Session 0 / SYSTEM)
-                    trigger_software_sas();
-                    Ok(())
-                }
-            },
+            }
         }
     }
 
@@ -407,12 +452,29 @@ impl InputInjector for WindowsInputInjector {
 }
 
 fn trigger_software_sas() {
-    #[link(name = "sas", kind = "raw-dylib")]
+    #[link(name = "kernel32")]
     extern "system" {
-        fn SendSAS(AsUser: i32);
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut std::ffi::c_void,
+            lpProcName: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+        fn FreeLibrary(hLibModule: *mut std::ffi::c_void) -> i32;
     }
+    type SendSasFn = unsafe extern "system" fn(i32);
+
+    let dll_name: Vec<u16> = "sas.dll\0".encode_utf16().collect();
     unsafe {
-        SendSAS(0);
+        let module = LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(module, c"SendSAS".as_ptr());
+        if !proc.is_null() {
+            let func: SendSasFn = std::mem::transmute(proc);
+            func(0);
+        }
+        let _ = FreeLibrary(module);
     }
 }
 

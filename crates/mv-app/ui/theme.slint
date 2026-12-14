@@ -1,0 +1,93 @@
+// Nhúng bộ phông chữ tiếng Việt sắc nét (SIL Open Font License)
+import "../../../assets/fonts/BeVietnamPro-Regular.ttf";
+import "../../../assets/fonts/BeVietnamPro-Medium.ttf";
+import "../../../assets/fonts/BeVietnamPro-SemiBold.ttf";
+import "../../../assets/fonts/BeVietnamPro-Bold.ttf";
+import "../../../assets/fonts/JetBrainsMono-Regular.ttf";
+import "../../../assets/fonts/JetBrainsMono-Medium.ttf";
+import "../../../assets/fonts/JetBrainsMono-Bold.ttf";
+
+/// Hệ thống Design Tokens chuẩn Concept 1 — Spatial Obsidian Bento (Dark) & Porcelain Bento (Light)
+/// Hỗ trợ chuyển đổi mượt mà sang Chế độ Máy yếu (`low-spec: true`) với 0ms animation và 0 drop-shadow.
+export global Theme {
+    in-out property <bool> dark: true;
+    in-out property <bool> low-spec: false;
+    in-out property <bool> is-en: false;
+    in-out property <bool> has-backdrop: false;
+
+    out property <string> font-sans: "Be Vietnam Pro";
+    out property <string> font-mono: "JetBrains Mono";
+
+    out property <duration> anim-fast: low-spec ? 0ms : 110ms;
+    out property <duration> anim-med: low-spec ? 0ms : 170ms;
+
+    // Nền khung ứng dụng (bán trong suốt tinh tế khi Windows 11 DWM Mica/Acrylic đang bật) và các tầng bề mặt
+    out property <color> canvas: (has-backdrop && !low-spec)
+        ? (dark ? #10131AD6 : #F3F5F9DC)
+        : (dark ? #10131A : #F3F5F9);
+    out property <color> topbar: (has-backdrop && !low-spec)
+        ? (dark ? #12161FE0 : #FAFBFDE6)
+        : (dark ? #12161F : #FAFBFD);
+    out property <color> surface: dark ? #151923 : #FFFFFF;
+    out property <color> surface-elevated: dark ? #1B202C : #F7F9FC;
+    out property <color> surface-recessed: dark ? #0D1017 : #EDF1F7;
+    out property <color> surface-hover: dark ? #202636 : #EFF3FA;
+    out property <color> pill-track: dark ? #151922 : #E8ECF4;
+    out property <color> pill-active: dark ? #272E3E : #FFFFFF;
+    out property <color> pedestal: dark ? #1D2434 : #E8EEF8;
+    out property <color> pedestal-top: dark ? #262F44 : #F2F6FC;
+
+    // Viền hairline tinh xảo
+    out property <color> border: dark ? #232938 : #DCE2ED;
+    out property <color> border-strong: dark ? #323B50 : #C6D0E2;
+    out property <color> border-pass: dark ? #2B364F : #CBD9F6;
+    out property <color> divider: dark ? #1D222E : #E4E9F2;
+
+    // Chữ phân cấp độ tương phản cao
+    out property <color> text-primary: dark ? #F4F6FA : #101623;
+    out property <color> text-secondary: dark ? #9AA4B8 : #525E75;
+    out property <color> text-muted: dark ? #6A748A : #7F8BA2;
+
+    // Màu nhấn Sapphire tinh tế (Concept 1)
+    out property <color> accent: dark ? #3B82F6 : #2563EB;
+    out property <color> accent-hover: dark ? #5596FF : #1D4ED8;
+    out property <color> accent-pressed: dark ? #2563EB : #1E40AF;
+    out property <color> accent-soft: dark ? #172745 : #E7F0FF;
+    out property <color> accent-border: dark ? #2C4A82 : #B8D2FF;
+    out property <color> accent-text: dark ? #80B3FF : #1D4ED8;
+
+    // Màu ngữ nghĩa trạng thái
+    out property <color> emerald: dark ? #34D399 : #059669;
+    out property <color> emerald-soft: dark ? #102A22 : #E4F8EF;
+    out property <color> emerald-border: dark ? #1E4C3C : #A7E7CB;
+
+    out property <color> amber: dark ? #F59E0B : #D97706;
+    out property <color> amber-soft: dark ? #2A2011 : #FEF4E2;
+    out property <color> amber-border: dark ? #59411A : #F7D494;
+
+    out property <color> danger: dark ? #F87171 : #DC2626;
+    out property <color> danger-soft: dark ? #2D161A : #FEECEC;
+    out property <color> danger-border: dark ? #5D2830 : #F9BABA;
+
+    // Bề mặt thẻ Hardware Pass (ánh xước Sapphire nhẹ, phẳng hoàn toàn khi bật Máy yếu)
+    out property <brush> pass-card-brush: low-spec
+        ? (dark ? #161B26 : #FFFFFF)
+        : (dark
+            ? @linear-gradient(135deg, #161D2B 0%, #141925 56%, #1D2B48 100%)
+            : @linear-gradient(135deg, #FFFFFF 0%, #F5F8FF 58%, #E7F0FF 100%));
+
+    // Nút CTA chính
+    out property <brush> cta-brush: low-spec
+        ? accent
+        : @linear-gradient(180deg, #4E90FF 0%, #2C6EE6 100%);
+
+    out property <brush> cta-hover-brush: low-spec
+        ? accent-hover
+        : @linear-gradient(180deg, #629EFF 0%, #377BF2 100%);
+
+    out property <length> cta-shadow-blur: low-spec ? 0px : 14px;
+    out property <color> cta-shadow-color: low-spec ? transparent : (dark ? #3B82F644 : #2563EB33);
+
+    out property <length> card-shadow-blur: low-spec ? 0px : 16px;
+    out property <color> card-shadow-color: low-spec ? transparent : (dark ? #00000038 : #10162312);
+}

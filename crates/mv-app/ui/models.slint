@@ -1,0 +1,82 @@
+/// Dữ liệu thẻ thiết bị trên Bento Showcase & trang Danh bạ
+export struct DeviceCardData {
+    partner-id: string,
+    formatted-id: string,
+    name: string,
+    subtitle: string,
+    last-seen-str: string,
+    /// 0 = Laptop, 1 = PC/Desktop, 2 = Server
+    device-kind: int,
+    is-lan: bool,
+    is-favorite: bool,
+    is-saved: bool,
+    status-label: string,
+}
+
+/// Dữ liệu phiên đang điều khiển máy này (Host Active Session)
+export struct HostSessionItem {
+    session-id: string,
+    viewer-name: string,
+    viewer-partner-id: string,
+    fingerprint: string,
+    mode-label: string,
+    paused-screen: bool,
+    unread-chat: int,
+    allow-input: bool,
+    allow-clipboard: bool,
+    allow-file: bool,
+    allow-audio: bool,
+    allow-system: bool,
+}
+
+/// Một dòng trong Nhật ký bảo mật
+export struct AuditLogItem {
+    id: string,
+    time-str: string,
+    event-type: string,
+    event-label: string,
+    peer-name: string,
+    peer-id: string,
+    details: string,
+    /// 0 = outgoing, 1 = incoming, 2 = update, 3 = auth_failed/warning
+    category: int,
+}
+
+/// Tin nhắn trong khung Chat nổi hai chiều
+export struct ChatMsgItem {
+    id: string,
+    sender: string,
+    body: string,
+    time-str: string,
+    is-mine: bool,
+}
+
+/// Mục tệp hoặc thư mục trong Trình truyền tệp hai ngăn
+export struct FileEntryItem {
+    name: string,
+    full-path: string,
+    is-dir: bool,
+    is-drive: bool,
+    size-str: string,
+    modified-str: string,
+}
+
+/// Tiến trình truyền tệp BLAKE3
+export struct TransferTaskItem {
+    transfer-id: string,
+    file-name: string,
+    direction: string,
+    percent: float,
+    speed-str: string,
+    size-str: string,
+    status: string,
+    error: string,
+}
+
+/// Tùy chọn màn hình của máy đối tác
+export struct MonitorOption {
+    index: int,
+    label: string,
+    tooltip-label: string,
+    is-all: bool,
+}

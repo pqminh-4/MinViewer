@@ -18,10 +18,15 @@ const COMPRESSED_UNINSTALL_EXE: &[u8] =
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // 1. Chế độ tiến trình con nâng quyền Administrator chạy ngầm
+    let payloads = EmbeddedPayloads {
+        compressed_main_exe: COMPRESSED_MAIN_EXE,
+        compressed_uninstall_exe: COMPRESSED_UNINSTALL_EXE,
+    };
+
+    // 1. Chế độ tiến trình con nâng quyền Administrator chạy ngầm (giải nén trực tiếp từ payload nhúng bên trong exe đã ký)
     if let Some(pos) = args.iter().position(|a| a == "--elevated-worker") {
         if let Some(spec_path) = args.get(pos + 1) {
-            match run_elevated_worker_from_file(&PathBuf::from(spec_path)) {
+            match run_elevated_worker_from_file(&PathBuf::from(spec_path), Some(&payloads)) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("Elevated worker error: {e}");
@@ -31,11 +36,6 @@ fn main() {
         }
         std::process::exit(2);
     }
-
-    let payloads = EmbeddedPayloads {
-        compressed_main_exe: COMPRESSED_MAIN_EXE,
-        compressed_uninstall_exe: COMPRESSED_UNINSTALL_EXE,
-    };
 
     // 2. Chế độ nâng cấp tự động từ bên trong ứng dụng (`--auto-upgrade [--relaunch] [--wait-pid <pid>] [--target-dir <dir>]`)
     if args.iter().any(|a| a == "--auto-upgrade") {

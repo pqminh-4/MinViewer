@@ -8,6 +8,9 @@ pub const MINVIEWER_ALPN: &[u8] = b"minviewer/p2p/v1";
 /// Kích thước khung nhị phân tối đa (16 MiB) chống tràn bộ nhớ
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
+/// Giới hạn kích thước khung tối đa trước khi xác thực SPAKE2 (64 KiB) chống cạn RAM DoS
+pub const MAX_PREAUTH_FRAME_SIZE: usize = 64 * 1024;
+
 /// Kích thước mỗi khối (chunk) truyền file tiêu chuẩn: 256 KiB
 pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -180,6 +183,10 @@ pub enum ControlMessage {
     },
     Disconnect {
         reason: String,
+    },
+    /// Đổi bộ mã hóa video trực tiếp trong phiên đang chạy
+    SetCodec {
+        codec: VideoCodec,
     },
 }
 
@@ -409,6 +416,10 @@ pub enum FileRpcRequest {
     CancelTransfer {
         transfer_id: String,
     },
+    /// Hoàn tất tải xuống và nhận mã băm BLAKE3 toàn bộ tệp từ máy chủ để đối chiếu toàn vẹn
+    FinalizeDownload {
+        transfer_id: String,
+    },
 }
 
 /// Phản hồi từ trình xử lý truyền file
@@ -451,6 +462,12 @@ pub enum FileRpcResponse {
     Error {
         transfer_id: Option<String>,
         error: String,
+    },
+    /// Xác nhận mã băm BLAKE3 toàn bộ tệp sau khi tải xuống đủ dung lượng
+    DownloadVerified {
+        transfer_id: String,
+        total_size: u64,
+        file_blake3: [u8; 32],
     },
 }
 
@@ -501,12 +518,39 @@ pub fn encode_framed<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
     Ok(framed)
 }
 
-/// Giải mã mảng byte không tính phần đầu 4-byte độ dài
+/// Giải mã mảng byte không tính phần đầu 4-byte độ dài (từ chối byte rác dư thừa cuối gói)
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
     if payload.len() > MAX_FRAME_SIZE {
         return Err(ProtocolError::FrameTooLarge(payload.len()));
     }
-    postcard::from_bytes(payload).map_err(|e| ProtocolError::Serialization(e.to_string()))
+    let (val, rest) = postcard::take_from_bytes(payload)
+        .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ProtocolError::Serialization(format!(
+            "Phát hiện {} byte dư thừa sau gói postcard",
+            rest.len()
+        )));
+    }
+    Ok(val)
+}
+
+/// Đọc trọn vẹn 1 khung thông điệp với giới hạn kích thước tùy chỉnh (dùng 64 KiB cho giai đoạn pre-auth)
+pub async fn read_framed_limited<R, T>(reader: &mut R, max_len: usize) -> Result<T, ProtocolError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    use tokio::io::AsyncReadExt;
+    let effective_limit = max_len.min(MAX_FRAME_SIZE);
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > effective_limit {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    decode_payload(&buf)
 }
 
 /// Đọc trọn vẹn 1 khung thông điệp từ bất kỳ luồng AsyncRead nào (QUIC BiStream / UniStream / NamedPipe)
@@ -515,16 +559,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    use tokio::io::AsyncReadExt;
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_SIZE {
-        return Err(ProtocolError::FrameTooLarge(len));
-    }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    decode_payload(&buf)
+    read_framed_limited(reader, MAX_FRAME_SIZE).await
 }
 
 /// Ghi trọn vẹn 1 khung thông điệp vào bất kỳ luồng AsyncWrite nào
@@ -536,5 +571,43 @@ where
     use tokio::io::AsyncWriteExt;
     let framed = encode_framed(msg)?;
     writer.write_all(&framed).await?;
+    writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_framed_limited_enforces_preauth_cap_and_rejects_trailing_bytes() {
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&((MAX_PREAUTH_FRAME_SIZE + 1) as u32).to_le_bytes());
+        let mut cursor = std::io::Cursor::new(oversized);
+        let err = read_framed_limited::<_, ControlMessage>(&mut cursor, MAX_PREAUTH_FRAME_SIZE)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::FrameTooLarge(_)));
+
+        let msg = ControlMessage::RequestKeyframe;
+        let mut raw = postcard::to_allocvec(&msg).unwrap();
+        assert!(decode_payload::<ControlMessage>(&raw).is_ok());
+        raw.push(0xAA);
+        assert!(decode_payload::<ControlMessage>(&raw).is_err());
+    }
+
+    #[test]
+    fn stream_kind_from_byte_roundtrip() {
+        for (b, expected) in [
+            (0x01, Some(StreamKind::Control)),
+            (0x02, Some(StreamKind::Input)),
+            (0x03, Some(StreamKind::Video)),
+            (0x04, Some(StreamKind::Chat)),
+            (0x05, Some(StreamKind::Clipboard)),
+            (0x06, Some(StreamKind::FileTransfer)),
+            (0xFF, None),
+        ] {
+            assert_eq!(StreamKind::from_byte(b), expected);
+        }
+    }
 }

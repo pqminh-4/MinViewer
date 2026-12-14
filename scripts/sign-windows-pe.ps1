@@ -74,8 +74,8 @@ try {
     }
 
     $TimestampServers = @(
-        "http://timestamp.digicert.com",
-        "http://timestamp.sectigo.com",
+        "https://timestamp.digicert.com",
+        "https://timestamp.sectigo.com",
         "http://timestamp.acs.microsoft.com"
     )
 
@@ -131,7 +131,15 @@ try {
         if ($oid -ne "1.2.840.113549.1.1.1") {
             Write-Warning "Certificate PublicKey OID is '$oid' (not RSA 1.2.840.113549.1.1.1). Windows 11 Smart App Control requires RSA certificates!"
         }
-        Write-Host "  [Authenticode] OK -> $(Split-Path -Leaf $resolved) (Thumbprint: $($sig.SignerCertificate.Thumbprint), Status: $($sig.Status))" -ForegroundColor Green
+        if ($sig.Status -ne "Valid") {
+            if ($CreateTestCert.IsPresent) {
+                Write-Warning "  [Authenticode] Test cert signed $(Split-Path -Leaf $resolved) (Thumbprint: $($sig.SignerCertificate.Thumbprint), Status: $($sig.Status) - expected for untrusted local self-signed cert)."
+            } else {
+                throw "Post-sign Authenticode verification FAILED for ${resolved}: Status=$($sig.Status) ($($sig.StatusMessage))"
+            }
+        } else {
+            Write-Host "  [Authenticode] OK -> $(Split-Path -Leaf $resolved) (Thumbprint: $($sig.SignerCertificate.Thumbprint), Status: $($sig.Status))" -ForegroundColor Green
+        }
     }
 } finally {
     if ($TempPfx -and (Test-Path $TempPfx)) {

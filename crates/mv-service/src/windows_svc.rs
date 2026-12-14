@@ -11,10 +11,10 @@ use windows::{
         Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, WAIT_OBJECT_0},
         Security::{
             Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityIdentification,
-            SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUser,
-            WinLocalSystemSid, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_ALL_ACCESS,
-            TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER,
+            DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityImpersonation,
+            SetTokenInformation, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TOKEN_USER,
         },
         System::{
             Diagnostics::ToolHelp::{
@@ -22,7 +22,8 @@ use windows::{
                 TH32CS_SNAPPROCESS,
             },
             Registry::{
-                RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+                RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
                 REG_VALUE_TYPE,
             },
             RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
@@ -33,9 +34,8 @@ use windows::{
             Threading::{
                 CreateProcessAsUserW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
                 QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-                CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, NORMAL_PRIORITY_CLASS,
-                PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-                STARTUPINFOW,
+                CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+                PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
             },
         },
         UI::{
@@ -74,7 +74,116 @@ fn normalize_win_path(p: &Path) -> String {
     let s = raw.to_string_lossy().replace('/', "\\");
     s.strip_prefix(r"\\?\")
         .unwrap_or(&s)
+        .trim_end_matches('\\')
         .to_ascii_lowercase()
+}
+
+/// Kiểm tra đường dẫn binary có nằm trong thư mục được bảo vệ chỉ cho phép Administrator ghi (`Program Files` / `Program Files (x86)`).
+/// Ngăn tuyệt đối lỗ hổng leo thang đặc quyền `SYSTEM` qua việc user thường tráo đổi `minviewer.exe` ở `%LOCALAPPDATA%` hay Portable.
+pub fn is_admin_protected_install_path(exe_path: &Path) -> bool {
+    let norm = normalize_win_path(exe_path);
+    let mut protected_roots: Vec<String> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(val) = std::env::var(var) {
+            let p = normalize_win_path(Path::new(&val));
+            if !p.is_empty() && !protected_roots.contains(&p) {
+                protected_roots.push(p);
+            }
+        }
+    }
+    if protected_roots.is_empty() {
+        protected_roots.push(r"c:\program files".into());
+        protected_roots.push(r"c:\program files (x86)".into());
+    }
+    protected_roots
+        .iter()
+        .any(|root| norm.starts_with(&format!("{root}\\")))
+}
+
+/// Bật chính sách Windows `SoftwareSASGeneration = 1` (Services) nếu chưa bật để `SendSAS(FALSE)` (Ctrl+Alt+Del) hoạt động thực tế
+fn ensure_software_sas_policy_enabled() {
+    unsafe {
+        let subkey = to_wide_nul(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+        let val_name = to_wide_nul("SoftwareSASGeneration");
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let mut cur_val: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let mut ty = REG_VALUE_TYPE(0);
+        let has_val = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut cur_val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+
+        // Giá trị 1 (Services) hoặc 3 (Services + Ease of Access) đều cho phép SendSAS từ SYSTEM
+        if !has_val || (cur_val != 1 && cur_val != 3) {
+            let new_val: u32 = if cur_val == 2 { 3 } else { 1 };
+            let _ = RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                Some(0),
+                REG_DWORD,
+                Some(&new_val.to_le_bytes()),
+            );
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"')
+    {
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    } else {
+        arg.to_string()
+    }
 }
 
 fn parse_service_binary_exe_path(raw_cmd: &str) -> PathBuf {
@@ -181,7 +290,11 @@ pub fn shell_execute_runas(extra_args: &[&str], wait_completion: bool) -> Result
         .map_err(|e| format!("Không xác định được đường dẫn thực thi: {e}"))?;
     let verb = to_wide_nul("runas");
     let file = to_wide_nul(&exe_path.to_string_lossy());
-    let joined_args = extra_args.join(" ");
+    let joined_args = extra_args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
     let params = to_wide_nul(&joined_args);
 
     unsafe {
@@ -308,6 +421,16 @@ pub fn install_only() -> Result<(), String> {
 fn install_service_internal(start_after_install: bool) -> Result<(), String> {
     let exe_path: PathBuf =
         std::env::current_exe().map_err(|e| format!("Lỗi đọc đường dẫn exe: {e}"))?;
+
+    // Bắt buộc tệp thực thi nằm trong thư mục được bảo vệ bởi Admin (Program Files) chống LPE lên SYSTEM
+    if !is_admin_protected_install_path(&exe_path) {
+        return Err(format!(
+            "Vì lý do bảo mật chống leo thang đặc quyền SYSTEM, Dịch vụ UAC MinViewerService chỉ được phép cài đặt khi MinViewer nằm trong thư mục Program Files (All Users). Đường dẫn hiện tại không hợp lệ: {}",
+            exe_path.display()
+        ));
+    }
+
+    ensure_software_sas_policy_enabled();
 
     let manager_access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let scm = ServiceManager::local_computer(None::<&str>, manager_access)
@@ -439,6 +562,34 @@ pub fn start_service_if_installed() -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+/// Dừng `MinViewerService` không cần kiểm tra `current_exe` (dùng trong trình cài đặt/nâng cấp để cập nhật tệp tại chỗ mà không xóa dịch vụ).
+pub fn stop_service_for_upgrade() -> Result<(), String> {
+    let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| format!("Lỗi kết nối SCM: {e}"))?;
+    let svc = match scm.open_service(
+        SERVICE_NAME,
+        ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    if let Ok(status) = svc.query_status() {
+        if status.current_state != ServiceState::Stopped {
+            let _ = svc.stop();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(cur) = svc.query_status() {
+                    if cur.current_state == ServiceState::Stopped {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Dừng sạch `MinViewerService` và `--elevated-agent` khi đóng cửa sổ ứng dụng cuối cùng
@@ -688,6 +839,22 @@ fn minviewer_service_main(_arguments: Vec<OsString>) {
 
     let self_pid = std::process::id();
     let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("minviewer.exe"));
+    if !is_admin_protected_install_path(&self_exe) {
+        warn!(
+            exe = %self_exe.display(),
+            "Từ chối chạy MinViewerService từ thư mục không được bảo vệ bởi Administrator"
+        );
+        let _ = status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Stopped,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(5),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        });
+        return;
+    }
     let self_exe_norm = normalize_win_path(&self_exe);
     let self_exe_name = self_exe
         .file_name()
@@ -700,6 +867,7 @@ fn minviewer_service_main(_arguments: Vec<OsString>) {
     let mut child_proc_handle: Option<HANDLE> = None;
     let mut child_agent_pid: Option<u32> = None;
     let mut missing_gui_since: Option<Instant> = None;
+    let mut last_agent_spawn: Option<Instant> = None;
     let mut first_tick = true;
 
     loop {
@@ -754,7 +922,16 @@ fn minviewer_service_main(_arguments: Vec<OsString>) {
         };
 
         if console_sid != active_session_id || child_exited {
+            let in_crash_backoff = child_exited
+                && console_sid == active_session_id
+                && last_agent_spawn
+                    .map(|t| t.elapsed() < Duration::from_secs(2))
+                    .unwrap_or(false);
+            if in_crash_backoff {
+                continue;
+            }
             terminate_agent_child(&mut child_proc_handle, &mut child_agent_pid);
+            last_agent_spawn = Some(Instant::now());
             match spawn_elevated_agent_in_console_session(console_sid) {
                 Ok((h, pid)) => {
                     active_session_id = console_sid;
@@ -843,7 +1020,7 @@ fn spawn_elevated_agent_in_console_session(session_id: u32) -> Result<(HANDLE, u
             None,
             None,
             false,
-            NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW,
             None,
             PCWSTR::null(),
             &si,
@@ -851,7 +1028,6 @@ fn spawn_elevated_agent_in_console_session(session_id: u32) -> Result<(HANDLE, u
         );
 
         let _ = CloseHandle(primary_token);
-        let _ = SecurityIdentification;
 
         create_res.map_err(|e| format!("CreateProcessAsUserW failed: {e}"))?;
         let _ = CloseHandle(pi.hThread);
@@ -942,5 +1118,18 @@ mod tests {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }
+    }
+
+    #[test]
+    fn admin_protected_service_path_blocks_user_writable_locations() {
+        assert!(is_admin_protected_install_path(Path::new(
+            r"C:\Program Files\MinViewer\minviewer.exe"
+        )));
+        assert!(!is_admin_protected_install_path(Path::new(
+            r"C:\Users\Alice\AppData\Local\Programs\MinViewer\minviewer.exe"
+        )));
+        assert!(!is_admin_protected_install_path(Path::new(
+            r"C:\Temp\MinViewer_Portable.exe"
+        )));
     }
 }

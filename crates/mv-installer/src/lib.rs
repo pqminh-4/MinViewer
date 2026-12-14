@@ -1,9 +1,11 @@
 pub mod elevated_worker;
 pub mod system_ops;
-pub mod webview_guard;
 pub mod window_shell;
 
-include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
+pub mod slint_ui {
+    slint::include_modules!();
+}
+
 include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
 
 use flate2::read::ZlibDecoder;
@@ -121,11 +123,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_ui_html_is_present() {
-        let asset = get_ui_asset("/");
-        assert!(asset.is_some());
-        let (mime, bytes) = asset.unwrap();
-        assert!(mime.starts_with("text/html"));
-        assert!(!bytes.is_empty());
+    fn slint_installer_components_are_compiled() {
+        // Đảm bảo module Slint thuần Rust (SetupWindow & UninstallWindow) được biên dịch tĩnh thành công
+        assert_eq!(APP_PRODUCT_NAME, "MinViewer");
     }
 }

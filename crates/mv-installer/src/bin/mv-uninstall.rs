@@ -36,8 +36,12 @@ fn relaunch_from_temp_if_needed(args: &[String]) -> Option<PathBuf> {
     let temp_root = std::env::temp_dir();
     let in_temp = is_path_inside_temp(cur_dir);
 
-    if !in_temp && cur_dir.join("minviewer.exe").exists() {
-        let temp_runner = temp_root.join(format!("MinViewer-Maint-{}.exe", std::process::id()));
+    if !in_temp {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let temp_runner = temp_root.join(format!("MinViewer-Maint-{}-{ts}.exe", std::process::id()));
         if fs::copy(&cur_exe, &temp_runner).is_ok() {
             let mut cmd = Command::new(&temp_runner);
             cmd.arg("--uninstall-origin")
@@ -71,7 +75,7 @@ fn main() {
     // 1. Tiến trình con nâng quyền Administrator chạy ngầm
     if let Some(pos) = args.iter().position(|a| a == "--elevated-worker") {
         if let Some(spec_path) = args.get(pos + 1) {
-            match run_elevated_worker_from_file(&PathBuf::from(spec_path)) {
+            match run_elevated_worker_from_file(&PathBuf::from(spec_path), None) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("Elevated uninstall worker error: {e}");
@@ -91,12 +95,20 @@ fn main() {
                 .0
                 .map(PathBuf::from)
         });
-        if let Some(dir) = resolved_dir.as_deref().filter(|d| Path::new(d).exists()) {
+        let exit_code = if let Some(dir) = resolved_dir.as_deref().filter(|d| Path::new(d).exists()) {
             let wipe_data = args.iter().any(|a| a == "--purge-data");
-            let _ = execute_uninstall_workflow(dir, wipe_data, None);
-        }
+            match execute_uninstall_workflow(dir, wipe_data, None) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Silent uninstall failed: {e}");
+                    1
+                }
+            }
+        } else {
+            0
+        };
         schedule_self_cleanup_if_in_temp();
-        std::process::exit(0);
+        std::process::exit(exit_code);
     }
 
     // 3. Giao diện Quản lý, Sửa chữa & Gỡ cài đặt Hiện đại Không viền

@@ -12,10 +12,22 @@ use curve25519_dalek::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{compiler_fence, Ordering};
+
+#[inline]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Khóa dẫn xuất tất định từ (Partner ID + Mật khẩu) cho khe tra cứu BEP-44 trên Mainline DHT
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DhtSlotKeys {
     /// Seed 32-byte dùng để khởi tạo `mainline::SigningKey::from_bytes(&signing_seed)`
     pub signing_seed: [u8; 32],
@@ -23,12 +35,30 @@ pub struct DhtSlotKeys {
     pub cipher_key: [u8; 32],
 }
 
+impl fmt::Debug for DhtSlotKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DhtSlotKeys")
+            .field("signing_seed", &"[REDACTED]")
+            .field("cipher_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Bộ khóa mật mã đã dẫn xuất qua Argon2id cho một mật khẩu hợp lệ của Host.
 /// Giúp lưu trữ an toàn qua DPAPI (không cần giữ mật khẩu văn bản thuần) và bắt tay SPAKE2 tức thì (< 0.1ms).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedPasswordMaterial {
     pub dht_slot: DhtSlotKeys,
     pub spake_scalar_bytes: [u8; 32],
+}
+
+impl fmt::Debug for DerivedPasswordMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DerivedPasswordMaterial")
+            .field("dht_slot", &self.dht_slot)
+            .field("spake_scalar_bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Dữ liệu địa chỉ thực tế của máy Host được mã hóa AEAD trước khi xuất bản lên Mainline DHT.
@@ -67,13 +97,16 @@ pub fn derive_dht_slot(
     let salt_full =
         blake3::derive_key("MinViewer-DHT-Slot-Salt-v1", normalized_partner_id.as_bytes());
     let mut master_seed = [0u8; 32];
-    let ikm = format!("{normalized_partner_id}:{normalized_password}");
-    fast_argon2()?
-        .hash_password_into(ikm.as_bytes(), &salt_full[..16], &mut master_seed)
-        .map_err(|e| ProtocolError::Crypto(format!("Argon2id hash error: {e}")))?;
+    let mut ikm = format!("{normalized_partner_id}:{normalized_password}").into_bytes();
+    let hash_res = fast_argon2()?
+        .hash_password_into(&ikm, &salt_full[..16], &mut master_seed)
+        .map_err(|e| ProtocolError::Crypto(format!("Argon2id hash error: {e}")));
+    zeroize_bytes(&mut ikm);
+    hash_res?;
 
     let signing_seed = blake3::derive_key("MinViewer-DHT-Ed25519-Seed-v1", &master_seed);
     let cipher_key = blake3::derive_key("MinViewer-DHT-ChaCha20-Key-v1", &master_seed);
+    zeroize_bytes(&mut master_seed);
     Ok(DhtSlotKeys {
         signing_seed,
         cipher_key,
@@ -178,7 +211,10 @@ fn derive_password_scalar(
     hasher.update(b"MinViewer-SPAKE2-Scalar-Expand-v1");
     hasher.update(seed32);
     wide.copy_from_slice(&hasher.finalize());
-    Ok(Scalar::from_bytes_mod_order_wide(&wide))
+    let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+    zeroize_bytes(&mut seed32);
+    zeroize_bytes(&mut wide);
+    Ok(scalar)
 }
 
 /// Sinh khe SPAKE2 giả ngẫu nhiên phân bố đều trên nhóm Ristretto255 (không thể phân biệt với khe thật)
@@ -238,6 +274,7 @@ impl Spake2Handshake {
         let mut rng_wide = [0u8; 64];
         rand::rng().fill_bytes(&mut rng_wide);
         let secret_scalar = Scalar::from_bytes_mod_order_wide(&rng_wide);
+        zeroize_bytes(&mut rng_wide);
 
         let blind_point = match role {
             SpakeRole::Viewer => pake_point_m(),
@@ -298,11 +335,12 @@ impl Spake2Handshake {
         transcript.update(msg_b);
         transcript.update(&shared_point);
         transcript.update(self.pw_scalar.as_bytes());
-        let master_secret = *transcript.finalize().as_bytes();
+        let mut master_secret = *transcript.finalize().as_bytes();
 
         let host_mac = blake3::derive_key("MinViewer-Host-Confirm-MAC-v1", &master_secret);
         let viewer_mac = blake3::derive_key("MinViewer-Viewer-Confirm-MAC-v1", &master_secret);
         let fingerprint = compute_session_fingerprint(&master_secret);
+        zeroize_bytes(&mut master_secret);
 
         Ok((host_mac, viewer_mac, fingerprint))
     }

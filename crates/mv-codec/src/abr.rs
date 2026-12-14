@@ -8,11 +8,12 @@ pub struct StreamTuning {
     pub jpeg_quality: u8,
 }
 
-/// Bộ điều khiển băng thông và tốc độ khung hình thích ứng (Adaptive Bitrate Controller)
+/// Bộ điều khiển băng thông và tốc độ khung hình thích ứng (Adaptive Bitrate Controller) có trễ chống dao động (hysteresis)
 pub struct AdaptiveBitrateController {
     preset: QualityPreset,
     user_fps_cap: Option<u8>,
     smoothed_rtt_ms: f32,
+    tier: u8,
     tuning: StreamTuning,
 }
 
@@ -22,6 +23,7 @@ impl AdaptiveBitrateController {
             preset,
             user_fps_cap: None,
             smoothed_rtt_ms: 20.0,
+            tier: 0,
             tuning: StreamTuning {
                 target_fps: 60,
                 bitrate_bps: 4_000_000,
@@ -34,12 +36,14 @@ impl AdaptiveBitrateController {
 
     pub fn set_preset(&mut self, preset: QualityPreset) {
         self.preset = preset;
+        self.tier = 0;
         self.recompute();
     }
 
     pub fn set_quality(&mut self, preset: QualityPreset, target_fps: u8) {
         self.preset = preset;
         self.user_fps_cap = Some(target_fps.clamp(10, 60));
+        self.tier = 0;
         self.recompute();
     }
 
@@ -56,9 +60,15 @@ impl AdaptiveBitrateController {
 
     fn recompute(&mut self) {
         let rtt = self.smoothed_rtt_ms;
+        // Hysteresis ±10ms tránh dao động liên tục làm khởi tạo lại bộ mã hóa OpenH264 khi RTT mấp mé ngưỡng
         let mut next = match self.preset {
             QualityPreset::Speed => {
-                if rtt > 150.0 {
+                self.tier = match self.tier {
+                    0 if rtt > 155.0 => 1,
+                    1 if rtt < 135.0 => 0,
+                    t => t,
+                };
+                if self.tier >= 1 {
                     StreamTuning {
                         target_fps: 24,
                         bitrate_bps: 1_000_000,
@@ -73,28 +83,40 @@ impl AdaptiveBitrateController {
                 }
             }
             QualityPreset::Balanced => {
-                if rtt > 160.0 {
-                    StreamTuning {
+                self.tier = match self.tier {
+                    0 if rtt > 165.0 => 2,
+                    0 if rtt > 70.0 => 1,
+                    1 if rtt > 165.0 => 2,
+                    1 if rtt < 55.0 => 0,
+                    2 if rtt < 55.0 => 0,
+                    2 if rtt < 145.0 => 1,
+                    t => t,
+                };
+                match self.tier {
+                    2 => StreamTuning {
                         target_fps: 30,
                         bitrate_bps: 1_800_000,
                         jpeg_quality: 68,
-                    }
-                } else if rtt > 65.0 {
-                    StreamTuning {
+                    },
+                    1 => StreamTuning {
                         target_fps: 45,
                         bitrate_bps: 3_500_000,
                         jpeg_quality: 78,
-                    }
-                } else {
-                    StreamTuning {
+                    },
+                    _ => StreamTuning {
                         target_fps: 60,
                         bitrate_bps: 5_500_000,
                         jpeg_quality: 84,
-                    }
+                    },
                 }
             }
             QualityPreset::UltraSharp => {
-                if rtt > 140.0 {
+                self.tier = match self.tier {
+                    0 if rtt > 145.0 => 1,
+                    1 if rtt < 125.0 => 0,
+                    t => t,
+                };
+                if self.tier >= 1 {
                     StreamTuning {
                         target_fps: 30,
                         bitrate_bps: 4_500_000,

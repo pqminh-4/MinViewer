@@ -88,7 +88,7 @@ pub fn encode_ima_adpcm_stereo_with_state(
     interleaved_lr_pcm: &[i16],
     state: &mut StereoAdpcmState,
 ) -> Vec<u8> {
-    let frames = interleaved_lr_pcm.len() / 2;
+    let frames = (interleaved_lr_pcm.len() / 2).min(u16::MAX as usize);
     if frames == 0 {
         return Vec::new();
     }
@@ -144,7 +144,10 @@ pub fn decode_ima_adpcm_stereo(encoded: &[u8]) -> Vec<i16> {
         return Vec::new();
     }
 
-    let mut out = Vec::with_capacity(frames * 2);
+    // Chặn cấp phát bộ nhớ phồng to từ trường `frames` giả mạo lớn hơn dữ liệu thực có trong gói
+    let max_possible_frames = 1usize.saturating_add(encoded.len().saturating_sub(8));
+    let actual_frames = frames.min(max_possible_frames);
+    let mut out = Vec::with_capacity(actual_frames * 2);
     out.push(l0);
     out.push(r0);
 
@@ -157,7 +160,7 @@ pub fn decode_ima_adpcm_stereo(encoded: &[u8]) -> Vec<i16> {
         step_index: step_r,
     };
 
-    for &byte in encoded[8..].iter().take(frames.saturating_sub(1)) {
+    for &byte in encoded[8..].iter().take(actual_frames.saturating_sub(1)) {
         let nl = byte & 0x0F;
         let nr = (byte >> 4) & 0x0F;
         out.push(left.decode_nibble(nl));

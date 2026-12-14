@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $false)]
     [string]$ReleaseDir = "",
     [Parameter(Mandatory = $false)]
@@ -11,8 +11,12 @@ if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
     $ReleaseDir = Join-Path $Root "release"
 }
 
-$PkgJson = Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
-$Ver = $PkgJson.version
+$CargoRaw = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+if ($CargoRaw -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+    $Ver = $Matches[1]
+} else {
+    throw "Cannot parse [workspace.package] version in Cargo.toml"
+}
 
 $SetupExe = Join-Path $ReleaseDir "MinViewer_${Ver}_x64-setup.exe"
 $PortableExe = Join-Path $ReleaseDir "MinViewer_${Ver}_x64_Portable.exe"
@@ -34,11 +38,11 @@ function Add-Fail([string]$msg) {
 }
 
 Write-Host "`n==================================================================" -ForegroundColor Cyan
-Write-Host " MinViewer v$Ver - Smart App Control & Release Security Verifier" -ForegroundColor Cyan
+Write-Host " MinViewer v$Ver - Smart App Control & Pure Rust Security Verifier" -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 
 # 1. Machine Smart App Control (SAC) Diagnostic
-Write-Host "`n[1/6] Local Windows 11 Smart App Control (SAC) State & CodeIntegrity Logs" -ForegroundColor White
+Write-Host "`n[1/7] Local Windows 11 Smart App Control (SAC) State & CodeIntegrity Logs" -ForegroundColor White
 $ciPolicyKey = "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy"
 if (Test-Path $ciPolicyKey) {
     $props = Get-ItemProperty -Path $ciPolicyKey -ErrorAction SilentlyContinue
@@ -69,7 +73,7 @@ try {
 }
 
 # 2. Check artifact presence & OSS LICENSE
-Write-Host "`n[2/6] Release Artifacts & SignPath OSS Prerequisites" -ForegroundColor White
+Write-Host "`n[2/7] Release Artifacts & SignPath OSS Prerequisites" -ForegroundColor White
 $LicenseFile = Join-Path $Root "LICENSE"
 if (Test-Path $LicenseFile) {
     Add-Pass "Root MIT LICENSE file is present (required for SignPath Foundation OSS approval)."
@@ -82,7 +86,7 @@ foreach ($reqFile in @($SetupExe, $PortableExe)) {
         $mb = [math]::Round((Get-Item $reqFile).Length / 1MB, 2)
         Add-Pass "Found $(Split-Path -Leaf $reqFile) ($mb MB)"
     } else {
-        Add-Fail "Missing release artifact: $reqFile (run 'pnpm run build:installer' first)"
+        Add-Fail "Missing release artifact: $reqFile (run 'powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1' first)"
     }
 }
 
@@ -92,7 +96,7 @@ if ($Failures.Count -gt 0 -and (!(Test-Path $SetupExe) -or !(Test-Path $Portable
 }
 
 # 3. PE VS_VERSION_INFO Metadata Check
-Write-Host "`n[3/6] PE VS_VERSION_INFO Metadata & SignPath ProductName Validation" -ForegroundColor White
+Write-Host "`n[3/7] PE VS_VERSION_INFO Metadata & SignPath ProductName Validation" -ForegroundColor White
 $PeTargets = @($SetupExe, $PortableExe)
 if (Test-Path $InnerUninstExe) { $PeTargets += $InnerUninstExe }
 
@@ -111,13 +115,15 @@ foreach ($pe in $PeTargets) {
         Add-Fail "${leaf}: Missing PE VERSIONINFO fields: $($missingFields -join ', ')"
     } elseif ($vi.ProductName -ne "MinViewer") {
         Add-Fail "${leaf}: ProductName is '$($vi.ProductName)', expected 'MinViewer' (must match .signpath/*.xml)"
+    } elseif ($vi.ProductVersion.Trim() -ne $Ver -and !$vi.FileVersion.Trim().StartsWith("$Ver.")) {
+        Add-Fail "${leaf}: PE version mismatch! ProductVersion='$($vi.ProductVersion)', FileVersion='$($vi.FileVersion)', expected '$Ver'."
     } else {
-        Add-Pass "${leaf}: ProductName='$($vi.ProductName)', Company='$($vi.CompanyName)', FileVersion='$($vi.FileVersion)'"
+        Add-Pass "${leaf}: ProductName='$($vi.ProductName)', Company='$($vi.CompanyName)', FileVersion='$($vi.FileVersion)', ProductVersion='$($vi.ProductVersion)'"
     }
 }
 
 # 4. Windows 10/11 Application Manifest Compatibility GUID Check
-Write-Host "`n[4/6] Embedded RT_MANIFEST (Windows 10/11 Compatibility GUID & UAC ExecutionLevel)" -ForegroundColor White
+Write-Host "`n[4/7] Embedded RT_MANIFEST (Windows 10/11 Compatibility GUID & UAC ExecutionLevel)" -ForegroundColor White
 $Win11Guid = "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"
 foreach ($pe in $PeTargets) {
     $leaf = Split-Path -Leaf $pe
@@ -132,9 +138,22 @@ foreach ($pe in $PeTargets) {
     }
 }
 
-# 5. Heuristic Cleanliness Check (No hidden cmd /c ping self-deletion patterns)
-Write-Host "`n[5/6] Defender / Microsoft ISG Heuristic Cleanliness Check" -ForegroundColor White
-$SuspiciousHits = Get-ChildItem -Recurse -Filter "*.rs" (Join-Path $Root "crates"), (Join-Path $Root "src-tauri") |
+# 5. Zero-WebView Verification
+Write-Host "`n[5/7] Zero-WebView Pure Rust Native Binary Verification" -ForegroundColor White
+foreach ($pe in $PeTargets) {
+    $leaf = Split-Path -Leaf $pe
+    $rawAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($pe))
+    $hasWebView = $rawAscii.IndexOf("WebView2Loader", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    if ($hasWebView) {
+        Add-Fail "${leaf}: Unexpected reference to WebView2Loader found in binary!"
+    } else {
+        Add-Pass "${leaf}: 100% Pure Rust native binary (zero WebView2Loader references)."
+    }
+}
+
+# 6. Heuristic Cleanliness Check (No hidden cmd /c ping self-deletion patterns)
+Write-Host "`n[6/7] Defender / Microsoft ISG Heuristic Cleanliness Check" -ForegroundColor White
+$SuspiciousHits = Get-ChildItem -Recurse -Filter "*.rs" (Join-Path $Root "crates") |
     Select-String -Pattern "ping 127\.0\.0\.1" -ErrorAction SilentlyContinue
 if ($SuspiciousHits) {
     Add-Fail "Found suspicious 'ping 127.0.0.1' shell self-delete heuristic in Rust source!"
@@ -142,8 +161,8 @@ if ($SuspiciousHits) {
     Add-Pass "Zero 'cmd /c ping 127.0.0.1 & del' self-deletion heuristics in Rust codebase."
 }
 
-# 6. Authenticode Signature (Outer + Inner) & latest.json BLAKE3/Ed25519 Alignment
-Write-Host "`n[6/6] Authenticode Signatures (Outer + Inner) & Auto-Update Manifest Alignment" -ForegroundColor White
+# 7. Authenticode Signature (Outer + Inner) & latest.json BLAKE3/Ed25519 Alignment
+Write-Host "`n[7/7] Authenticode Signatures (Outer + Inner) & Auto-Update Manifest Alignment" -ForegroundColor White
 $AuthTargets = @(
     @{ Label = "Outer Setup"; Path = $SetupExe },
     @{ Label = "Outer Portable"; Path = $PortableExe }
@@ -157,18 +176,29 @@ foreach ($item in $AuthTargets) {
     $sig = Get-AuthenticodeSignature -FilePath $p
     if ($sig.Status -eq "Valid") {
         $oid = $sig.SignerCertificate.PublicKey.Oid.Value
-        $keyBits = $sig.SignerCertificate.PublicKey.Key.KeySize
         $hasTs = ($null -ne $sig.TimeStamperCertificate)
         if ($oid -ne "1.2.840.113549.1.1.1") {
             Add-Fail "${lbl}: Signed with non-RSA key ($oid). Smart App Control requires RSA!"
-        } elseif (!$hasTs) {
-            if ($StrictAuthenticode.IsPresent) {
-                Add-Fail "${lbl}: Valid signature is missing RFC 3161 Timestamp!"
-            } else {
-                Add-Warn "${lbl}: Valid signature is missing RFC 3161 Timestamp."
-            }
         } else {
-            Add-Pass "${lbl}: Valid RSA-$keyBits Authenticode signature + RFC 3161 Timestamp ($($sig.SignerCertificate.Subject))"
+            $keyBits = "unknown"
+            try {
+                $rsaKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($sig.SignerCertificate)
+                if ($null -ne $rsaKey) {
+                    $keyBits = $rsaKey.KeySize
+                    $rsaKey.Dispose()
+                }
+            } catch {
+                try { $keyBits = $sig.SignerCertificate.PublicKey.Key.KeySize } catch {}
+            }
+            if (!$hasTs) {
+                if ($StrictAuthenticode.IsPresent) {
+                    Add-Fail "${lbl}: Valid signature is missing RFC 3161 Timestamp!"
+                } else {
+                    Add-Warn "${lbl}: Valid signature is missing RFC 3161 Timestamp."
+                }
+            } else {
+                Add-Pass "${lbl}: Valid RSA-$keyBits Authenticode signature + RFC 3161 Timestamp ($($sig.SignerCertificate.Subject))"
+            }
         }
     } else {
         $msg = "${lbl} ($(Split-Path -Leaf $p)): Authenticode Status = $($sig.Status). Configure SignPath on GitHub Actions (see docs/SMART_APP_CONTROL_SIGNING_GUIDE.md) to satisfy Smart App Control on external PCs."
@@ -190,14 +220,7 @@ if (Test-Path $ManifestJson) {
             Add-Fail "latest.json verification failed (was Authenticode signing run AFTER mv-sign-release?):`n$verOut"
         }
     } else {
-        $mf = Get-Content $ManifestJson -Raw | ConvertFrom-Json
-        $sLen = (Get-Item $SetupExe).Length
-        $pLen = (Get-Item $PortableExe).Length
-        if ($mf.platforms.'windows-x86_64-setup'.size_bytes -eq $sLen -and $mf.platforms.'windows-x86_64-portable'.size_bytes -eq $pLen) {
-            Add-Pass "latest.json byte sizes match final Setup ($sLen B) and Portable ($pLen B) binaries."
-        } else {
-            Add-Fail "latest.json size mismatch against release binaries!"
-        }
+        Add-Fail "release/latest.json exists, but target/release/mv-sign-release.exe is missing — cannot verify Ed25519 + BLAKE3 signatures! Run 'cargo build --release -p mv-updater --bin mv-sign-release' first."
     }
 } else {
     Add-Warn "release/latest.json not found (skipping Ed25519 manifest alignment check)."

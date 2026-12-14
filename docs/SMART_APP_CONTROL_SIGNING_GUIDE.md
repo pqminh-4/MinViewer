@@ -1,6 +1,6 @@
 # Hướng dẫn Xử lý Smart App Control & Ký số Windows Authenticode cho MinViewer
 
-Tài liệu này hướng dẫn từng bước kích hoạt chữ ký số **Windows Authenticode (RSA + RFC 3161 Timestamp)** miễn phí qua **SignPath Foundation** trên GitHub Actions, nộp mẫu xác lập uy tín đám mây **Microsoft Intelligent Security Graph (ISG / WDSI)** và kiểm định bảo mật trước mỗi bản phát hành.
+Tài liệu này hướng dẫn từng bước kích hoạt chữ ký số **Windows Authenticode (RSA + RFC 3161 Timestamp)** miễn phí qua **SignPath Foundation** trên GitHub Actions, nộp mẫu xác lập uy tín đám mây **Microsoft Intelligent Security Graph (ISG / WDSI)** và kiểm định bảo mật 7 bước trước mỗi bản phát hành.
 
 ---
 
@@ -20,7 +20,7 @@ Khác với **SmartScreen** (cho phép bấm *More info → Run anyway* hoặc c
 ### Bước 2.1 — Kiểm tra điều kiện trước khi nộp đơn
 Đảm bảo kho `https://github.com/pqminh-4/MinViewer` ở chế độ **Public** và đã push các thay đổi mới nhất gồm:
 - Tệp `LICENSE` (MIT) ở thư mục gốc.
-- Workflow `.github/workflows/release.yml` biên dịch trực tiếp từ mã nguồn trên `windows-latest`.
+- Workflow `.github/workflows/release.yml` biên dịch trực tiếp từ mã nguồn Pure Rust + Slint trên `windows-latest`.
 - Không commit sẵn bất kỳ tệp `.exe` đóng gói kín nào vào Git.
 
 ### Bước 2.2 — Nộp đơn đăng ký dự án Open Source
@@ -30,8 +30,8 @@ Khác với **SmartScreen** (cho phép bấm *More info → Run anyway* hoặc c
    - **Repository URL**: `https://github.com/pqminh-4/MinViewer`
    - **Homepage URL**: `https://github.com/pqminh-4/MinViewer`
    - **Download URL**: `https://github.com/pqminh-4/MinViewer/releases`
-   - **Tagline**: `Open-source serverless P2P remote desktop tool for Windows built with Rust and Tauri v2.`
-   - **Description**: `MinViewer is an open-source peer-to-peer remote desktop application for Windows designed for secure remote support without central servers. It provides end-to-end encrypted screen sharing, input control, file transfer, clipboard sync, audio streaming, and a Windows service for UAC interaction.`
+   - **Tagline**: `Open-source serverless P2P remote desktop tool for Windows built with 100% Pure Rust and Slint (Zero WebView).`
+   - **Description**: `MinViewer is an open-source peer-to-peer remote desktop application for Windows designed for secure remote support without central servers. Built in 100% Pure Rust with Slint native GUI (zero WebView2 dependency), it provides end-to-end encrypted screen sharing, input control, file transfer, clipboard sync, audio streaming, and a Windows service for UAC interaction.`
    - **Build System**: `GitHub Actions`
 3. Xác nhận 2 ô điều khoản (Code of Conduct & xử lý dữ liệu cá nhân) và bấm gửi (biểu mẫu có tích hợp Google reCAPTCHA Enterprise nên cần thao tác trực tiếp trên trình duyệt). Thời gian xét duyệt thường từ **3–7 ngày làm việc**.
 
@@ -54,14 +54,14 @@ Vào **GitHub Repository → Settings → Secrets and variables → Actions**:
    - `SIGNPATH_ORGANIZATION_ID`: `<GUID Organization ID trên SignPath>`
    - `SIGNPATH_PROJECT_SLUG`: `minviewer`
    - `SIGNPATH_SIGNING_POLICY_SLUG`:
-     - Đặt là `test-signing` ở lần chạy kiểm thử đầu tiên (theo quy trình kích hoạt của SignPath).
+     - Đặt là `test-signing` ở lần chạy kiểm thử đầu tiên (theo quy trình kích hoạt của SignPath — workflow tự động tắt `-StrictAuthenticode` cho `test-signing`).
      - Sau khi SignPath cấp chứng chỉ Production OV chính thức, đổi thành `release-signing`.
 
 Từ thời điểm này, mỗi khi bạn chạy:
 ```powershell
-pnpm run release:publish 0.2.2
+powershell -ExecutionPolicy Bypass -File scripts/publish-release.ps1 0.5.0
 ```
-GitHub Actions sẽ tự động build sạch, gửi ký **Lượt 1** (`minviewer.exe` + `mv-uninstall.exe`), nén Zlib đóng gói `Setup.exe`, gửi ký **Lượt 2** (`MinViewer_0.2.2_x64-setup.exe`), sau đó mới băm `BLAKE3 + Ed25519` vào `latest.json`, kiểm định 6 bước bằng `-StrictAuthenticode` và xuất bản lên GitHub Releases!
+GitHub Actions sẽ tự động build sạch Pure Rust, chạy `cargo test --workspace`, đối chiếu khóa Ed25519, gửi ký **Lượt 1** (`minviewer.exe` + `mv-uninstall.exe`), nén Zlib đóng gói `Setup.exe`, gửi ký **Lượt 2** (`MinViewer_0.5.0_x64-setup.exe`), sau đó mới băm `BLAKE3 + Ed25519 v2` vào `latest.json`, kiểm định 7 bước bằng `-StrictAuthenticode` và xuất bản lên GitHub Releases!
 
 ---
 
@@ -78,7 +78,7 @@ Ngay cả **trong thời gian chờ SignPath duyệt hồ sơ** (hoặc ngay sau
 5. Chọn **Incorrectly detected as malware/malicious** và dán nội dung giải trình kỹ thuật (Tiếng Anh) sau vào ô *Additional Information*:
 
 ```text
-MinViewer is an open-source (MIT License) P2P remote desktop support tool for Windows built with Rust and Tauri v2.
+MinViewer is an open-source (MIT License) P2P remote desktop support tool for Windows built in 100% Pure Rust with Slint native GUI (zero WebView2 dependency).
 Public source code & automated GitHub Actions build pipeline: https://github.com/pqminh-4/MinViewer
 Both the self-extracting installer (MinViewer_x64-setup.exe) and standalone binary (MinViewer_x64_Portable.exe) include complete PE VERSIONINFO metadata, Windows 11 compatibility manifests, and clean native Win32 APIs. Please review and establish positive ISG reputation so Windows 11 Smart App Control / SmartScreen users are not falsely blocked.
 ```
@@ -94,22 +94,22 @@ Nếu sau này bạn mua thêm chứng chỉ thương mại hỗ trợ Việt Na
 ```powershell
 # Cách 1: Ký qua Thumbprint chứng chỉ trong Windows Cert Store (Certum SimplySign / USB Token)
 $env:MV_SIGN_CERT_SHA1 = "YOUR_40_HEX_CERT_THUMBPRINT"
-pnpm run build:installer
-pnpm run verify:security -- -StrictAuthenticode
+powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
+powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1 -StrictAuthenticode
 
 # Cách 2: Ký qua tệp chứng chỉ .pfx
 $env:MV_SIGN_PFX_PATH = "D:\Certs\minviewer-codesign.pfx"
 $env:MV_SIGN_PFX_PASSWORD = "your-password"
-pnpm run build:installer
-pnpm run verify:security -- -StrictAuthenticode
+powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
+powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1 -StrictAuthenticode
 ```
 
 ---
 
 ## 5. Lệnh Kiểm tra & Chẩn đoán Nhanh
 
-Chạy công cụ kiểm định 6 bước bất cứ lúc nào tại thư mục dự án (hoặc trên máy test):
+Chạy công cụ kiểm định 7 bước bất cứ lúc nào tại thư mục dự án (hoặc trên máy test):
 ```powershell
-pnpm run verify:security
+powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1
 ```
-Công cụ sẽ tự động kiểm tra trạng thái Smart App Control của máy hiện tại, đọc nhật ký chặn `CodeIntegrity` (Event ID `3076`/`3077`), kiểm tra đầy đủ `VERSIONINFO`, GUID tương thích Windows 11, chữ ký RSA Authenticode ở cả 2 lớp nhị phân và đối chiếu chữ ký `Ed25519 + BLAKE3` của `release/latest.json`.
+Công cụ sẽ tự động kiểm tra trạng thái Smart App Control của máy hiện tại, đọc nhật ký chặn `CodeIntegrity` (Event ID `3076`/`3077`), kiểm tra đầy đủ `VERSIONINFO` khớp phiên bản `Cargo.toml`, GUID tương thích Windows 11, xác minh 0% WebView2Loader, kiểm tra heuristic sạch, xác thực chữ ký RSA Authenticode ở cả 2 lớp nhị phân và đối chiếu mật mã `Ed25519 v2 + BLAKE3` của `release/latest.json`.

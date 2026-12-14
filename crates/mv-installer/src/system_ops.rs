@@ -22,17 +22,24 @@ pub const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run
 pub const STARTUP_APPROVED_RUN_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// Cấu trúc tương thích 100% với `PersistedSettingsDisk` của `src-tauri/src/config.rs`
+/// Cấu trúc tương thích 100% với `PersistedSettingsDisk` của `crates/mv-core/src/config.rs`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSettingsDiskCompat {
+    #[serde(default = "default_device_name")]
     pub device_name: String,
+    #[serde(default = "default_true")]
     pub enable_fallback_relay: bool,
+    #[serde(default = "default_true")]
     pub enable_lan_discovery: bool,
+    #[serde(default)]
     pub unattended_enabled: bool,
     #[serde(default)]
     pub encrypted_unattended_dpapi_b64: String,
+    #[serde(default)]
     pub permissions: HostPermissions,
+    #[serde(default = "default_codec")]
     pub preferred_codec: VideoCodec,
+    #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_perf_mode")]
     pub performance_mode: String,
@@ -50,6 +57,20 @@ pub struct PersistedSettingsDiskCompat {
     pub audit_logs: Vec<serde_json::Value>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_codec() -> VideoCodec {
+    VideoCodec::DirtyTilesJpeg
+}
+
+fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "MinViewer-PC".into())
+}
+
+fn default_theme() -> String {
+    "dark".into()
 }
 
 fn default_lang() -> String {
@@ -111,9 +132,199 @@ pub fn is_current_process_elevated() -> bool {
     false
 }
 
-/// Ngôn ngữ mặc định của bộ cài (ưu tiên Tiếng Việt theo định hướng sản phẩm, cho phép chuyển nhanh VI | EN trên thanh tiêu đề)
+/// Nhận diện ngôn ngữ hiển thị thực tế của hệ điều hành Windows (`LANG_VIETNAMESE = 0x2a` -> `"vi"`, khác -> `"en"`)
 pub fn detect_os_ui_language() -> String {
-    "vi".into()
+    #[cfg(windows)]
+    unsafe {
+        let lang_id = windows::Win32::Globalization::GetUserDefaultUILanguage();
+        let primary_lang = lang_id & 0x03ff;
+        if primary_lang == 0x002a {
+            "vi".into()
+        } else {
+            "en".into()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "en".into()
+    }
+}
+
+/// Kiểm tra một đường dẫn có phải là Symlink / Junction (Reparse Point) trên Windows hay không
+pub fn is_reparse_point(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
+/// Xác thực nghiêm ngặt đường dẫn thư mục cài đặt trước khi chạy tác vụ quyền Administrator hoặc xóa tệp.
+/// Chặn tuyệt đối đường dẫn tương đối (`..`), UNC (`\\server\share`), device path (`\\?\`), thư mục gốc/hệ thống (`C:\`, `C:\Windows`, `Program Files` gốc) và Junction/Symlink.
+pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> {
+    let raw_str = raw_path.to_string_lossy().trim().to_string();
+    if raw_str.is_empty() {
+        return Err("Đường dẫn thư mục cài đặt không được để trống.".into());
+    }
+    if raw_str.bytes().any(|b| b == 0 || b < 0x20) {
+        return Err("Đường dẫn thư mục cài đặt chứa ký tự điều khiển không hợp lệ.".into());
+    }
+    if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
+        return Err("Không cho phép cài đặt vào đường dẫn mạng UNC hoặc thiết bị Windows (\\\\...).".into());
+    }
+
+    let path = PathBuf::from(&raw_str);
+    let mut has_prefix = false;
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                if matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                    has_prefix = true;
+                } else {
+                    return Err("Đường dẫn cài đặt phải là ổ đĩa cục bộ chuẩn (ví dụ C:\\...).".into());
+                }
+            }
+            std::path::Component::RootDir => has_root = true,
+            std::path::Component::ParentDir | std::path::Component::CurDir => {
+                return Err("Đường dẫn cài đặt không được chứa thành phần tương đối '.' hoặc '..'.".into());
+            }
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.contains('<') || s.contains('>') || s.contains('|') || s.contains('"') || s.contains('*') || s.contains('?') {
+                    return Err("Đường dẫn cài đặt chứa ký tự không hợp lệ.".into());
+                }
+                normal_depth += 1;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if !has_prefix || !has_root {
+        return Err("Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối có ký tự ổ đĩa (vd: C:\\Program Files\\MinViewer).".into());
+    }
+    #[cfg(not(windows))]
+    if !has_root {
+        return Err("Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối.".into());
+    }
+
+    if normal_depth == 0 {
+        return Err("Không thể chọn thư mục gốc của ổ đĩa làm thư mục cài đặt.".into());
+    }
+
+    // Chuẩn hóa chữ thường để đối chiếu danh sách vùng cấm hệ thống
+    let norm = raw_str
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+
+    let win_dir = std::env::var("WINDIR")
+        .unwrap_or_else(|_| r"C:\Windows".into())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm == win_dir || norm.starts_with(&format!("{win_dir}\\")) {
+        return Err("Không cho phép thao tác cài đặt/gỡ bỏ bên trong thư mục hệ thống Windows.".into());
+    }
+
+    let mut forbidden_exact: Vec<String> = vec![
+        r"c:\program files".into(),
+        r"c:\program files (x86)".into(),
+        r"c:\programdata".into(),
+        r"c:\users".into(),
+    ];
+    for var in [
+        "ProgramW6432",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let clean = v.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            if !clean.is_empty() {
+                forbidden_exact.push(clean.clone());
+                if var == "LOCALAPPDATA" {
+                    forbidden_exact.push(format!("{clean}\\programs"));
+                }
+            }
+        }
+    }
+    if forbidden_exact.iter().any(|f| f == &norm) {
+        return Err("Hãy chọn một thư mục con riêng dành cho MinViewer (ví dụ ...\\MinViewer), không chọn trực tiếp thư mục gốc hệ thống hoặc thư mục người dùng.".into());
+    }
+
+    // Chống tấn công Junction / Symlink trên thư mục đích hoặc tệp bên trong
+    if path.exists() && is_reparse_point(&path) {
+        return Err("Thư mục cài đặt không được là Symlink hoặc Junction Point.".into());
+    }
+    for sub in ["minviewer.exe", "uninstall.exe"] {
+        let p = path.join(sub);
+        if p.exists() && is_reparse_point(&p) {
+            return Err(format!("Phát hiện liên kết tượng trưng (Symlink) bất thường tại {}.", p.display()));
+        }
+    }
+
+    // Kiểm tra thêm canonicalize của tổ tiên gần nhất không trỏ ngược vào C:\Windows
+    let mut probe = path.clone();
+    while !probe.exists() {
+        if let Some(par) = probe.parent() {
+            if par == probe {
+                break;
+            }
+            probe = par.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    if probe.exists() {
+        let canon = normalize_path_key(&probe);
+        if canon == win_dir || canon.starts_with(&format!("{win_dir}\\")) {
+            return Err("Đường dẫn đích phân giải vào thư mục hệ thống Windows — đã chặn vì lý do bảo mật.".into());
+        }
+    }
+
+    Ok(path)
+}
+
+/// Kiểm tra xem một thư mục có khớp với vị trí cài đặt MinViewer đã đăng ký trong HKLM/HKCU hay mặc định hay không
+pub fn is_registered_or_default_install_dir(dir: &Path) -> bool {
+    let target_key = normalize_path_key(dir);
+    if target_key == normalize_path_key(&default_machine_install_dir())
+        || target_key == normalize_path_key(&default_user_install_dir())
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            if let Some(loc) = read_reg_string(root, UNINSTALL_REG_SUBKEY, "InstallLocation")
+                .or_else(|| read_reg_string(root, PRODUCT_REG_SUBKEY, ""))
+            {
+                if normalize_path_key(Path::new(&loc)) == target_key {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -469,7 +680,8 @@ pub fn read_existing_user_settings() -> Option<ExistingUserSettingsSummary> {
     let parsed: PersistedSettingsDiskCompat = serde_json::from_str(&raw).ok()?;
     let codec = match parsed.preferred_codec {
         VideoCodec::H264AnnexB => "H264AnnexB",
-        _ => "DirtyTilesJpeg",
+        VideoCodec::DirtyTilesLz4 => "DirtyTilesLz4",
+        VideoCodec::DirtyTilesJpeg => "DirtyTilesJpeg",
     };
     Some(ExistingUserSettingsSummary {
         device_name: Some(parsed.device_name),
@@ -519,7 +731,7 @@ pub fn collect_boot_info(app_mode: AppMode, explicit_origin: Option<&Path>) -> B
         firewall_configured: is_firewall_rule_configured(),
         autostart_enabled: is_user_autostart_enabled(),
         free_space_bytes: free_bytes,
-        estimated_required_bytes: 28 * 1024 * 1024,
+        estimated_required_bytes: 65 * 1024 * 1024,
     }
 }
 
@@ -532,15 +744,24 @@ pub fn write_personalized_settings_to_dir(
         .map_err(|e| format!("Không thể tạo thư mục cấu hình {}: {e}", data_dir.display()))?;
     let settings_file = data_dir.join("settings.json");
 
-    let codec = if plan.preferred_codec == "H264AnnexB" {
-        VideoCodec::H264AnnexB
-    } else {
-        VideoCodec::DirtyTilesJpeg
+    let codec = match plan.preferred_codec.as_str() {
+        "H264AnnexB" => VideoCodec::H264AnnexB,
+        "DirtyTilesLz4" => VideoCodec::DirtyTilesLz4,
+        _ => VideoCodec::DirtyTilesJpeg,
+    };
+
+    let clean_name = {
+        let trimmed = plan.device_name.trim();
+        if trimmed.is_empty() {
+            default_device_name()
+        } else {
+            trimmed.chars().take(64).collect()
+        }
     };
 
     let merged = if let Ok(existing_raw) = fs::read_to_string(&settings_file) {
         if let Ok(mut disk) = serde_json::from_str::<PersistedSettingsDiskCompat>(&existing_raw) {
-            disk.device_name = plan.device_name.trim().to_string();
+            disk.device_name = clean_name;
             disk.theme = plan.theme.clone();
             disk.language = plan.language.clone();
             disk.preferred_codec = codec;
@@ -550,24 +771,32 @@ pub fn write_personalized_settings_to_dir(
             disk.launch_at_startup = plan.launch_at_startup;
             disk
         } else {
-            default_persisted_from_plan(plan, codec)
+            default_persisted_from_plan(plan, clean_name, codec)
         }
     } else {
-        default_persisted_from_plan(plan, codec)
+        default_persisted_from_plan(plan, clean_name, codec)
     };
 
     let json = serde_json::to_string_pretty(&merged)
         .map_err(|e| format!("Lỗi tuần tự hóa cấu hình: {e}"))?;
-    fs::write(&settings_file, json)
-        .map_err(|e| format!("Lỗi ghi tệp cấu hình {}: {e}", settings_file.display()))
+    let tmp_file = data_dir.join(format!("settings.{}.tmp", std::process::id()));
+    fs::write(&tmp_file, &json)
+        .map_err(|e| format!("Lỗi ghi tệp cấu hình tạm {}: {e}", tmp_file.display()))?;
+    if fs::rename(&tmp_file, &settings_file).is_err() {
+        let _ = fs::remove_file(&tmp_file);
+        fs::write(&settings_file, json)
+            .map_err(|e| format!("Lỗi ghi tệp cấu hình {}: {e}", settings_file.display()))?;
+    }
+    Ok(())
 }
 
 fn default_persisted_from_plan(
     plan: &SetupPlanPayload,
+    clean_name: String,
     codec: VideoCodec,
 ) -> PersistedSettingsDiskCompat {
     PersistedSettingsDiskCompat {
-        device_name: plan.device_name.trim().to_string(),
+        device_name: clean_name,
         enable_fallback_relay: true,
         enable_lan_discovery: true,
         unattended_enabled: false,
@@ -664,10 +893,16 @@ pub fn inspect_existing_installation_for_upgrade(
         service_installed: query_system_service_state() != SystemServiceState::NotInstalled,
         firewall_configured: is_firewall_rule_configured(),
         autostart_enabled,
-        has_desktop_shortcut: desktop_shortcut_path().map(|p| p.is_file()).unwrap_or(false),
-        has_start_menu_shortcut: start_menu_shortcut_path()
+        has_desktop_shortcut: desktop_shortcut_path_for_scope(per_machine)
             .map(|p| p.is_file())
-            .unwrap_or(false),
+            .unwrap_or(false)
+            || desktop_shortcut_path().map(|p| p.is_file()).unwrap_or(false),
+        has_start_menu_shortcut: start_menu_shortcut_path_for_scope(per_machine)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+            || start_menu_shortcut_path()
+                .map(|p| p.is_file())
+                .unwrap_or(false),
     }
 }
 
@@ -692,23 +927,30 @@ pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
 #[cfg(not(windows))]
 pub fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) {}
 
-/// Đóng các tiến trình `minviewer.exe` (và `previewer.exe` cũ nếu có) đang chạy để giải phóng khóa tệp
+/// Đóng các tiến trình `minviewer.exe` (và `previewer.exe` cũ nếu có) đang chạy để giải phóng khóa tệp.
+/// Khi `target_dir` được cung cấp, ưu tiên chỉ đóng các tiến trình `minviewer.exe` chạy từ đúng thư mục đích (tránh tắt nhầm bản Portable ở ổ khác).
 #[cfg(windows)]
-pub fn terminate_running_app_processes() {
+pub fn terminate_running_app_processes_for_dir(target_dir: Option<&Path>) {
     use std::mem::size_of;
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{
-                OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-                PROCESS_TERMINATE,
+    use windows::{
+        core::PWSTR,
+        Win32::{
+            Foundation::CloseHandle,
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                    TH32CS_SNAPPROCESS,
+                },
+                Threading::{
+                    OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+                    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                },
             },
         },
     };
+
+    let target_dir_key = target_dir.map(normalize_path_key);
 
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -728,17 +970,44 @@ pub fn terminate_running_app_processes() {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if entry.th32ProcessID != my_pid
-                    && (exe_name.eq_ignore_ascii_case("minviewer.exe")
-                        || exe_name.eq_ignore_ascii_case("previewer.exe"))
-                {
+                let is_minviewer = exe_name.eq_ignore_ascii_case("minviewer.exe");
+                let is_legacy = exe_name.eq_ignore_ascii_case("previewer.exe");
+
+                if entry.th32ProcessID != my_pid && (is_minviewer || is_legacy) {
                     if let Ok(hproc) = OpenProcess(
-                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                         false,
                         entry.th32ProcessID,
                     ) {
-                        let _ = TerminateProcess(hproc, 0);
-                        let _ = WaitForSingleObject(hproc, 2500);
+                        let should_kill = if is_legacy || target_dir_key.is_none() {
+                            true
+                        } else {
+                            let mut buf = vec![0u16; 1024];
+                            let mut len = buf.len() as u32;
+                            if QueryFullProcessImageNameW(
+                                hproc,
+                                PROCESS_NAME_WIN32,
+                                PWSTR(buf.as_mut_ptr()),
+                                &mut len,
+                            )
+                            .is_ok()
+                            {
+                                let full_path =
+                                    PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                                full_path
+                                    .parent()
+                                    .map(normalize_path_key)
+                                    .as_deref()
+                                    == target_dir_key.as_deref()
+                            } else {
+                                // Không đọc được đường dẫn tiến trình -> đóng an toàn để giải phóng lock
+                                true
+                            }
+                        };
+                        if should_kill {
+                            let _ = TerminateProcess(hproc, 0);
+                            let _ = WaitForSingleObject(hproc, 2500);
+                        }
                         let _ = CloseHandle(hproc);
                     }
                 }
@@ -752,7 +1021,11 @@ pub fn terminate_running_app_processes() {
 }
 
 #[cfg(not(windows))]
-pub fn terminate_running_app_processes() {}
+pub fn terminate_running_app_processes_for_dir(_target_dir: Option<&Path>) {}
+
+pub fn terminate_running_app_processes() {
+    terminate_running_app_processes_for_dir(None);
+}
 
 fn remove_legacy_program_dir_if_safe(candidate: &Path, new_target_dir: &Path) {
     if candidate == new_target_dir || !candidate.is_dir() {
@@ -807,15 +1080,20 @@ pub fn cleanup_legacy_previewer_user_artifacts(new_target_dir: &Path) {
 /// Dọn dẹp dịch vụ `PreViewerService`, quy tắc tường lửa, khóa Registry HKLM và thư mục cài đặt hệ thống của bản `PreViewer` cũ
 pub fn cleanup_legacy_previewer_machine_artifacts(new_target_dir: &Path) {
     mv_service::uninstall_legacy_service_if_present();
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            &format!("name={LEGACY_FIREWALL_RULE_NAME}"),
-        ])
-        .output();
+    let mut netsh = Command::new("netsh");
+    netsh.args([
+        "advfirewall",
+        "firewall",
+        "delete",
+        "rule",
+        &format!("name={LEGACY_FIREWALL_RULE_NAME}"),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        netsh.creation_flags(0x0800_0000);
+    }
+    let _ = netsh.output();
 
     if let Ok(pf) = std::env::var("ProgramW6432").or_else(|_| std::env::var("PROGRAMFILES")) {
         let legacy_pf_dir = PathBuf::from(pf).join(LEGACY_PRODUCT_NAME);
@@ -858,7 +1136,8 @@ pub fn create_windows_shortcut(
     }
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_inited = hr.is_ok();
         let result = (|| -> Result<(), String> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("Không thể khởi tạo IShellLinkW: {e}"))?;
@@ -881,26 +1160,91 @@ pub fn create_windows_shortcut(
                 .Save(PCWSTR(wlnk.as_ptr()), true)
                 .map_err(|e| format!("Lỗi lưu Shortcut {}: {e}", lnk_path.display()))
         })();
-        CoUninitialize();
+        if com_inited {
+            CoUninitialize();
+        }
         result
     }
 }
 
+#[cfg(windows)]
+fn resolve_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+    };
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        text.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+    }
+}
+
+pub fn desktop_shortcut_path_for_scope(per_machine: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_PublicDesktop};
+        let fid = if per_machine {
+            &FOLDERID_PublicDesktop
+        } else {
+            &FOLDERID_Desktop
+        };
+        if let Some(dir) = resolve_known_folder(fid) {
+            return Some(dir.join("MinViewer.lnk"));
+        }
+    }
+    if per_machine {
+        std::env::var("PUBLIC")
+            .ok()
+            .map(|p| PathBuf::from(p).join("Desktop").join("MinViewer.lnk"))
+    } else {
+        std::env::var("USERPROFILE")
+            .ok()
+            .map(|p| PathBuf::from(p).join("Desktop").join("MinViewer.lnk"))
+    }
+}
+
+pub fn start_menu_shortcut_path_for_scope(per_machine: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Programs};
+        let fid = if per_machine {
+            &FOLDERID_CommonPrograms
+        } else {
+            &FOLDERID_Programs
+        };
+        if let Some(dir) = resolve_known_folder(fid) {
+            return Some(dir.join("MinViewer.lnk"));
+        }
+    }
+    if per_machine {
+        std::env::var("PROGRAMDATA").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("MinViewer.lnk")
+        })
+    } else {
+        std::env::var("APPDATA").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("MinViewer.lnk")
+        })
+    }
+}
+
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Desktop").join("MinViewer.lnk"))
+    desktop_shortcut_path_for_scope(false)
 }
 
 pub fn start_menu_shortcut_path() -> Option<PathBuf> {
-    std::env::var("APPDATA").ok().map(|p| {
-        PathBuf::from(p)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("MinViewer.lnk")
-    })
+    start_menu_shortcut_path_for_scope(false)
 }
 
 #[cfg(windows)]
@@ -976,15 +1320,20 @@ pub fn write_uninstall_registry(
 pub fn apply_firewall_rules(enable: bool, exe_path: Option<&Path>) -> Result<(), String> {
     // Luôn xóa rule cũ (bao gồm cả rule PreViewer cũ) để tránh trùng lặp khi nâng cấp hoặc sửa chữa
     for rule_name in [FIREWALL_RULE_NAME, LEGACY_FIREWALL_RULE_NAME] {
-        let _ = Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={rule_name}"),
-            ])
-            .output();
+        let mut del_cmd = Command::new("netsh");
+        del_cmd.args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            del_cmd.creation_flags(0x0800_0000);
+        }
+        let _ = del_cmd.output();
     }
 
     if enable {
@@ -993,19 +1342,25 @@ pub fn apply_firewall_rules(enable: bool, exe_path: Option<&Path>) -> Result<(),
         };
         let prog_arg = format!("program={}", exe.display());
         for dir in ["in", "out"] {
-            let out = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    &format!("name={FIREWALL_RULE_NAME}"),
-                    &format!("dir={dir}"),
-                    "action=allow",
-                    &prog_arg,
-                    "enable=yes",
-                    "profile=any",
-                ])
+            let mut add_cmd = Command::new("netsh");
+            add_cmd.args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={FIREWALL_RULE_NAME}"),
+                &format!("dir={dir}"),
+                "action=allow",
+                &prog_arg,
+                "enable=yes",
+                "profile=any",
+            ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                add_cmd.creation_flags(0x0800_0000);
+            }
+            let out = add_cmd
                 .output()
                 .map_err(|e| format!("Không thể gọi netsh advfirewall: {e}"))?;
             if !out.status.success() {
@@ -1019,11 +1374,15 @@ pub fn apply_firewall_rules(enable: bool, exe_path: Option<&Path>) -> Result<(),
     Ok(())
 }
 
-/// Dọn dẹp an toàn các tệp tạm cũ của bộ cài (`%TEMP%\MinViewer-Installer-WV2\*` và `%TEMP%\MinViewer-Maint-*.exe`)
+/// Dọn dẹp an toàn các tệp tạm cũ của bộ cài (`%TEMP%\MinViewer-Installer-WV2\*`, `%TEMP%\MinViewer-Maint-*.exe`, `mv_elevated_spec_*.json`)
 /// bằng Rust `std::fs` thuần mà KHÔNG gọi tiến trình ẩn `cmd.exe /C ping ... & del` (tránh false-positive trên Microsoft ISG / Smart App Control).
 pub fn cleanup_stale_installer_temp_artifacts() {
     let temp_root = std::env::temp_dir();
     let my_pid_str = std::process::id().to_string();
+    let cur_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_default();
 
     let wv2_root = temp_root.join("MinViewer-Installer-WV2");
     if let Ok(entries) = fs::read_dir(&wv2_root) {
@@ -1041,14 +1400,26 @@ pub fn cleanup_stale_installer_temp_artifacts() {
         let _ = fs::remove_dir(&wv2_root);
     }
 
+    let now = std::time::SystemTime::now();
     if let Ok(entries) = fs::read_dir(&temp_root) {
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 let is_maint = name.starts_with("MinViewer-Maint-") && name.ends_with(".exe");
-                let is_me = name == format!("MinViewer-Maint-{my_pid_str}.exe");
+                let is_me = !cur_exe_name.is_empty() && name.eq_ignore_ascii_case(&cur_exe_name);
                 if is_maint && !is_me {
                     let _ = fs::remove_file(&p);
+                } else if name.starts_with("mv_elevated_spec_") && name.ends_with(".json") {
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mt| now.duration_since(mt).ok())
+                        .map(|age| age >= std::time::Duration::from_secs(600))
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             }
         }
@@ -1098,7 +1469,8 @@ pub fn pick_folder_dialog(initial_dir: &str) -> Option<PathBuf> {
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_inited = hr.is_ok();
         let picked = (|| -> Option<PathBuf> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1125,11 +1497,13 @@ pub fn pick_folder_dialog(initial_dir: &str) -> Option<PathBuf> {
             dialog.Show(None).ok()?;
             let result_item = dialog.GetResult().ok()?;
             let pwstr = result_item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let s = pwstr.to_string().ok()?;
+            let s = pwstr.to_string().ok();
             windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
-            Some(PathBuf::from(s))
+            s.map(PathBuf::from)
         })();
-        CoUninitialize();
+        if com_inited {
+            CoUninitialize();
+        }
         picked
     }
 }
@@ -1137,6 +1511,30 @@ pub fn pick_folder_dialog(initial_dir: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_managed_install_dir_rejects_dangerous_and_system_paths() {
+        assert!(validate_managed_install_dir(Path::new("")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\Windows")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\Windows\System32\MinViewer")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\Program Files")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"\\evil-server\share\MinViewer")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"\\?\C:\Program Files\MinViewer")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\Program Files\..\Windows\MinViewer")).is_err());
+        assert!(validate_managed_install_dir(Path::new("relative\\MinViewer")).is_err());
+        assert!(validate_managed_install_dir(Path::new(r"C:\Program Files\MinViewer")).is_ok());
+    }
+
+    #[test]
+    fn partial_legacy_settings_json_preserves_dpapi_and_peers() {
+        let partial = r#"{"encrypted_unattended_dpapi_b64":"KEEP_ME","saved_peers":[{"partner_id":"123456782"}]}"#;
+        let parsed: PersistedSettingsDiskCompat = serde_json::from_str(partial).unwrap();
+        assert_eq!(parsed.encrypted_unattended_dpapi_b64, "KEEP_ME");
+        assert_eq!(parsed.saved_peers.len(), 1);
+        assert!(parsed.enable_fallback_relay);
+        assert_eq!(parsed.theme, "dark");
+    }
 
     #[test]
     fn personalized_settings_merge_preserves_peers_and_dpapi_secret() {
