@@ -2,10 +2,6 @@ pub mod elevated_worker;
 pub mod system_ops;
 pub mod window_shell;
 
-pub mod slint_ui {
-    slint::include_modules!();
-}
-
 include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
 
 use flate2::read::ZlibDecoder;
@@ -123,8 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn slint_installer_components_are_compiled() {
-        // Đảm bảo module Slint thuần Rust (SetupWindow & UninstallWindow) được biên dịch tĩnh thành công
+    fn iced_installer_metadata_is_valid() {
         assert_eq!(APP_PRODUCT_NAME, "MinViewer");
     }
 }

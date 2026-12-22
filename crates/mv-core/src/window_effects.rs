@@ -29,8 +29,7 @@ pub fn resolve_effective_backdrop(performance_mode: &str, requested_material: &s
 }
 
 /// Áp dụng hiệu ứng bo góc Windows 11 & đồng bộ Dark/Light/Backdrop trực tiếp lên `HWND` bản địa.
-/// Với Slint thuần native (opaque surface sắc nét theo Concept 1 Spatial Obsidian), mặc định bo góc mềm
-/// `DWMWCP_ROUND`, đồng bộ `DWMWA_USE_IMMERSIVE_DARK_MODE`, và áp DWM backdrop theo mức hiệu năng.
+/// Phối hợp cùng `minstudio-ui` VisionOS Glass (Iced 0.14 DX12 DirectComposition) và chế độ hiệu năng.
 #[cfg(windows)]
 pub fn apply_native_backdrop_hwnd(hwnd_raw: isize, theme: &str, material: &str) -> String {
     use windows::Win32::{

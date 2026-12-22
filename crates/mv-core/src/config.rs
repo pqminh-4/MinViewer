@@ -60,6 +60,22 @@ fn default_performance_mode() -> String {
     "balanced".into()
 }
 
+fn default_theme_mode() -> String {
+    "vision-glass".into()
+}
+
+fn default_backdrop_frost() -> f32 {
+    0.24
+}
+
+fn default_menu_expanded_frost() -> f32 {
+    0.92
+}
+
+fn default_backdrop_blur_mode() -> String {
+    "acrylic".into()
+}
+
 /// Chuẩn hóa chế độ hiệu năng (`full` | `balanced` | `low_spec`)
 pub fn normalize_performance_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -88,6 +104,14 @@ pub struct AppSettings {
     pub preferred_codec: VideoCodec,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_backdrop_frost")]
+    pub backdrop_frost: f32,
+    #[serde(default = "default_menu_expanded_frost")]
+    pub menu_expanded_frost: f32,
+    #[serde(default = "default_backdrop_blur_mode")]
+    pub backdrop_blur_mode: String,
     #[serde(default = "default_backdrop_material")]
     pub backdrop_material: String,
     #[serde(default = "default_performance_mode")]
@@ -131,6 +155,14 @@ struct PersistedSettingsDisk {
     pub preferred_codec: VideoCodec,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_backdrop_frost")]
+    pub backdrop_frost: f32,
+    #[serde(default = "default_menu_expanded_frost")]
+    pub menu_expanded_frost: f32,
+    #[serde(default = "default_backdrop_blur_mode")]
+    pub backdrop_blur_mode: String,
     #[serde(default = "default_backdrop_material")]
     pub backdrop_material: String,
     #[serde(default = "default_performance_mode")]
@@ -169,6 +201,10 @@ impl Default for AppSettings {
             permissions: HostPermissions::default(),
             preferred_codec: VideoCodec::DirtyTilesJpeg,
             theme: "dark".into(),
+            theme_mode: default_theme_mode(),
+            backdrop_frost: default_backdrop_frost(),
+            menu_expanded_frost: default_menu_expanded_frost(),
+            backdrop_blur_mode: default_backdrop_blur_mode(),
             backdrop_material: default_backdrop_material(),
             performance_mode: default_performance_mode(),
             language: default_language(),
@@ -359,6 +395,10 @@ pub fn load_settings_with_secret() -> (AppSettings, String) {
                 permissions: disk.permissions,
                 preferred_codec: disk.preferred_codec,
                 theme: disk.theme,
+                theme_mode: disk.theme_mode,
+                backdrop_frost: disk.backdrop_frost.clamp(0.0, 1.0),
+                menu_expanded_frost: disk.menu_expanded_frost.clamp(0.65, 0.98),
+                backdrop_blur_mode: disk.backdrop_blur_mode,
                 backdrop_material: disk.backdrop_material,
                 performance_mode: normalize_performance_mode(&disk.performance_mode).into(),
                 language: disk.language,
@@ -387,6 +427,10 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
         permissions: cfg.permissions,
         preferred_codec: cfg.preferred_codec,
         theme: cfg.theme.clone(),
+        theme_mode: cfg.theme_mode.clone(),
+        backdrop_frost: cfg.backdrop_frost.clamp(0.0, 1.0),
+        menu_expanded_frost: cfg.menu_expanded_frost.clamp(0.65, 0.98),
+        backdrop_blur_mode: cfg.backdrop_blur_mode.clone(),
         backdrop_material: cfg.backdrop_material.clone(),
         performance_mode: normalize_performance_mode(&cfg.performance_mode).into(),
         language: cfg.language.clone(),

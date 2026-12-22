@@ -118,8 +118,6 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    slint_build::compile("ui/app.slint").expect("compile Slint UI (ui/app.slint)");
-
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
         embed_windows_resources(&manifest_dir, &out_dir);
     }

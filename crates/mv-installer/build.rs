@@ -199,9 +199,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MV_MAIN_EXE_PATH");
     println!("cargo:rerun-if-env-changed=MV_UNINSTALL_EXE_PATH");
 
-    // Biên dịch giao diện Slint bản địa cho cả SetupWindow và UninstallWindow (0% WebView2)
-    slint_build::compile("ui/installer.slint").expect("compile Slint installer UI");
-
     let embed_real = env::var("MV_EMBED_PAYLOADS").unwrap_or_default() == "1";
     let default_main = manifest_dir
         .join("..")

@@ -1,13 +1,9 @@
 // Ẩn cửa sổ Console đen khi chạy trực tiếp file .exe trên Windows
 #![cfg_attr(not(feature = "console"), windows_subsystem = "windows")]
 
-mod app_controller;
-mod session_window;
+mod app;
+mod session_view;
 mod tray;
-
-pub mod ui {
-    slint::include_modules!();
-}
 
 use mv_core::{
     app_data_dir,
@@ -16,43 +12,6 @@ use mv_core::{
 };
 use std::sync::Arc;
 use tracing::info;
-
-fn select_slint_renderer(prefer_software: bool) -> &'static str {
-    // Cho phép người dùng hoặc script kiểm thử ép backend qua biến môi trường chuẩn của Slint
-    if let Ok(env_be) = std::env::var("SLINT_BACKEND") {
-        let lower = env_be.to_ascii_lowercase();
-        if lower.contains("software") {
-            return "CPU Software (Env)";
-        }
-        return "Custom Slint Backend";
-    }
-
-    if prefer_software
-        && slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .renderer_name("software".into())
-            .select()
-            .is_ok()
-    {
-        return "CPU Software (Máy yếu)";
-    }
-
-    // Ưu tiên FemtoVG tăng tốc GPU; tự động dự phòng sang CPU Software nếu máy không có driver OpenGL
-    if slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("femtovg".into())
-        .select()
-        .is_ok()
-    {
-        return "FemtoVG GPU";
-    }
-
-    let _ = slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select();
-    "CPU Software (Dự phòng)"
-}
 
 #[cfg(windows)]
 fn wait_for_parent_pid_exit(pid: u32, timeout_ms: u32) {
@@ -99,6 +58,33 @@ fn show_fatal_error_dialog(title: &str, message: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // 0. Headless Smoke Test (CI & Packaging verification)
+    if args.iter().any(|a| a == "--smoke-test") {
+        use minstudio_ui::{AppId, LayoutPreset, StudioTheme, ThemeMode};
+
+        let preset = LayoutPreset::default_for_app(AppId::MinViewer);
+        assert_eq!(
+            preset,
+            LayoutPreset::ProWorkstation,
+            "MinViewer must lock to MinDesign v3.2 Option 3 — Pro Workstation"
+        );
+        for mode in ThemeMode::ALL {
+            let t = StudioTheme::new(AppId::MinViewer, mode, None);
+            assert_eq!(t.palette.app, AppId::MinViewer);
+        }
+        assert!(
+            tray::decode_embedded_icon_rgba().is_ok(),
+            "Embedded MinViewer icon failed to decode"
+        );
+        println!(
+            "minviewer v{} smoke-test OK: AppId::MinViewer (Telemetry Cyan) x 5 modes · MinDesign v3.2 Option 3 ({}) + {} embedded fonts + Pure Rust Iced 0.14.",
+            env!("CARGO_PKG_VERSION"),
+            preset.label_en(),
+            minstudio_ui::fonts::ALL_FONT_BYTES.len()
+        );
+        return;
+    }
 
     // 1. Chế độ Windows Service chạy ở Session 0 (NT AUTHORITY\SYSTEM) — 100% Headless
     if args.iter().any(|a| a == "--service") {
@@ -159,13 +145,13 @@ fn main() {
                 let _ = std::fs::create_dir_all(&tmp);
                 tmp
             });
-        // SAFETY: gọi một lần duy nhất trên luồng chính trước khi khởi tạo Tokio / Slint threads
+        // SAFETY: gọi một lần duy nhất trên luồng chính trước khi khởi tạo Tokio / Iced threads
         unsafe {
             std::env::set_var("MINVIEWER_DATA_DIR", portable_dir);
         }
     }
 
-    // 5b. Nếu được bản Portable cũ khởi chạy lại sau tự nâng cấp (`--wait-pid <pid>`), chờ tiến trình cũ thoát hẳn rồi mới xóa `.old`
+    // 5b. Chờ tiến trình Portable cũ thoát hẳn sau tự nâng cấp (`--wait-pid <pid>`)
     if let Some(wait_pid) = args
         .iter()
         .position(|a| a == "--wait-pid")
@@ -210,9 +196,14 @@ fn main() {
     let state = Arc::new(AppSharedState::new(startup_opts));
     *state.single_instance_guard.lock() = Some(instance_guard);
 
-    // Chọn bộ dựng hình tối ưu trước khi tạo bất kỳ cửa sổ Slint nào
-    let prefer_software = state.settings.read().performance_mode == "low_spec";
-    let renderer_label = select_slint_renderer(prefer_software);
+    // Chế độ Máy yếu (`low_spec`): ưu tiên backend CPU `tiny-skia` siêu nhẹ nếu chưa ép ICED_BACKEND
+    if state.settings.read().performance_mode == "low_spec"
+        && std::env::var_os("ICED_BACKEND").is_none()
+    {
+        unsafe {
+            std::env::set_var("ICED_BACKEND", "tiny-skia");
+        }
+    }
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -222,8 +213,8 @@ fn main() {
             .expect("create tokio runtime"),
     );
 
-    if let Err(e) = app_controller::run_native_app(state.clone(), rt.clone(), renderer_label) {
-        eprintln!("MinViewer GUI error: {e}");
+    if let Err(e) = app::run_iced_app(state.clone(), rt.clone()) {
+        eprintln!("MinViewer Iced GUI error: {e}");
         show_fatal_error_dialog("MinViewer — Lỗi khởi động", &e);
     }
 
