@@ -1,5 +1,5 @@
 use crate::{
-    decompress_zlib,
+    decompress_zlib_verified,
     system_ops::{
         apply_firewall_rules, cleanup_legacy_previewer_machine_artifacts,
         cleanup_stale_minviewer_scope_artifacts, create_windows_shortcut, delete_reg_tree,
@@ -11,15 +11,12 @@ use crate::{
     window_shell::ensure_real_embedded_payloads,
     EmbeddedPayloads,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use mv_service::{
     is_admin_protected_service_path, query_system_service_state, SystemServiceState,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -62,38 +59,8 @@ pub fn write_bytes_with_retry(dst: &Path, bytes: &[u8]) -> Result<(), std::io::E
     Err(last_err.unwrap())
 }
 
-fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-/// Xóa an toàn chỉ các tệp nhị phân của MinViewer rồi xóa thư mục cài đặt nếu đã rỗng (không xóa nhầm dữ liệu cá nhân khác)
+/// Xóa an toàn chỉ các tệp nhị phân do MinViewer quản lý rồi xóa thư mục cài đặt nếu đã rỗng
+/// (không bao giờ gọi `remove_dir_all` tùy tiện và chặn hoàn toàn Symlink/Junction).
 pub fn remove_installed_minviewer_files_safely(dir: &Path) {
     if !dir.is_dir() || is_reparse_point(dir) {
         return;
@@ -120,14 +87,19 @@ pub fn remove_installed_minviewer_files_safely(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Thực thi phía tiến trình con đã nâng quyền Administrator (`--elevated-worker <spec_path>`)
-pub fn run_elevated_worker_from_file(
-    spec_path: &Path,
+/// Giải mã `ElevatedTaskSpec` truyền trực tiếp qua tham số dòng lệnh `--elevated-spec-b64`
+/// (không đọc tệp JSON từ `%TEMP%`, triệt tiêu hoàn toàn cửa sổ tấn công TOCTOU trên `%TEMP%`).
+pub fn run_elevated_worker_from_b64(
+    encoded_spec: &str,
     payloads: Option<&EmbeddedPayloads>,
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(spec_path)
-        .map_err(|e| format!("Không đọc được tệp tác vụ nâng quyền: {e}"))?;
-    let spec: ElevatedTaskSpec = serde_json::from_str(&raw)
+    if encoded_spec.is_empty() || encoded_spec.len() > 8192 {
+        return Err("Tham số tác vụ nâng quyền vượt giới hạn an toàn.".into());
+    }
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded_spec.as_bytes())
+        .map_err(|e| format!("Giải mã tham số tác vụ nâng quyền thất bại: {e}"))?;
+    let spec: ElevatedTaskSpec = serde_json::from_slice(&raw)
         .map_err(|e| format!("Định dạng tác vụ nâng quyền không hợp lệ: {e}"))?;
     execute_privileged_spec(&spec, payloads)
 }
@@ -164,11 +136,13 @@ pub fn execute_privileged_spec(
                 );
             }
 
-            // Giải nén trực tiếp từ tệp cài đặt đã ký (0 tệp trung gian tại %TEMP% -> triệt tiêu TOCTOU LPE)
-            let main_bytes = decompress_zlib(pl.compressed_main_exe)?;
-            let uninst_bytes = decompress_zlib(pl.compressed_uninstall_exe)?;
+            // Giải nén và xác thực BLAKE3 trực tiếp từ payload nhúng trong chính binary đã ký (0 tệp trung gian tại %TEMP%)
+            let main_bytes = decompress_zlib_verified(pl.compressed_main_exe, pl.main_exe_blake3)?;
+            let uninst_bytes =
+                decompress_zlib_verified(pl.compressed_uninstall_exe, pl.uninstall_exe_blake3)?;
 
-            // 1. Dừng dịch vụ tại chỗ (nếu giữ lại) hoặc gỡ sạch (nếu không cài dịch vụ) trước khi ghi đè .exe
+            // 1. Dừng dịch vụ tại chỗ (nếu giữ lại) để tránh ERROR_SERVICE_MARKED_FOR_DELETE,
+            //    hoặc gỡ sạch (nếu không cài dịch vụ) trước khi ghi đè .exe
             if *install_service {
                 let _ = mv_service::stop_service_for_upgrade();
             } else if query_system_service_state() != SystemServiceState::NotInstalled {
@@ -185,12 +159,21 @@ pub fn execute_privileged_spec(
             fs::create_dir_all(&target_dir).map_err(|e| {
                 format!("Không thể tạo thư mục {}: {e}", target_dir.display())
             })?;
-            if is_reparse_point(&target_dir) {
-                return Err("Phát hiện Junction/Symlink tại thư mục đích — đã hủy cài đặt.".into());
+            if is_reparse_point(&target_dir)
+                || is_reparse_point(&dest_main)
+                || is_reparse_point(&dest_uninst)
+            {
+                return Err(
+                    "Phát hiện Junction/Symlink tại thư mục hoặc tệp đích — đã hủy cài đặt vì lý do bảo mật."
+                        .into(),
+                );
             }
 
             write_bytes_with_retry(&dest_main, &main_bytes).map_err(|e| {
-                format!("Không thể ghi minviewer.exe vào {}: {e}", dest_main.display())
+                format!(
+                    "Không thể ghi minviewer.exe vào {}: {e}",
+                    dest_main.display()
+                )
             })?;
             write_bytes_with_retry(&dest_uninst, &uninst_bytes).map_err(|e| {
                 format!(
@@ -342,7 +325,9 @@ pub fn execute_privileged_spec(
     }
 }
 
-/// Nâng quyền UAC 1 lần duy nhất (`ShellExecuteExW` `"runas"`) nếu tiến trình hiện tại chưa có quyền Admin
+/// Nâng quyền UAC 1 lần duy nhất (`ShellExecuteExW` `"runas"`) nếu tiến trình hiện tại chưa có quyền Admin.
+/// Truyền spec trực tiếp qua `--elevated-spec-b64` (không ghi tệp tạm vào `%TEMP%`) và khóa đọc độc quyền
+/// (`FILE_SHARE_READ`) lên tệp thực thi đang chạy suốt thời gian nâng quyền chống đánh tráo file (TOCTOU).
 #[cfg(windows)]
 pub fn run_spec_with_single_uac_if_needed(
     spec: &ElevatedTaskSpec,
@@ -353,7 +338,7 @@ pub fn run_spec_with_single_uac_if_needed(
         return execute_privileged_spec(spec, payloads);
     }
 
-    use std::mem::size_of;
+    use std::{mem::size_of, os::windows::fs::OpenOptionsExt};
     use windows::{
         core::PCWSTR,
         Win32::{
@@ -369,24 +354,30 @@ pub fn run_spec_with_single_uac_if_needed(
         },
     };
 
-    let spec_file = std::env::temp_dir().join(format!(
-        "mv_elevated_spec_{}.json",
-        std::process::id()
-    ));
-    let json = serde_json::to_string_pretty(spec).map_err(|e| e.to_string())?;
-    fs::write(&spec_file, json).map_err(|e| format!("Lỗi ghi tệp tạm nâng quyền: {e}"))?;
+    const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
+
+    let json = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
+    let encoded_spec = URL_SAFE_NO_PAD.encode(&json);
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Lỗi xác định đường dẫn bộ cài: {e}"))?;
+    if is_reparse_point(&current_exe) {
+        return Err("Từ chối nâng quyền vì tệp bộ cài là liên kết tượng trưng (Symlink).".into());
+    }
+
+    // Giữ handle FILE_SHARE_READ (không cho phép WRITE/DELETE/RENAME) lên binary suốt quá trình UAC
+    let _exe_pin_guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_ONLY)
+        .open(&current_exe)
+        .map_err(|e| format!("Không thể khóa bảo vệ tệp bộ cài trước khi nâng quyền: {e}"))?;
+
     let verb = to_wide_nul("runas");
     let file = to_wide_nul(&current_exe.to_string_lossy());
-    let params_str = format!(
-        "--elevated-worker {}",
-        quote_win32_arg(&spec_file.to_string_lossy())
-    );
+    let params_str = format!("--elevated-spec-b64 {encoded_spec}");
     let params = to_wide_nul(&params_str);
 
-    let res = unsafe {
+    unsafe {
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE,
@@ -417,10 +408,7 @@ pub fn run_spec_with_single_uac_if_needed(
                 ))
             }
         }
-    };
-
-    let _ = fs::remove_file(&spec_file);
-    res
+    }
 }
 
 #[cfg(not(windows))]
@@ -430,4 +418,73 @@ pub fn run_spec_with_single_uac_if_needed(
     payloads: Option<&EmbeddedPayloads>,
 ) -> Result<(), String> {
     execute_privileged_spec(spec, payloads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64_worker_rejects_empty_oversized_or_malformed_specs() {
+        assert!(run_elevated_worker_from_b64("", None).is_err());
+        assert!(run_elevated_worker_from_b64(&"A".repeat(9000), None).is_err());
+        assert!(run_elevated_worker_from_b64("!!!not-base64!!!", None).is_err());
+        let bad_json = URL_SAFE_NO_PAD.encode(br#"{"kind":"unknown"}"#);
+        assert!(run_elevated_worker_from_b64(&bad_json, None).is_err());
+    }
+
+    #[test]
+    fn uninstall_spec_rejects_system_and_non_minviewer_directories() {
+        let win_spec = ElevatedTaskSpec::Uninstall {
+            install_dir: r"C:\Windows\System32".into(),
+        };
+        assert!(execute_privileged_spec(&win_spec, None).is_err());
+
+        let temp_other = std::env::temp_dir().join(format!(
+            "mv_unrelated_dir_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_other);
+        fs::create_dir_all(&temp_other).unwrap();
+        fs::write(temp_other.join("important.txt"), b"keep").unwrap();
+
+        let other_spec = ElevatedTaskSpec::Uninstall {
+            install_dir: temp_other.to_string_lossy().to_string(),
+        };
+        assert!(execute_privileged_spec(&other_spec, None).is_err());
+        assert!(temp_other.join("important.txt").is_file());
+        let _ = fs::remove_dir_all(&temp_other);
+    }
+
+    #[test]
+    fn safe_removal_only_deletes_minviewer_binaries_and_preserves_user_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv_safe_rm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("minviewer.exe"), b"bin").unwrap();
+        fs::write(dir.join("uninstall.exe"), b"uninst").unwrap();
+        fs::write(dir.join("old.update.tmp"), b"tmp").unwrap();
+        fs::write(dir.join("user_notes.txt"), b"precious").unwrap();
+
+        remove_installed_minviewer_files_safely(&dir);
+
+        assert!(!dir.join("minviewer.exe").exists());
+        assert!(!dir.join("uninstall.exe").exists());
+        assert!(!dir.join("old.update.tmp").exists());
+        assert!(dir.join("user_notes.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_spec_rejects_unregistered_path() {
+        let spec = ElevatedTaskSpec::Repair {
+            install_dir: r"C:\Temp\EvilMinViewer".into(),
+            install_service: true,
+            configure_firewall: false,
+        };
+        assert!(execute_privileged_spec(&spec, None).is_err());
+    }
 }

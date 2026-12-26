@@ -22,7 +22,7 @@ pub const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run
 pub const STARTUP_APPROVED_RUN_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// Cấu trúc tương thích 100% với `PersistedSettingsDisk` của `crates/mv-core/src/config.rs`
+/// Cấu trúc tương thích 100% với `PersistedSettingsDisk` của `src-tauri/src/config.rs`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSettingsDiskCompat {
     #[serde(default = "default_device_name")]
@@ -180,7 +180,10 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
         return Err("Đường dẫn thư mục cài đặt chứa ký tự điều khiển không hợp lệ.".into());
     }
     if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
-        return Err("Không cho phép cài đặt vào đường dẫn mạng UNC hoặc thiết bị Windows (\\\\...).".into());
+        return Err(
+            "Không cho phép cài đặt vào đường dẫn mạng UNC hoặc thiết bị Windows (\\\\...)."
+                .into(),
+        );
     }
 
     let path = PathBuf::from(&raw_str);
@@ -194,16 +197,27 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
                 if matches!(p.kind(), std::path::Prefix::Disk(_)) {
                     has_prefix = true;
                 } else {
-                    return Err("Đường dẫn cài đặt phải là ổ đĩa cục bộ chuẩn (ví dụ C:\\...).".into());
+                    return Err(
+                        "Đường dẫn cài đặt phải là ổ đĩa cục bộ chuẩn (ví dụ C:\\...).".into(),
+                    );
                 }
             }
             std::path::Component::RootDir => has_root = true,
             std::path::Component::ParentDir | std::path::Component::CurDir => {
-                return Err("Đường dẫn cài đặt không được chứa thành phần tương đối '.' hoặc '..'.".into());
+                return Err(
+                    "Đường dẫn cài đặt không được chứa thành phần tương đối '.' hoặc '..'.".into(),
+                );
             }
             std::path::Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s.is_empty() || s.contains('<') || s.contains('>') || s.contains('|') || s.contains('"') || s.contains('*') || s.contains('?') {
+                if s.is_empty()
+                    || s.contains('<')
+                    || s.contains('>')
+                    || s.contains('|')
+                    || s.contains('"')
+                    || s.contains('*')
+                    || s.contains('?')
+                {
                     return Err("Đường dẫn cài đặt chứa ký tự không hợp lệ.".into());
                 }
                 normal_depth += 1;
@@ -213,18 +227,23 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
 
     #[cfg(windows)]
     if !has_prefix || !has_root {
-        return Err("Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối có ký tự ổ đĩa (vd: C:\\Program Files\\MinViewer).".into());
+        return Err(
+            "Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối có ký tự ổ đĩa (vd: C:\\Program Files\\MinViewer)."
+                .into(),
+        );
     }
     #[cfg(not(windows))]
-    if !has_root {
-        return Err("Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối.".into());
+    {
+        let _ = has_prefix;
+        if !has_root {
+            return Err("Đường dẫn cài đặt bắt buộc phải là đường dẫn tuyệt đối.".into());
+        }
     }
 
     if normal_depth == 0 {
         return Err("Không thể chọn thư mục gốc của ổ đĩa làm thư mục cài đặt.".into());
     }
 
-    // Chuẩn hóa chữ thường để đối chiếu danh sách vùng cấm hệ thống
     let norm = raw_str
         .replace('/', "\\")
         .trim_end_matches('\\')
@@ -236,7 +255,9 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
         .trim_end_matches('\\')
         .to_ascii_lowercase();
     if norm == win_dir || norm.starts_with(&format!("{win_dir}\\")) {
-        return Err("Không cho phép thao tác cài đặt/gỡ bỏ bên trong thư mục hệ thống Windows.".into());
+        return Err(
+            "Không cho phép thao tác cài đặt/gỡ bỏ bên trong thư mục hệ thống Windows.".into(),
+        );
     }
 
     let mut forbidden_exact: Vec<String> = vec![
@@ -257,7 +278,10 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
         "TMP",
     ] {
         if let Ok(v) = std::env::var(var) {
-            let clean = v.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            let clean = v
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
             if !clean.is_empty() {
                 forbidden_exact.push(clean.clone());
                 if var == "LOCALAPPDATA" {
@@ -267,21 +291,25 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
         }
     }
     if forbidden_exact.iter().any(|f| f == &norm) {
-        return Err("Hãy chọn một thư mục con riêng dành cho MinViewer (ví dụ ...\\MinViewer), không chọn trực tiếp thư mục gốc hệ thống hoặc thư mục người dùng.".into());
+        return Err(
+            "Hãy chọn một thư mục con riêng dành cho MinViewer (ví dụ ...\\MinViewer), không chọn trực tiếp thư mục gốc hệ thống hoặc thư mục người dùng."
+                .into(),
+        );
     }
 
-    // Chống tấn công Junction / Symlink trên thư mục đích hoặc tệp bên trong
     if path.exists() && is_reparse_point(&path) {
         return Err("Thư mục cài đặt không được là Symlink hoặc Junction Point.".into());
     }
     for sub in ["minviewer.exe", "uninstall.exe"] {
         let p = path.join(sub);
         if p.exists() && is_reparse_point(&p) {
-            return Err(format!("Phát hiện liên kết tượng trưng (Symlink) bất thường tại {}.", p.display()));
+            return Err(format!(
+                "Phát hiện liên kết tượng trưng (Symlink) bất thường tại {}.",
+                p.display()
+            ));
         }
     }
 
-    // Kiểm tra thêm canonicalize của tổ tiên gần nhất không trỏ ngược vào C:\Windows
     let mut probe = path.clone();
     while !probe.exists() {
         if let Some(par) = probe.parent() {
@@ -296,7 +324,10 @@ pub fn validate_managed_install_dir(raw_path: &Path) -> Result<PathBuf, String> 
     if probe.exists() {
         let canon = normalize_path_key(&probe);
         if canon == win_dir || canon.starts_with(&format!("{win_dir}\\")) {
-            return Err("Đường dẫn đích phân giải vào thư mục hệ thống Windows — đã chặn vì lý do bảo mật.".into());
+            return Err(
+                "Đường dẫn đích phân giải vào thư mục hệ thống Windows — đã chặn vì lý do bảo mật."
+                    .into(),
+            );
         }
     }
 
@@ -731,7 +762,7 @@ pub fn collect_boot_info(app_mode: AppMode, explicit_origin: Option<&Path>) -> B
         firewall_configured: is_firewall_rule_configured(),
         autostart_enabled: is_user_autostart_enabled(),
         free_space_bytes: free_bytes,
-        estimated_required_bytes: 65 * 1024 * 1024,
+        estimated_required_bytes: 32 * 1024 * 1024,
     }
 }
 
@@ -1000,7 +1031,6 @@ pub fn terminate_running_app_processes_for_dir(target_dir: Option<&Path>) {
                                     .as_deref()
                                     == target_dir_key.as_deref()
                             } else {
-                                // Không đọc được đường dẫn tiến trình -> đóng an toàn để giải phóng lock
                                 true
                             }
                         };

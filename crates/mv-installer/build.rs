@@ -6,9 +6,48 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: bool) -> bool {
+fn collect_files_recursive(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(root, &p, out);
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            let web_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+            out.push((web_path, p));
+        }
+    }
+}
+
+fn guess_mime(web_path: &str) -> &'static str {
+    if web_path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if web_path.ends_with(".js") || web_path.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if web_path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if web_path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if web_path.ends_with(".png") {
+        "image/png"
+    } else if web_path.ends_with(".ico") {
+        "image/x-icon"
+    } else if web_path.ends_with(".woff2") {
+        "font/woff2"
+    } else if web_path.ends_with(".woff") {
+        "font/woff"
+    } else if web_path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: bool) -> (bool, String) {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-    let has_real = if let Some(p) = src {
+    let (has_real, raw_bytes) = if let Some(p) = src {
         if !p.is_file() {
             if require_real {
                 panic!(
@@ -16,16 +55,15 @@ fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: b
                     p.display()
                 );
             }
-            let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
-            false
+            (false, b"MV_PLACEHOLDER_BINARY".to_vec())
         } else {
             match fs::read(p) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    encoder.write_all(&bytes).expect("compress payload");
-                    true
-                }
+                Ok(bytes) if !bytes.is_empty() => (true, bytes),
                 Ok(_) if require_real => {
-                    panic!("MV_EMBED_PAYLOADS=1: tệp nhị phân {} bị rỗng (0 byte)!", p.display());
+                    panic!(
+                        "MV_EMBED_PAYLOADS=1: tệp nhị phân {} bị rỗng (0 byte)!",
+                        p.display()
+                    );
                 }
                 Err(e) if require_real => {
                     panic!(
@@ -33,26 +71,69 @@ fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: b
                         p.display()
                     );
                 }
-                _ => {
-                    let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
-                    false
-                }
+                _ => (false, b"MV_PLACEHOLDER_BINARY".to_vec()),
             }
         }
     } else {
-        let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
-        false
+        (false, b"MV_PLACEHOLDER_BINARY".to_vec())
     };
+    let digest = blake3::hash(&raw_bytes).to_hex().to_string();
+    encoder.write_all(&raw_bytes).expect("compress payload");
     let compressed = encoder.finish().expect("finish zlib compression");
     fs::write(dest, compressed).expect("write compressed payload");
-    has_real
+    (has_real, digest)
+}
+
+fn generate_ui_assets_rs(manifest_dir: &Path, out_dir: &Path) {
+    let dist_dir = manifest_dir.join("..").join("..").join("dist-installer");
+    println!("cargo:rerun-if-changed={}", dist_dir.display());
+
+    let mut files = Vec::new();
+    if dist_dir.is_dir() {
+        collect_files_recursive(&dist_dir, &dist_dir, &mut files);
+    }
+
+    let mut code = String::new();
+    code.push_str("pub fn get_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n");
+    code.push_str("    let normalized = match path {\n");
+    code.push_str("        \"\" | \"/\" | \"/index.html\" => \"/installer.html\",\n");
+    code.push_str("        other => other,\n");
+    code.push_str("    };\n");
+    code.push_str("    match normalized {\n");
+
+    if files.is_empty() {
+        code.push_str(
+            "        \"/installer.html\" => Some((\"text/html; charset=utf-8\", b\"<!doctype html><html><body>MinViewer Installer UI Placeholder</body></html>\")),\n",
+        );
+    } else {
+        for (web_path, disk_path) in &files {
+            println!("cargo:rerun-if-changed={}", disk_path.display());
+            let mime = guess_mime(web_path);
+            let abs = fs::canonicalize(disk_path)
+                .unwrap_or_else(|_| disk_path.clone())
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Strip Windows UNC prefix `//?/` for include_bytes! compatibility
+            let clean_abs = abs.strip_prefix("//?/").unwrap_or(&abs);
+            code.push_str(&format!(
+                "        {:?} => Some(({:?}, include_bytes!({:?}))),\n",
+                web_path, mime, clean_abs
+            ));
+        }
+    }
+
+    code.push_str("        _ => None,\n");
+    code.push_str("    }\n");
+    code.push_str("}\n");
+
+    fs::write(out_dir.join("ui_assets.rs"), code).expect("write ui_assets.rs");
 }
 
 fn parse_semver_tuple(ver: &str) -> (u16, u16, u16) {
     let clean = ver.split('-').next().unwrap_or(ver);
     let mut parts = clean.split('.').filter_map(|p| p.parse::<u16>().ok());
     let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(5);
+    let minor = parts.next().unwrap_or(1);
     let patch = parts.next().unwrap_or(0);
     (major, minor, patch)
 }
@@ -99,7 +180,7 @@ END
 }
 
 fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -199,6 +280,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MV_MAIN_EXE_PATH");
     println!("cargo:rerun-if-env-changed=MV_UNINSTALL_EXE_PATH");
 
+    generate_ui_assets_rs(&manifest_dir, &out_dir);
+
     let embed_real = env::var("MV_EMBED_PAYLOADS").unwrap_or_default() == "1";
     let default_main = manifest_dir
         .join("..")
@@ -228,7 +311,7 @@ fn main() {
     let main_zz = out_dir.join("minviewer.exe.zz");
     let uninst_zz = out_dir.join("mv-uninstall.exe.zz");
 
-    let has_main = compress_file_or_placeholder(
+    let (has_main, main_blake3) = compress_file_or_placeholder(
         if embed_real {
             Some(main_path.as_path())
         } else {
@@ -237,7 +320,7 @@ fn main() {
         &main_zz,
         embed_real,
     );
-    let has_uninst = compress_file_or_placeholder(
+    let (has_uninst, uninst_blake3) = compress_file_or_placeholder(
         if embed_real {
             Some(uninst_path.as_path())
         } else {
@@ -248,8 +331,10 @@ fn main() {
     );
 
     let meta_rs = format!(
-        "pub const HAS_EMBEDDED_RELEASE_PAYLOADS: bool = {};\n",
-        has_main && has_uninst
+        "pub const HAS_EMBEDDED_RELEASE_PAYLOADS: bool = {};\npub const EMBEDDED_MAIN_EXE_BLAKE3: &str = {:?};\npub const EMBEDDED_UNINSTALL_EXE_BLAKE3: &str = {:?};\n",
+        has_main && has_uninst,
+        main_blake3,
+        uninst_blake3
     );
     fs::write(out_dir.join("payload_meta.rs"), meta_rs).expect("write payload_meta.rs");
 

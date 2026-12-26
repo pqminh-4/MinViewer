@@ -254,3 +254,70 @@ impl DirtyTileEncoder {
         }
     }
 }
+
+/// Giải nén một ô `VideoTile` nén bằng LZ4 (do `encode_changed_tiles_lz4` tạo) sang bộ đệm RGBA8 nguyên gốc.
+pub fn decompress_lz4_tile_rgba(tile: &VideoTile) -> Result<Vec<u8>, CodecError> {
+    const MAX_TILE_BYTES: usize = 64 * 1024 * 1024;
+    let w = usize::from(tile.width);
+    let h = usize::from(tile.height);
+    if w == 0 || h == 0 {
+        return Err(CodecError::InvalidDimensions(w as u32, h as u32));
+    }
+    let expected_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&len| len <= MAX_TILE_BYTES)
+        .ok_or(CodecError::InvalidDimensions(w as u32, h as u32))?;
+    let rgba = lz4_flex::decompress(&tile.payload, expected_len)
+        .map_err(|e| CodecError::Tile(format!("Giải nén LZ4 tile thất bại: {e}")))?;
+    if rgba.len() != expected_len {
+        return Err(CodecError::Tile(format!(
+            "Kích thước tile LZ4 không khớp: nhận {} byte, kỳ vọng {} byte",
+            rgba.len(),
+            expected_len
+        )));
+    }
+    Ok(rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz4_tile_roundtrip_preserves_exact_rgba_pixels() {
+        let width = 8u32;
+        let height = 4u32;
+        let stride = (width as usize) * 4;
+        let mut bgra = vec![0u8; stride * (height as usize)];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * stride + x * 4;
+                bgra[off] = (x * 20) as u8; // B
+                bgra[off + 1] = (y * 50) as u8; // G
+                bgra[off + 2] = ((x + y) * 15) as u8; // R
+                bgra[off + 3] = 255; // A
+            }
+        }
+
+        let mut enc = DirtyTileEncoder::new(QualityPreset::UltraSharp);
+        let (tiles, is_full) = enc
+            .encode_changed_tiles_lz4(&bgra, width, height, stride, true)
+            .unwrap()
+            .expect("keyframe should produce tiles");
+        assert!(is_full);
+        assert_eq!(tiles.len(), 1);
+
+        let rgba = decompress_lz4_tile_rgba(&tiles[0]).unwrap();
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = (y * width as usize + x) * 4;
+                assert_eq!(rgba[off], ((x + y) * 15) as u8);
+                assert_eq!(rgba[off + 1], (y * 50) as u8);
+                assert_eq!(rgba[off + 2], (x * 20) as u8);
+                assert_eq!(rgba[off + 3], 255);
+            }
+        }
+    }
+}

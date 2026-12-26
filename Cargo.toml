@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/mv-protocol",
@@ -11,12 +11,11 @@ members = [
     "crates/mv-service",
     "crates/mv-installer",
     "crates/mv-updater",
-    "crates/mv-core",
-    "crates/mv-app",
+    "src-tauri",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 authors = ["MinViewer Team"]
@@ -26,7 +25,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-
-[patch.crates-io]
-iced_wgpu = { path = "vendor/mindesign/crates/iced_wgpu" }
-iced_winit = { path = "vendor/mindesign/crates/iced_winit" }

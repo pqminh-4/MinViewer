@@ -1,7 +1,7 @@
 pub mod adpcm;
 #[cfg(windows)]
 pub mod windows_wasapi;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "native-render"))]
 pub mod windows_wasapi_render;
 
 pub use adpcm::{
@@ -10,10 +10,9 @@ pub use adpcm::{
 };
 
 use mv_protocol::{AudioCodec, AudioFramePacket};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+#[cfg(feature = "native-render")]
+use std::sync::atomic::Ordering;
+use std::sync::{atomic::AtomicBool, Arc};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -45,13 +44,15 @@ pub fn decode_audio_packet_to_stereo_pcm(pkt: &AudioFramePacket) -> Vec<i16> {
     }
 }
 
-/// Bộ phát âm thanh từ xa thuần Rust chạy trên luồng WASAPI riêng biệt (thay thế hoàn toàn Web Audio API).
+/// Bộ phát âm thanh từ xa thuần Rust chạy trên luồng WASAPI riêng biệt (dành cho UI native).
+#[cfg(feature = "native-render")]
 pub struct RemoteAudioPlayer {
     tx: mpsc::Sender<AudioFramePacket>,
     muted: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "native-render")]
 impl RemoteAudioPlayer {
     pub fn spawn(initially_muted: bool) -> Self {
         let (tx, rx) = mpsc::channel(48);
@@ -100,6 +101,7 @@ impl RemoteAudioPlayer {
     }
 }
 
+#[cfg(feature = "native-render")]
 impl Drop for RemoteAudioPlayer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);

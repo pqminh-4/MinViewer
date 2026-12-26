@@ -22,29 +22,23 @@ default = []
 console = []
 
 [build-dependencies]
+blake3 = "1.8"
 embed-resource = "3.0"
 flate2 = "1.1"
 
 [dependencies]
 mv-protocol = { path = "../mv-protocol" }
 mv-service = { path = "../mv-service" }
-minstudio-ui = { path = "../../vendor/mindesign/crates/minstudio-ui" }
 
+base64 = "0.22"
+blake3 = "1.8"
 flate2 = "1.1"
-iced = { version = "0.14", features = [
-    "wgpu",
-    "tiny-skia",
-    "canvas",
-    "svg",
-    "image",
-    "tokio",
-    "advanced",
-    "advanced-shaping",
-] }
-png = "0.17"
+http = "1.5"
+raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tao = "0.37"
+wry = "0.57"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -57,6 +51,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
