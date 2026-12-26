@@ -19,7 +19,7 @@ pub struct LowLatencyH264Encoder {
     frame_step_ms: u64,
     next_ts_ms: u64,
     yuv_buf: Vec<u8>,
-    last_frame_hash: u64,
+    last_frame_hash: Option<u64>,
 }
 
 impl LowLatencyH264Encoder {
@@ -63,7 +63,7 @@ impl LowLatencyH264Encoder {
             frame_step_ms,
             next_ts_ms: 0,
             yuv_buf: vec![0u8; y_len + 2 * uv_len],
-            last_frame_hash: 0,
+            last_frame_hash: None,
         })
     }
 
@@ -85,15 +85,14 @@ impl LowLatencyH264Encoder {
         stride: usize,
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, CodecError> {
-        if (width, height) != (self.width, self.height) {
+        if (width, height) != (self.width, self.height) || stride < (width as usize) * 4 {
             return Err(CodecError::InvalidDimensions(width, height));
         }
 
         let frame_hash = Self::quick_frame_hash(bgra, width as usize, height as usize, stride);
-        if !force_idr && frame_hash == self.last_frame_hash && self.last_frame_hash != 0 {
+        if !force_idr && self.last_frame_hash == Some(frame_hash) {
             return Ok(None);
         }
-        self.last_frame_hash = frame_hash;
 
         if force_idr {
             self.encoder.force_intra_frame();
@@ -127,6 +126,7 @@ impl LowLatencyH264Encoder {
         if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
             return Ok(None);
         }
+        self.last_frame_hash = Some(frame_hash);
         let is_idr = matches!(frame_type, FrameType::IDR | FrameType::I);
         Ok(Some((bitstream.to_vec(), is_idr)))
     }

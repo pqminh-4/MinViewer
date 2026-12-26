@@ -25,11 +25,21 @@ impl MainlineDhtDirectory {
         Ok(Self { dht })
     }
 
-    /// Khởi tạo node DHT với danh sách bootstrap tùy chỉnh (phục vụ kiểm thử cục bộ Testnet không cần Internet)
+    /// Khởi tạo node DHT với danh sách bootstrap tùy chỉnh (chỉ bind loopback khi toàn bộ bootstrap là localhost)
     pub fn with_bootstrap(bootstrap_nodes: &[String]) -> Result<Self, String> {
+        let all_local = !bootstrap_nodes.is_empty()
+            && bootstrap_nodes.iter().all(|n| {
+                let lower = n.trim().to_ascii_lowercase();
+                lower.starts_with("127.") || lower.starts_with("localhost:")
+            });
+        let bind_ip = if all_local {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
         let dht = Dht::builder()
             .bootstrap(bootstrap_nodes)
-            .bind_address(Ipv4Addr::LOCALHOST)
+            .bind_address(bind_ip)
             .build()
             .map_err(|e| format!("Không thể khởi tạo node DHT tùy chỉnh: {e}"))?
             .as_async();
@@ -52,21 +62,21 @@ impl MainlineDhtDirectory {
             .unwrap_or_default()
             .as_secs() as i64;
 
-        let (seq, cas) = match self
+        let seq = match self
             .dht
             .get_mutable_most_recent(&pub_key_bytes, Some(MINVIEWER_DHT_SALT))
             .await
         {
             Some(existing) => {
                 let prev_seq = existing.seq();
-                let next_seq = now_seq.max(prev_seq + 1);
-                (next_seq, Some(prev_seq))
+                now_seq.max(prev_seq.saturating_add(1))
             }
-            None => (now_seq, None),
+            None => now_seq,
         };
 
         let item = MutableItem::new(signer, &encrypted, seq, Some(MINVIEWER_DHT_SALT));
-        match self.dht.put_mutable(item, cas).await {
+        // Bỏ CAS cứng vì mạng DHT có node churn mang seq cũ; BEP-44 đã tự đảm bảo seq tăng đơn điệu
+        match self.dht.put_mutable(item, None).await {
             Ok(outcome) => {
                 debug!(
                     target_id = %outcome.target,
@@ -91,7 +101,10 @@ impl MainlineDhtDirectory {
     ) -> Result<(), String> {
         let norm_id = normalize_partner_id(partner_id).map_err(|e| e.to_string())?;
         let norm_pw = normalize_password(password).map_err(|e| e.to_string())?;
-        let slot_keys = derive_dht_slot(&norm_id, &norm_pw).map_err(|e| e.to_string())?;
+        let slot_keys = tokio::task::spawn_blocking(move || derive_dht_slot(&norm_id, &norm_pw))
+            .await
+            .map_err(|e| format!("Lỗi luồng dẫn xuất khóa DHT: {e}"))?
+            .map_err(|e| e.to_string())?;
         self.publish_peer_slot_with_keys(&slot_keys, record).await
     }
 
@@ -103,7 +116,9 @@ impl MainlineDhtDirectory {
     ) -> Result<Option<PeerRecordPayload>, ProtocolError> {
         let norm_id = normalize_partner_id(partner_id)?;
         let norm_pw = normalize_password(password)?;
-        let slot_keys = derive_dht_slot(&norm_id, &norm_pw)?;
+        let slot_keys = tokio::task::spawn_blocking(move || derive_dht_slot(&norm_id, &norm_pw))
+            .await
+            .map_err(|e| ProtocolError::Crypto(format!("Lỗi luồng dẫn xuất khóa DHT: {e}")))??;
 
         let signer = SigningKey::from_bytes(&slot_keys.signing_seed);
         let pub_key_bytes = signer.verifying_key().to_bytes();

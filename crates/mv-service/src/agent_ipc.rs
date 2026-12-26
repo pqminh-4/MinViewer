@@ -5,12 +5,54 @@
 
 use mv_capture::create_platform_capturer;
 use mv_input::{create_platform_injector, sync_current_thread_desktop};
-use mv_protocol::{read_framed, write_framed, CursorShapePacket, InputEvent};
-use serde::{Deserialize, Serialize};
+use mv_protocol::{CursorShapePacket, InputEvent};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
+
+/// Giới hạn khung IPC cục bộ (64 MiB) + nén LZ4 để màn hình UAC 4K/Ultrawide/Đa màn hình không bao giờ dính FrameTooLarge
+const MAX_LOCAL_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const AGENT_IPC_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const AGENT_RECONNECT_COOLDOWN: Duration = Duration::from_secs(2);
+
+async fn write_ipc_framed<W, T>(writer: &mut W, msg: &T) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = postcard::to_allocvec(msg).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_LOCAL_IPC_FRAME_BYTES {
+        return Err(format!("IPC frame quá lớn ({} bytes)", payload.len()));
+    }
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&payload);
+    writer.write_all(&framed).await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn read_ipc_framed<R, T>(reader: &mut R) -> Result<T, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_LOCAL_IPC_FRAME_BYTES {
+        return Err(format!("IPC frame vượt giới hạn ({len} bytes)"));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    postcard::from_bytes(&buf).map_err(|e| e.to_string())
+}
 
 #[cfg(windows)]
 use std::mem::size_of;
@@ -47,6 +89,7 @@ pub enum AgentIpcRequest {
     InjectInput(InputEvent),
     ReleaseModifiers,
     SelectMonitor(Option<u8>),
+    RefreshMonitors,
     CaptureFrame,
 }
 
@@ -63,7 +106,9 @@ pub enum AgentIpcResponse {
         stride: usize,
         monitor_index: u8,
         has_changes: bool,
+        /// Dữ liệu BGRA gốc (sau khi client tự giải nén) hoặc nén LZ4 trên dây khi `bgra_lz4 == true`
         bgra: Vec<u8>,
+        bgra_lz4: bool,
         cursor_x_norm: f32,
         cursor_y_norm: f32,
         cursor_visible: bool,
@@ -97,7 +142,8 @@ fn create_secure_pipe_instance(pipe_name: &str, is_first: bool) -> std::io::Resu
         };
 
         let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(is_first);
+        opts.first_pipe_instance(is_first)
+            .reject_remote_clients(true);
         let res = opts.create_with_security_attributes_raw(
             pipe_name,
             &mut sa as *mut _ as *mut std::ffi::c_void,
@@ -154,7 +200,7 @@ fn verify_pipe_client_executable(server: &NamedPipeServer, expected_exe_norm: &s
     }
 }
 
-/// Khởi chạy tiến trình ngầm `--elevated-agent` (Headless 100%, không đụng tới Tauri hay Edge WebView2)
+/// Khởi chạy tiến trình ngầm `--elevated-agent` (100% Pure Rust Headless, không mở cửa sổ GUI)
 pub fn run_headless_elevated_agent() -> Result<(), String> {
     run_headless_elevated_agent_on_pipe(AGENT_PIPE_NAME)
 }
@@ -187,9 +233,9 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
             .map_err(|e| format!("Lỗi khởi tạo Tokio runtime cho Agent: {e}"))?;
 
         rt.block_on(async move {
+            // Bắt buộc first_pipe_instance(true) — tuyệt đối không fallback sang pipe đã bị tiến trình khác chiếm trước!
             let mut server = create_secure_pipe_instance(&pipe_name_owned, true)
-                .or_else(|_| create_secure_pipe_instance(&pipe_name_owned, false))
-                .map_err(|e| format!("Không thể khởi tạo Named Pipe bảo mật: {e}"))?;
+                .map_err(|e| format!("Không thể khởi tạo Named Pipe bảo mật độc quyền: {e}"))?;
 
             let (job_tx, job_rx) = std::sync::mpsc::channel::<WorkerJob>();
             std::thread::Builder::new()
@@ -233,15 +279,23 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                                 Err(e) => AgentIpcResponse::Error(e.to_string()),
                             },
                             AgentIpcRequest::ReleaseModifiers => {
+                                // Chỉ nhả phím đang giữ, KHÔNG hủy `capturer` dùng chung của các phiên khác
                                 injector.release_all_pressed_keys();
-                                capturer = None;
-                                last_capture_at = None;
                                 AgentIpcResponse::Ack
                             }
                             AgentIpcRequest::SelectMonitor(idx) => {
                                 selected_monitor = Some(idx);
                                 if let Some(ref mut cap) = capturer {
                                     let _ = cap.select_monitor(idx);
+                                    injector.update_monitors(cap.monitors().to_vec());
+                                } else {
+                                    injector.update_monitors(mv_capture::list_system_monitors());
+                                }
+                                AgentIpcResponse::Ack
+                            }
+                            AgentIpcRequest::RefreshMonitors => {
+                                if let Some(ref mut cap) = capturer {
+                                    let _ = cap.refresh_monitors();
                                     injector.update_monitors(cap.monitors().to_vec());
                                 } else {
                                     injector.update_monitors(mv_capture::list_system_monitors());
@@ -270,12 +324,13 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                                                     c.shape_hash,
                                                     c.new_shape,
                                                 ),
-                                                None => (0.5, 0.5, true, 0, None),
+                                                None => (0.0, 0.0, false, 0, None),
                                             };
                                             let packed_stride = (frame.width as usize) * 4;
-                                            let bgra = if frame.has_changes {
-                                                if frame.stride == packed_stride {
-                                                    frame.bgra[..packed_stride * frame.height as usize]
+                                            let (bgra, bgra_lz4) = if frame.has_changes {
+                                                let raw_bgra = if frame.stride == packed_stride {
+                                                    frame.bgra
+                                                        [..packed_stride * frame.height as usize]
                                                         .to_vec()
                                                 } else {
                                                     let mut compact = Vec::with_capacity(
@@ -284,13 +339,16 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                                                     for r in 0..frame.height as usize {
                                                         let start = r * frame.stride;
                                                         compact.extend_from_slice(
-                                                            &frame.bgra[start..start + packed_stride],
+                                                            &frame.bgra
+                                                                [start..start + packed_stride],
                                                         );
                                                     }
                                                     compact
-                                                }
+                                                };
+                                                // Nén LZ4 siêu nhanh giúp màn hình UAC 4K/Ultrawide nhỏ gọn ~1-3 MiB
+                                                (lz4_flex::compress_prepend_size(&raw_bgra), true)
                                             } else {
-                                                Vec::new()
+                                                (Vec::new(), false)
                                             };
                                             AgentIpcResponse::CapturedFrame {
                                                 width: frame.width,
@@ -299,6 +357,7 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                                                 monitor_index: frame.monitor_index,
                                                 has_changes: frame.has_changes,
                                                 bgra,
+                                                bgra_lz4,
                                                 cursor_x_norm: cx,
                                                 cursor_y_norm: cy,
                                                 cursor_visible: cvis,
@@ -348,7 +407,8 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
 
                 let worker_tx = job_tx.clone();
                 tokio::spawn(async move {
-                    while let Ok(req) = read_framed::<_, AgentIpcRequest>(&mut connected_stream).await
+                    while let Ok(req) =
+                        read_ipc_framed::<_, AgentIpcRequest>(&mut connected_stream).await
                     {
                         let (r_tx, r_rx) = oneshot::channel();
                         if worker_tx.send(WorkerJob::Req(req, r_tx)).is_err() {
@@ -357,10 +417,13 @@ pub fn run_headless_elevated_agent_on_pipe(pipe_name: &str) -> Result<(), String
                         let Ok(resp) = r_rx.await else {
                             break;
                         };
-                        if write_framed(&mut connected_stream, &resp).await.is_err() {
+                        if write_ipc_framed(&mut connected_stream, &resp).await.is_err() {
                             break;
                         }
                     }
+                    // Nhả mọi phím đang nhấn nếu client pipe ngắt kết nối đột ngột
+                    let (r_tx, _) = oneshot::channel();
+                    let _ = worker_tx.send(WorkerJob::Req(AgentIpcRequest::ReleaseModifiers, r_tx));
                 });
             }
             Ok(())
@@ -410,21 +473,38 @@ impl ElevatedAgentClient {
         }
         #[cfg(windows)]
         {
-            write_framed(&mut self.stream, req)
-                .await
-                .map_err(|e| e.to_string())?;
-            read_framed(&mut self.stream)
-                .await
-                .map_err(|e| e.to_string())
+            write_ipc_framed(&mut self.stream, req).await?;
+            let mut resp: AgentIpcResponse = tokio::time::timeout(
+                AGENT_IPC_CALL_TIMEOUT,
+                read_ipc_framed(&mut self.stream),
+            )
+            .await
+            .map_err(|_| "Agent IPC quá thời gian phản hồi".to_string())??;
+
+            if let AgentIpcResponse::CapturedFrame {
+                ref mut bgra,
+                ref mut bgra_lz4,
+                ..
+            } = resp
+            {
+                if *bgra_lz4 && !bgra.is_empty() {
+                    let raw = lz4_flex::decompress_size_prepended(bgra)
+                        .map_err(|e| format!("Giải nén LZ4 khung UAC thất bại: {e}"))?;
+                    *bgra = raw;
+                    *bgra_lz4 = false;
+                }
+            }
+            Ok(resp)
         }
     }
 }
 
 /// Phiên bản đồng bộ (blocking) dùng trực tiếp trong luồng OS `mv-host-capture` khi gặp màn hình UAC Winlogon
 pub struct BlockingAgentClient {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     pipe_name: String,
     inner: Option<ElevatedAgentClient>,
+    last_connect_fail: Option<Instant>,
 }
 
 impl Default for BlockingAgentClient {
@@ -442,24 +522,37 @@ impl BlockingAgentClient {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("local ipc runtime");
+            .ok();
         Self {
             rt,
             pipe_name: pipe_name.to_string(),
             inner: None,
+            last_connect_fail: None,
         }
     }
 
     pub fn request(&mut self, req: &AgentIpcRequest) -> Option<AgentIpcResponse> {
+        let rt = self.rt.as_ref()?;
         if self.inner.is_none() {
+            if let Some(failed_at) = self.last_connect_fail {
+                if failed_at.elapsed() < AGENT_RECONNECT_COOLDOWN {
+                    return None;
+                }
+            }
             let name = self.pipe_name.clone();
-            self.inner = self.rt.block_on(ElevatedAgentClient::try_connect_pipe(&name));
+            self.inner = rt.block_on(ElevatedAgentClient::try_connect_pipe(&name));
+            if self.inner.is_none() {
+                self.last_connect_fail = Some(Instant::now());
+                return None;
+            }
+            self.last_connect_fail = None;
         }
         let client = self.inner.as_mut()?;
-        match self.rt.block_on(client.call(req)) {
+        match rt.block_on(client.call(req)) {
             Ok(resp) => Some(resp),
             Err(_) => {
                 self.inner = None;
+                self.last_connect_fail = Some(Instant::now());
                 None
             }
         }

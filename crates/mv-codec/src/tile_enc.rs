@@ -5,27 +5,25 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const TILE_SIZE: usize = 64;
 
-/// Bộ mã hóa vùng thay đổi (Dirty-Tile 4:4:4 / 4:2:0) tối ưu cho văn bản sắc nét và băng thông 0 Kbps khi đứng yên
+/// Bộ mã hóa vùng thay đổi (Dirty-Tile JPEG 4:4:4/4:2:0 & LZ4 Lossless) tối ưu cho văn bản sắc nét và băng thông 0 Kbps khi đứng yên
 pub struct DirtyTileEncoder {
     preset: QualityPreset,
-    grid_cols: usize,
-    grid_rows: usize,
     last_width: u32,
     last_height: u32,
     prev_hashes: Vec<u64>,
     rgb_scratch: Vec<u8>,
+    rgba_scratch: Vec<u8>,
 }
 
 impl DirtyTileEncoder {
     pub fn new(preset: QualityPreset) -> Self {
         Self {
             preset,
-            grid_cols: 0,
-            grid_rows: 0,
             last_width: 0,
             last_height: 0,
             prev_hashes: Vec::new(),
             rgb_scratch: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
+            rgba_scratch: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
         }
     }
 
@@ -48,6 +46,32 @@ impl DirtyTileEncoder {
         force_full_frame: bool,
         quality: u8,
     ) -> Result<Option<(Vec<VideoTile>, bool)>, CodecError> {
+        self.encode_changed_tiles_mode(bgra, width, height, stride, force_full_frame, quality, false)
+    }
+
+    /// Nén các ô thay đổi bằng LZ4 Lossless (siêu nhanh, chữ sắc nét 100% không suy hao cho mạng LAN)
+    pub fn encode_changed_tiles_lz4(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        force_full_frame: bool,
+    ) -> Result<Option<(Vec<VideoTile>, bool)>, CodecError> {
+        self.encode_changed_tiles_mode(bgra, width, height, stride, force_full_frame, 100, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_changed_tiles_mode(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        force_full_frame: bool,
+        quality: u8,
+        use_lz4: bool,
+    ) -> Result<Option<(Vec<VideoTile>, bool)>, CodecError> {
         let w = width as usize;
         let h = height as usize;
         let cols = w.div_ceil(TILE_SIZE);
@@ -57,15 +81,16 @@ impl DirtyTileEncoder {
         if is_new_dim {
             self.last_width = width;
             self.last_height = height;
-            self.grid_cols = cols;
-            self.grid_rows = rows;
-            self.prev_hashes.assign(vec![0u64; cols * rows]);
+            self.prev_hashes = vec![0u64; cols * rows];
         }
 
         let full = force_full_frame || is_new_dim;
         if full {
-            let tile = self.encode_rect(bgra, stride, 0, 0, w, h, quality)?;
-            // Cập nhật bảng hash tham chiếu
+            let tile = if use_lz4 {
+                self.encode_rect_lz4(bgra, stride, 0, 0, w, h)
+            } else {
+                self.encode_rect_jpeg(bgra, stride, 0, 0, w, h, quality)?
+            };
             for r in 0..rows {
                 for c in 0..cols {
                     let idx = r * cols + c;
@@ -75,32 +100,37 @@ impl DirtyTileEncoder {
             return Ok(Some((vec![tile], true)));
         }
 
-        // Đánh dấu những ô có sự thay đổi pixel thực sự
+        // Thu thập hash mới nhưng CHỈ cập nhật `prev_hashes` sau khi nén thành công để tránh lệch trạng thái khi lỗi
         let mut dirty_flags = vec![false; cols * rows];
-        let mut dirty_count = 0usize;
+        let mut pending_hashes: Vec<(usize, u64)> = Vec::new();
         for r in 0..rows {
             for c in 0..cols {
                 let idx = r * cols + c;
                 let h_val = Self::hash_tile(bgra, stride, w, h, c, r);
                 if h_val != self.prev_hashes[idx] {
-                    self.prev_hashes[idx] = h_val;
+                    pending_hashes.push((idx, h_val));
                     dirty_flags[idx] = true;
-                    dirty_count += 1;
                 }
             }
         }
 
+        let dirty_count = pending_hashes.len();
         if dirty_count == 0 {
             return Ok(None);
         }
 
-        // Nếu hơn 60% màn hình thay đổi (ví dụ đang cuộn trang web lớn hoặc xem video), gộp thành 1 khung toàn màn hình
         if dirty_count * 100 >= (cols * rows) * 60 {
-            let tile = self.encode_rect(bgra, stride, 0, 0, w, h, quality)?;
+            let tile = if use_lz4 {
+                self.encode_rect_lz4(bgra, stride, 0, 0, w, h)
+            } else {
+                self.encode_rect_jpeg(bgra, stride, 0, 0, w, h, quality)?
+            };
+            for (idx, h_val) in pending_hashes {
+                self.prev_hashes[idx] = h_val;
+            }
             return Ok(Some((vec![tile], true)));
         }
 
-        // Gộp các ô bẩn liên tiếp trên cùng một hàng thành một dải chữ nhật lớn hơn
         let mut tiles = Vec::new();
         for r in 0..rows {
             let mut c = 0;
@@ -117,10 +147,18 @@ impl DirtyTileEncoder {
                 let ry = r * TILE_SIZE;
                 let rw = ((c * TILE_SIZE).min(w)) - rx;
                 let rh = ((ry + TILE_SIZE).min(h)) - ry;
-                tiles.push(self.encode_rect(bgra, stride, rx, ry, rw, rh, quality)?);
+                let tile = if use_lz4 {
+                    self.encode_rect_lz4(bgra, stride, rx, ry, rw, rh)
+                } else {
+                    self.encode_rect_jpeg(bgra, stride, rx, ry, rw, rh, quality)?
+                };
+                tiles.push(tile);
             }
         }
 
+        for (idx, h_val) in pending_hashes {
+            self.prev_hashes[idx] = h_val;
+        }
         Ok(Some((tiles, false)))
     }
 
@@ -139,13 +177,17 @@ impl DirtyTileEncoder {
         let mut acc: u64 = 0x9E37_79B9_7F4A_7C15;
         for dy in 0..h {
             let line = &bgra[(y + dy) * stride + x * 4..(y + dy) * stride + (x + w) * 4];
-            acc = acc.rotate_left(7) ^ xxh3_64(line);
+            let line_h = xxh3_64(line);
+            acc = acc
+                .rotate_left(13)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ line_h.wrapping_add(dy as u64);
         }
         acc
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_rect(
+    fn encode_rect_jpeg(
         &mut self,
         bgra: &[u8],
         stride: usize,
@@ -178,14 +220,37 @@ impl DirtyTileEncoder {
             payload: jpeg_bytes,
         })
     }
-}
 
-trait VecAssignExt<T> {
-    fn assign(&mut self, values: Vec<T>);
-}
-
-impl<T> VecAssignExt<T> for Vec<T> {
-    fn assign(&mut self, values: Vec<T>) {
-        *self = values;
+    fn encode_rect_lz4(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        rx: usize,
+        ry: usize,
+        rw: usize,
+        rh: usize,
+    ) -> VideoTile {
+        let needed = rw * rh * 4;
+        self.rgba_scratch.clear();
+        if self.rgba_scratch.capacity() < needed {
+            self.rgba_scratch.reserve(needed);
+        }
+        for row in 0..rh {
+            let line = &bgra[(ry + row) * stride + rx * 4..(ry + row) * stride + (rx + rw) * 4];
+            for px in line.as_chunks::<4>().0 {
+                self.rgba_scratch.push(px[2]); // R
+                self.rgba_scratch.push(px[1]); // G
+                self.rgba_scratch.push(px[0]); // B
+                self.rgba_scratch.push(255); // A
+            }
+        }
+        let payload = lz4_flex::compress(&self.rgba_scratch);
+        VideoTile {
+            x: rx as u16,
+            y: ry as u16,
+            width: rw as u16,
+            height: rh as u16,
+            payload,
+        }
     }
 }

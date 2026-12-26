@@ -356,6 +356,7 @@ pub fn spawn_verified_host_session(
                                     monitor_index,
                                     has_changes,
                                     bgra,
+                                    bgra_lz4: _,
                                     cursor_x_norm,
                                     cursor_y_norm,
                                     cursor_visible,

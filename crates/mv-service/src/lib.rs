@@ -8,10 +8,25 @@ pub use agent_ipc::{
 };
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 pub const SERVICE_NAME: &str = "MinViewerService";
 pub const SERVICE_DISPLAY_NAME: &str = "MinViewer Remote Control System Service";
 pub const LEGACY_SERVICE_NAME: &str = "PreViewerService";
+
+/// Kiểm tra đường dẫn tệp thực thi có nằm trong thư mục được bảo vệ bởi Administrator (`Program Files`) hay không.
+/// Chống leo thang đặc quyền cục bộ lên `NT AUTHORITY\SYSTEM` khi đăng ký `MinViewerService`.
+pub fn is_admin_protected_service_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_svc::is_admin_protected_install_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
 
 /// Trạng thái cài đặt & vận hành của Dịch vụ Hệ thống Windows (hỗ trợ UAC & Màn hình khóa)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +136,18 @@ pub fn stop_service_if_running() -> Result<bool, String> {
     #[cfg(not(windows))]
     {
         Ok(false)
+    }
+}
+
+/// Dừng `MinViewerService` phục vụ nâng cấp nhị phân tại chỗ (không xóa đăng ký dịch vụ để tránh `ERROR_SERVICE_MARKED_FOR_DELETE`).
+pub fn stop_service_for_upgrade() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_svc::stop_service_for_upgrade()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React from "react";
 import { Check } from "lucide-react";
 import type { PerformanceMode } from "../../types/protocol";
 
@@ -286,13 +286,12 @@ interface BrandMarkProps {
 }
 
 /**
- * MinViewer Portal emblem synced with assets/brand/icon-app.svg, framed cleanly without neon glow.
+ * MinViewer MinLogo v2.0 Brand Mark — crisp emblem without neon glow.
  */
 export const BrandMark: React.FC<BrandMarkProps> = ({
   variant = "default",
   size = "sm",
 }) => {
-  const uid = useId().replace(/:/g, "");
   const isMaint = variant === "maintenance";
   const box =
     size === "lg"
@@ -303,119 +302,16 @@ export const BrandMark: React.FC<BrandMarkProps> = ({
 
   return (
     <div
-      className={`${box} relative flex items-center justify-center shrink-0 overflow-hidden ring-1 ring-inset ring-white/10`}
+      className={`${box} relative flex items-center justify-center shrink-0 overflow-hidden border border-mv-subtle shadow-sm ${
+        isMaint ? "grayscale opacity-85" : ""
+      }`}
     >
-      <svg
-        viewBox="0 0 64 64"
-        fill="none"
-        className="w-full h-full block"
-        aria-hidden="true"
-      >
-        <defs>
-          <clipPath id={`bm-clip-${uid}`}>
-            <rect x="0" y="0" width="64" height="64" rx="16" />
-          </clipPath>
-          <linearGradient
-            id={`bm-base-${uid}`}
-            x1="0"
-            y1="0"
-            x2="64"
-            y2="64"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor={isMaint ? "#1e293b" : "#15223e"} />
-            <stop offset="52%" stopColor={isMaint ? "#0f172a" : "#0c1428"} />
-            <stop offset="100%" stopColor="#070b14" />
-          </linearGradient>
-          <radialGradient id={`bm-ind-${uid}`} cx="0.24" cy="0.2" r="0.62">
-            <stop
-              offset="0%"
-              stopColor={isMaint ? "#64748b" : "#3b82f6"}
-              stopOpacity={isMaint ? "0.42" : "0.85"}
-            />
-            <stop
-              offset="48%"
-              stopColor={isMaint ? "#334155" : "#2563eb"}
-              stopOpacity={isMaint ? "0.18" : "0.4"}
-            />
-            <stop offset="100%" stopColor="#070b14" stopOpacity="0" />
-          </radialGradient>
-          <radialGradient id={`bm-cyn-${uid}`} cx="0.82" cy="0.24" r="0.58">
-            <stop
-              offset="0%"
-              stopColor={isMaint ? "#94a3b8" : "#38bdf8"}
-              stopOpacity={isMaint ? "0.24" : "0.75"}
-            />
-            <stop offset="100%" stopColor="#070b14" stopOpacity="0" />
-          </radialGradient>
-          <linearGradient
-            id={`bm-pane-${uid}`}
-            x1="-16"
-            y1="-12"
-            x2="16"
-            y2="12"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop
-              offset="0%"
-              stopColor={isMaint ? "#334155" : "#1d4ed8"}
-              stopOpacity="0.45"
-            />
-            <stop
-              offset="52%"
-              stopColor={isMaint ? "#64748b" : "#38bdf8"}
-              stopOpacity="0.34"
-            />
-            <stop
-              offset="100%"
-              stopColor={isMaint ? "#e2e8f0" : "#e0f2fe"}
-              stopOpacity="0.72"
-            />
-          </linearGradient>
-        </defs>
-
-        <g clipPath={`url(#bm-clip-${uid})`}>
-          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-base-${uid})`} />
-          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-ind-${uid})`} />
-          <rect x="0" y="0" width="64" height="64" fill={`url(#bm-cyn-${uid})`} />
-
-          <g transform="translate(26 28) skewY(-10)">
-            <rect
-              x="-15"
-              y="-11"
-              width="30"
-              height="22"
-              rx="4"
-              fill={isMaint ? "#1e293b" : "#1e3a8a"}
-              fillOpacity="0.72"
-              stroke={isMaint ? "#94a3b8" : "#bfdbfe"}
-              strokeOpacity="0.55"
-              strokeWidth="1.7"
-            />
-          </g>
-
-          <g transform="translate(36 35.5) skewY(-10)">
-            <rect
-              x="-15.5"
-              y="-11.5"
-              width="31"
-              height="23"
-              rx="4.2"
-              fill={`url(#bm-pane-${uid})`}
-              stroke="#ffffff"
-              strokeOpacity="0.92"
-              strokeWidth="1.9"
-            />
-            <path
-              d="M-3 -3.5 L7.2 1.6 C8.3 2.1 8 3.6 6.8 3.9 L2.6 4.9 L1.1 9.1 C0.7 10.2 -0.9 10.3 -1.4 9.2 L-4.3 -2 C-4.7 -3.1 -4 -4 -3 -3.5 Z"
-              fill={isMaint ? "#e2e8f0" : "#7dd3fc"}
-              stroke="#ffffff"
-              strokeWidth="0.9"
-              strokeLinejoin="round"
-            />
-          </g>
-        </g>
-      </svg>
+      <img
+        src="/minviewer-logo.png"
+        alt="MinViewer"
+        draggable={false}
+        className="w-full h-full object-cover block"
+      />
     </div>
   );
 };

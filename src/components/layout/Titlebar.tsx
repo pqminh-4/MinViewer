@@ -108,17 +108,18 @@ export const Titlebar: React.FC<Props> = ({
         <button
           type="button"
           onClick={onToggleTheme}
+          aria-label="Toggle theme"
           title={
             isLight
-              ? "Chuyển sang giao diện Tối (Obsidian Studio)"
-              : "Chuyển sang giao diện Sáng (Paper Studio)"
+              ? "Chuyển sang giao diện Tối (Deep Sky Slate)"
+              : "Chuyển sang giao diện Sáng (Warm Porcelain)"
           }
-          className="h-7 w-7 mr-1.5 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
+          className="h-7 w-7 mr-1.5 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg cursor-pointer"
         >
           {isLight ? (
-            <Moon className="w-3.5 h-3.5" />
+            <Moon className="w-3.5 h-3.5 text-slate-600" />
           ) : (
-            <Sun className="w-3.5 h-3.5" />
+            <Sun className="w-3.5 h-3.5 text-amber-400" />
           )}
         </button>
 

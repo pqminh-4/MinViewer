@@ -12,3 +12,4 @@ openh264 = { version = "0.9", features = ["source"] }
 thiserror = "2.0"
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zune-jpeg = "0.4"

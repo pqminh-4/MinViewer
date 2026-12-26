@@ -629,20 +629,20 @@ export const HomeDashboard: React.FC = () => {
               <nav className="space-y-1">
                 {(
                   [
-                    ["remote", MonitorSmartphone, "Điều khiển", 0],
-                    ["contacts", BookUser, "Thiết bị đã lưu", savedPeersCount],
-                    ["transfer", FolderSync, "Truyền tệp", 0],
-                    ["audit", History, "Nhật ký", 0],
-                    ["settings", Settings, "Cài đặt", 0],
-                  ] as Array<[NavTab, React.ElementType, string, number]>
-                ).map(([key, Icon, label, count]) => {
+                    ["remote", MonitorSmartphone, "Điều khiển", 0, "text-sky-500"],
+                    ["contacts", BookUser, "Thiết bị đã lưu", savedPeersCount, "text-indigo-400"],
+                    ["transfer", FolderSync, "Truyền tệp", 0, "text-emerald-500"],
+                    ["audit", History, "Nhật ký", 0, "text-amber-500"],
+                    ["settings", Settings, "Cài đặt", 0, "text-slate-400"],
+                  ] as Array<[NavTab, React.ElementType, string, number, string]>
+                ).map(([key, Icon, label, count, iconTint]) => {
                   const active = activeTab === key;
                   return (
                     <button
                       key={key}
                       type="button"
                       onClick={() => setActiveTab(key)}
-                      className={`w-full px-2.5 py-2 rounded-lg text-[13px] flex items-center justify-between gap-2 transition-colors duration-100 cursor-pointer border ${
+                      className={`w-full px-2.5 py-2 rounded-lg text-[13px] flex items-center justify-between gap-2 cursor-pointer border ${
                         active
                           ? "bg-mv-panel text-mv-fg font-semibold border-mv-subtle shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
                           : "border-transparent text-mv-secondary font-medium hover:text-mv-fg hover:bg-mv-hover"
@@ -651,7 +651,7 @@ export const HomeDashboard: React.FC = () => {
                       <span className="flex items-center gap-2.5 min-w-0">
                         <Icon
                           className={`w-4 h-4 shrink-0 ${
-                            active ? "text-mv-accent-fg" : "text-mv-muted"
+                            active ? iconTint : "text-mv-muted"
                           }`}
                         />
                         <span className="truncate">{label}</span>

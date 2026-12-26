@@ -15,6 +15,7 @@ use windows::{
                 D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
             },
             Dxgi::{
+                Common::DXGI_FORMAT_B8G8R8A8_UNORM,
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
                 IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -138,8 +139,14 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorDescriptor> {
         });
     }
 
-    // Đưa màn hình chính lên đầu hoặc đảm bảo luôn có tối thiểu 1 mục nếu chạy trong môi trường ảo hóa
-    if list.is_empty() {
+    // Đưa màn hình chính lên đầu (index 0) để đồng nhất hoàn toàn giữa Host và Viewer,
+    // hoặc đảm bảo luôn có tối thiểu 1 mục nếu chạy trong môi trường ảo hóa
+    if !list.is_empty() {
+        list.sort_by_key(|m| !m.is_primary);
+        for (i, m) in list.iter_mut().enumerate() {
+            m.index = i as u8;
+        }
+    } else {
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1280) as u32;
@@ -268,6 +275,11 @@ impl DxgiPipeline {
             }
             let _guard = FrameReleaseGuard(&self.duplication);
 
+            // Bỏ qua cập nhật chỉ có con trỏ chuột (LastPresentTime == 0) để không tốn GPU->CPU CopyResource vô ích
+            if frame_info.LastPresentTime == 0 && !frame_buf.is_empty() {
+                return Ok(false);
+            }
+
             let Some(res) = resource else {
                 return Ok(false);
             };
@@ -275,15 +287,25 @@ impl DxgiPipeline {
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             gpu_tex.GetDesc(&mut tex_desc);
 
+            // Chặn vỡ màu trên màn hình HDR 16-bit float / 10-bit: tự động rơi về GDI BitBlt 32bpp BGRA chuẩn
+            if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_NOTIMPL,
+                    "DXGI surface format is not BGRA8",
+                ));
+            }
+
             self.width = tex_desc.Width;
             self.height = tex_desc.Height;
 
-            // Tạo lại Staging Texture đọc từ CPU nếu chưa có hoặc đổi độ phân giải
+            // Tạo lại Staging Texture đọc từ CPU nếu chưa có hoặc đổi độ phân giải/định dạng
             let recreate_staging = match &self.staging {
                 Some(st) => {
                     let mut st_desc = D3D11_TEXTURE2D_DESC::default();
                     st.GetDesc(&mut st_desc);
-                    st_desc.Width != tex_desc.Width || st_desc.Height != tex_desc.Height
+                    st_desc.Width != tex_desc.Width
+                        || st_desc.Height != tex_desc.Height
+                        || st_desc.Format != tex_desc.Format
                 }
                 None => true,
             };
@@ -306,20 +328,42 @@ impl DxgiPipeline {
                 self.staging = new_st;
             }
 
-            let staging = self.staging.as_ref().expect("staging initialized");
+            let Some(staging) = self.staging.as_ref() else {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "Missing DXGI staging texture",
+                ));
+            };
             self.context.CopyResource(staging, &gpu_tex);
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
 
+            struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+            impl Drop for UnmapGuard<'_> {
+                fn drop(&mut self) {
+                    unsafe {
+                        self.0.Unmap(self.1, 0);
+                    }
+                }
+            }
+            let _unmap_guard = UnmapGuard(&self.context, staging);
+
             let dst_stride = (self.width as usize) * 4;
+            let src_pitch = mapped.RowPitch as usize;
+            if mapped.pData.is_null() || src_pitch < dst_stride {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_POINTER,
+                    "Invalid mapped DXGI row pitch or pointer",
+                ));
+            }
+
             let total_bytes = dst_stride * (self.height as usize);
             if frame_buf.len() != total_bytes {
                 frame_buf.resize(total_bytes, 0);
             }
 
-            let src_pitch = mapped.RowPitch as usize;
             let src_base = mapped.pData as *const u8;
             if src_pitch == dst_stride {
                 std::ptr::copy_nonoverlapping(src_base, frame_buf.as_mut_ptr(), total_bytes);
@@ -331,7 +375,6 @@ impl DxgiPipeline {
                 }
             }
 
-            self.context.Unmap(staging, 0);
             Ok(true)
         }
     }
@@ -345,9 +388,8 @@ pub struct WindowsScreenCapturer {
     dxgi: Option<DxgiPipeline>,
     dxgi_cooldown_frames: u32,
     frame_buf: Vec<u8>,
-    last_width: u32,
-    last_height: u32,
     last_cursor_hash: u64,
+    last_hcursor: isize,
 }
 
 // Các con trỏ COM bên trong DxgiPipeline chỉ được truy cập tuần tự trên luồng Capture riêng biệt thông qua &mut self
@@ -369,9 +411,8 @@ impl WindowsScreenCapturer {
             dxgi: None,
             dxgi_cooldown_frames: 0,
             frame_buf: Vec::new(),
-            last_width: 0,
-            last_height: 0,
             last_cursor_hash: 0,
+            last_hcursor: 0,
         };
         cap.try_init_dxgi();
         Ok(cap)
@@ -512,8 +553,6 @@ impl WindowsScreenCapturer {
                 return Err(CaptureError::Platform("GetDIBits returned 0 scanlines".into()));
             }
 
-            self.last_width = width;
-            self.last_height = height;
             Ok(())
         }
     }
@@ -526,6 +565,7 @@ impl ScreenCapturer for WindowsScreenCapturer {
 
     fn refresh_monitors(&mut self) -> Result<Vec<MonitorDescriptor>, CaptureError> {
         self.monitors = enumerate_windows_monitors();
+        self.frame_buf.clear();
         self.try_init_dxgi();
         Ok(self.monitors.clone())
     }
@@ -538,9 +578,15 @@ impl ScreenCapturer for WindowsScreenCapturer {
         }
         if self.selected_monitor != monitor_index {
             self.selected_monitor = monitor_index;
+            // Xóa bộ đệm cũ để tránh đứng hình khi chuyển sang màn hình cùng độ phân giải
+            self.frame_buf.clear();
             self.try_init_dxgi();
         }
         Ok(())
+    }
+
+    fn invalidate_frame_cache(&mut self) {
+        self.frame_buf.clear();
     }
 
     fn capture_next_frame(&mut self) -> Result<CapturedFrame<'_>, CaptureError> {
@@ -558,11 +604,9 @@ impl ScreenCapturer for WindowsScreenCapturer {
         if let Some(ref mut pipe) = self.dxgi {
             match pipe.acquire_into(&mut self.frame_buf) {
                 Ok(changed) => {
-                    let w = pipe.width & !1;
-                    let h = pipe.height & !1;
+                    let w = (pipe.width & !1).max(2);
+                    let h = (pipe.height & !1).max(2);
                     let stride = (pipe.width as usize) * 4;
-                    self.last_width = w;
-                    self.last_height = h;
                     return Ok(CapturedFrame {
                         width: w,
                         height: h,
@@ -578,8 +622,8 @@ impl ScreenCapturer for WindowsScreenCapturer {
                     // Giữ nguyên phiên DXGI đang sống! Nếu đã có khung hình trước đó thì báo 0 thay đổi ngay lập tức
                     let expected_len = (pipe.width as usize) * (pipe.height as usize) * 4;
                     if self.frame_buf.len() == expected_len && expected_len > 0 {
-                        let w = pipe.width & !1;
-                        let h = pipe.height & !1;
+                        let w = (pipe.width & !1).max(2);
+                        let h = (pipe.height & !1).max(2);
                         let stride = (pipe.width as usize) * 4;
                         return Ok(CapturedFrame {
                             width: w,
@@ -636,14 +680,28 @@ impl ScreenCapturer for WindowsScreenCapturer {
 
             let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
             let pt: POINT = ci.ptScreenPos;
+            let in_bounds =
+                pt.x >= vx && pt.x < vx + vw as i32 && pt.y >= vy && pt.y < vy + vh as i32;
             let x_norm = ((pt.x - vx) as f32 / (vw as f32)).clamp(0.0, 1.0);
             let y_norm = ((pt.y - vy) as f32 / (vh as f32)).clamp(0.0, 1.0);
 
-            if !visible || ci.hCursor.is_invalid() {
+            if !visible || !in_bounds || ci.hCursor.is_invalid() {
                 return Some(CapturedCursor {
                     x_norm,
                     y_norm,
                     visible: false,
+                    shape_hash: self.last_cursor_hash,
+                    new_shape: None,
+                });
+            }
+
+            // Cache hCursor để loại bỏ hoàn toàn 60 FPS GDI GetIconInfo/GetDIBits khi hình dạng con trỏ không đổi
+            let raw_hcursor = ci.hCursor.0 as isize;
+            if raw_hcursor == self.last_hcursor && self.last_cursor_hash != 0 {
+                return Some(CapturedCursor {
+                    x_norm,
+                    y_norm,
+                    visible: true,
                     shape_hash: self.last_cursor_hash,
                     new_shape: None,
                 });
@@ -655,7 +713,7 @@ impl ScreenCapturer for WindowsScreenCapturer {
                 return Some(CapturedCursor {
                     x_norm,
                     y_norm,
-                    visible,
+                    visible: true,
                     shape_hash: self.last_cursor_hash,
                     new_shape: None,
                 });
@@ -670,6 +728,7 @@ impl ScreenCapturer for WindowsScreenCapturer {
             }
 
             if let Some((w, h, rgba)) = shape_opt {
+                self.last_hcursor = raw_hcursor;
                 let hash = xxh3_64(&rgba) ^ ((ii.xHotspot as u64) << 16) ^ (ii.yHotspot as u64);
                 let new_shape = if hash != self.last_cursor_hash {
                     self.last_cursor_hash = hash;
@@ -728,9 +787,14 @@ unsafe fn extract_icon_rgba(ii: &ICONINFO) -> Option<(u16, u16, Vec<u8>)> {
             && bm.bmWidth > 0
             && bm.bmHeight > 0
         {
-            let w = bm.bmWidth as u32;
-            let h = bm.bmHeight as u32;
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let w = bm.bmWidth as usize;
+            let h = bm.bmHeight as usize;
+            let Some(byte_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return None;
+            };
+            let mut bgra = vec![0u8; byte_len];
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -747,17 +811,41 @@ unsafe fn extract_icon_rgba(ii: &ICONINFO) -> Option<(u16, u16, Vec<u8>)> {
                 mem_dc,
                 ii.hbmColor,
                 0,
-                h,
+                h as u32,
                 Some(bgra.as_mut_ptr() as *mut _),
                 &mut bmi,
                 DIB_RGB_COLORS,
             ) > 0
             {
                 let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
-                for px in bgra.as_chunks_mut::<4>().0 {
+                // Với con trỏ màu cũ không có kênh alpha, dùng hbmMask để giữ nguyên viền đen đục
+                let mask_opt = if !has_alpha && !ii.hbmMask.is_invalid() {
+                    let mut m_buf = vec![0u8; byte_len];
+                    if GetDIBits(
+                        mem_dc,
+                        ii.hbmMask,
+                        0,
+                        h as u32,
+                        Some(m_buf.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    ) > 0
+                    {
+                        Some(m_buf)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     px.swap(0, 2); // BGRA -> RGBA
-                    if !has_alpha && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
-                        px[3] = 255;
+                    if !has_alpha {
+                        let opaque = match &mask_opt {
+                            Some(m) => m[idx * 4] < 128 || px[0] != 0 || px[1] != 0 || px[2] != 0,
+                            None => px[0] != 0 || px[1] != 0 || px[2] != 0,
+                        };
+                        px[3] = if opaque { 255 } else { 0 };
                     }
                 }
                 Some((w as u16, h as u16, bgra))
@@ -824,8 +912,10 @@ unsafe fn extract_icon_rgba(ii: &ICONINFO) -> Option<(u16, u16, Vec<u8>)> {
                             out.copy_from_slice(&[255, 255, 255, 255]);
                         }
                         (true, true) => {
-                            // Đảo màu nền (hiển thị viền đen trắng nổi bật cho I-Beam)
-                            if (i % 2) == 0 {
+                            // Đảo màu nền theo mẫu bàn cờ (x + y) % 2 để nét dọc 1px của con trỏ I-Beam luôn nổi bật trên cả nền sáng & tối
+                            let cx = i % (w as usize);
+                            let cy = i / (w as usize);
+                            if (cx + cy).is_multiple_of(2) {
                                 out.copy_from_slice(&[15, 23, 42, 235]);
                             } else {
                                 out.copy_from_slice(&[255, 255, 255, 235]);

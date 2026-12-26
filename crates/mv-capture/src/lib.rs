@@ -53,6 +53,8 @@ pub trait ScreenCapturer: Send {
     fn select_monitor(&mut self, monitor_index: Option<u8>) -> Result<(), CaptureError>;
     fn capture_next_frame(&mut self) -> Result<CapturedFrame<'_>, CaptureError>;
     fn capture_cursor(&mut self) -> Option<CapturedCursor>;
+    /// Xóa bộ đệm khung trước đó để ép lần chụp kế tiếp luôn trả về khung hình mới nhất (khi đổi màn hình / RequestKeyframe)
+    fn invalidate_frame_cache(&mut self) {}
 }
 
 /// Khởi tạo bộ chụp màn hình tối ưu theo hệ điều hành hiện tại

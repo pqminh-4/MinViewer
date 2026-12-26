@@ -35,7 +35,17 @@ fn get_arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|idx| args.get(idx + 1))
+        .filter(|val| !val.starts_with("--"))
         .cloned()
+}
+
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn iso8601_utc_now() -> String {
@@ -94,8 +104,9 @@ fn run_keygen(args: &[String]) -> Result<(), String> {
     let mut secret_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut secret_bytes);
     let sk = SigningKey::from_bytes(&secret_bytes);
-    let secret_hex = hex::encode(sk.to_bytes());
+    let mut secret_hex = hex::encode(sk.to_bytes());
     let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    zeroize_slice(&mut secret_bytes);
 
     if let Some(parent) = secret_out.parent() {
         fs::create_dir_all(parent)
@@ -106,8 +117,9 @@ fn run_keygen(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
     }
 
-    fs::write(&secret_out, format!("{secret_hex}\n"))
-        .map_err(|e| format!("Lỗi lưu khóa bí mật {}: {e}", secret_out.display()))?;
+    let write_res = fs::write(&secret_out, format!("{secret_hex}\n"));
+    zeroize_slice(unsafe { secret_hex.as_bytes_mut() });
+    write_res.map_err(|e| format!("Lỗi lưu khóa bí mật {}: {e}", secret_out.display()))?;
     fs::write(&pub_out, format!("{pub_hex}\n"))
         .map_err(|e| format!("Lỗi lưu khóa công khai {}: {e}", pub_out.display()))?;
 
@@ -158,11 +170,10 @@ fn run_sync_pubkey(args: &[String]) -> Result<(), String> {
 fn run_sign(args: &[String]) -> Result<(), String> {
     let sk = load_signing_key(args)?;
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
-    let version = get_arg_value(args, "--version")
-        .ok_or_else(|| "Thiếu tham số bắt buộc --version <x.y.z>".to_string())?
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let version_raw = get_arg_value(args, "--version")
+        .ok_or_else(|| "Thiếu tham số bắt buộc --version <x.y.z>".to_string())?;
+    let parsed_ver = mv_updater::parse_clean_semver(&version_raw)?;
+    let version = parsed_ver.to_string();
 
     let setup_path = PathBuf::from(
         get_arg_value(args, "--setup")
@@ -177,7 +188,9 @@ fn run_sign(args: &[String]) -> Result<(), String> {
     );
 
     let base_url = if let Some(custom_base) = get_arg_value(args, "--base-url") {
-        custom_base.trim_end_matches('/').to_string()
+        let trimmed = custom_base.trim().trim_end_matches('/').to_string();
+        mv_updater::validate_allowed_update_url(&trimmed)?;
+        trimmed
     } else {
         let repo = get_arg_value(args, "--repo")
             .or_else(|| std::env::var("MV_GITHUB_REPO").ok())

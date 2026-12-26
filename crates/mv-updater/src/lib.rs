@@ -60,17 +60,30 @@ pub struct UpdateDownloadProgress {
     pub speed_mbps: f64,
 }
 
+/// Giới hạn dung lượng tối đa cho tệp manifest `latest.json` (chống OOM từ máy chủ lỗi/giả mạo)
+const MAX_MANIFEST_BODY_BYTES: usize = 256 * 1024;
+
 fn ensure_rustls_ring_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+fn build_http_client(timeout: Duration, allow_local_http: bool) -> Result<reqwest::Client, String> {
     ensure_rustls_ring_provider();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Quá số lần chuyển hướng HTTP tối đa (5)");
+        }
+        if let Err(err) = validate_allowed_update_url_with_mode(attempt.url().as_str(), allow_local_http) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .user_agent(format!(
             "MinViewer-Updater/{} (Windows; x86_64)",
             env!("CARGO_PKG_VERSION")
         ))
+        .redirect(policy)
         .connect_timeout(Duration::from_secs(8))
         .timeout(timeout)
         .build()
@@ -100,19 +113,22 @@ pub fn resolve_manifest_url(custom_setting_url: Option<&str>) -> Result<String, 
     Ok(candidate)
 }
 
-fn is_loopback_http_url(lower: &str) -> bool {
-    lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://127.0.0.1/")
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://localhost/")
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == "::1"
 }
 
 fn is_local_http_update_allowed(using_custom_test_key: bool) -> bool {
-    cfg!(test)
-        || using_custom_test_key
-        || std::env::var("MINVIEWER_ALLOW_LOCAL_HTTP_UPDATE")
-            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+    if cfg!(test) {
+        return true;
+    }
+    if cfg!(debug_assertions) {
+        return using_custom_test_key
+            || std::env::var("MINVIEWER_ALLOW_LOCAL_HTTP_UPDATE")
+                .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+    }
+    false
 }
 
 pub fn validate_allowed_update_url(url: &str) -> Result<(), String> {
@@ -123,14 +139,26 @@ fn validate_allowed_update_url_with_mode(
     url: &str,
     using_custom_test_key: bool,
 ) -> Result<(), String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Ok(());
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|e| format!("Đường dẫn cập nhật không hợp lệ: {e}"))?;
+
+    // Chặn tuyệt đối userinfo (vd: http://127.0.0.1:80@evil.com/...)
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Đường dẫn cập nhật không được chứa thông tin xác thực URL (userinfo).".into());
     }
-    if is_loopback_http_url(&lower) && is_local_http_update_allowed(using_custom_test_key) {
-        return Ok(());
+
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Đường dẫn cập nhật thiếu tên máy chủ (host).".to_string())?;
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) && is_local_http_update_allowed(using_custom_test_key) => {
+            Ok(())
+        }
+        _ => Err("Đường dẫn cập nhật bắt buộc sử dụng giao thức bảo mật HTTPS.".into()),
     }
-    Err("Đường dẫn cập nhật bắt buộc sử dụng giao thức bảo mật HTTPS.".into())
 }
 
 pub fn parse_clean_semver(raw: &str) -> Result<Version, String> {
@@ -145,6 +173,13 @@ pub fn is_newer_version(current_ver: &str, candidate_ver: &str) -> Result<bool, 
 }
 
 pub fn updates_staging_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("MinViewer").join("Updates");
+        }
+    }
     std::env::temp_dir().join("MinViewer-Updates")
 }
 
@@ -176,19 +211,24 @@ pub fn cleanup_updater_artifacts_on_startup() {
     let stale_threshold = Duration::from_secs(2 * 3600);
     let now = SystemTime::now();
 
-    let staging = updates_staging_dir();
-    if staging.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&staging) {
-            for entry in entries.flatten() {
-                let is_stale = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|mtime| now.duration_since(mtime).ok())
-                    .map(|age| age >= stale_threshold)
-                    .unwrap_or(false);
-                if is_stale {
-                    let _ = std::fs::remove_file(entry.path());
+    let staging_dirs = [
+        updates_staging_dir(),
+        temp_root.join("MinViewer-Updates"),
+    ];
+    for staging in staging_dirs {
+        if staging.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&staging) {
+                for entry in entries.flatten() {
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .map(|age| age >= stale_threshold)
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
@@ -244,9 +284,9 @@ pub async fn check_for_update_with_pubkey(
 ) -> Result<Option<UpdateAvailableInfo>, String> {
     let custom_test_key = pubkey_hex.trim() != PINNED_UPDATER_PUBKEY_HEX.trim();
     validate_allowed_update_url_with_mode(manifest_url, custom_test_key)?;
-    let client = build_http_client(Duration::from_secs(12))?;
+    let client = build_http_client(Duration::from_secs(12), custom_test_key)?;
 
-    let resp = client
+    let mut resp = client
         .get(manifest_url)
         .send()
         .await
@@ -259,9 +299,25 @@ pub async fn check_for_update_with_pubkey(
         ));
     }
 
-    let manifest: ReleaseManifest = resp
-        .json()
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_MANIFEST_BODY_BYTES {
+            return Err("Tệp thông tin phiên bản (latest.json) vượt quá giới hạn 256 KiB.".into());
+        }
+    }
+
+    let mut body_buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu tệp thông tin phiên bản: {e}"))?
+    {
+        if body_buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BODY_BYTES {
+            return Err("Tệp thông tin phiên bản (latest.json) vượt quá giới hạn 256 KiB.".into());
+        }
+        body_buf.extend_from_slice(&chunk);
+    }
+
+    let manifest: ReleaseManifest = serde_json::from_slice(&body_buf)
         .map_err(|e| format!("Định dạng tệp thông tin phiên bản (latest.json) không hợp lệ: {e}"))?;
 
     let clean_remote_ver = manifest
@@ -385,7 +441,7 @@ where
     let _ = tokio::fs::remove_file(&part_path).await;
 
     // Cho phép thời gian tải tối đa 15 phút trên đường truyền chậm
-    let client = build_http_client(Duration::from_secs(15 * 60))?;
+    let client = build_http_client(Duration::from_secs(15 * 60), custom_test_key)?;
     let mut resp = client
         .get(&info.download_url)
         .send()
@@ -407,7 +463,9 @@ where
     let mut downloaded: u64 = 0;
     let total = info.size_bytes;
     let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let mut last_emit = started
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or(started);
 
     on_progress(UpdateDownloadProgress {
         phase: UpdateProgressPhase::Downloading,
@@ -620,10 +678,12 @@ pub fn apply_verified_update(staged_exe: &Path, flavor: &InstallFlavor) -> Resul
             let target_exe = PathBuf::from(exe_path);
             replace_portable_binary_on_disk(&target_exe, staged_exe)?;
 
+            let my_pid = std::process::id().to_string();
             let mut relaunch = Command::new(&target_exe);
             if let Some(parent) = target_exe.parent() {
                 relaunch.current_dir(parent);
             }
+            relaunch.args(["--replace-instance", "--wait-pid", &my_pid]);
             if std::env::args().any(|a| a == "--portable") {
                 relaunch.arg("--portable");
             }
@@ -796,6 +856,16 @@ mod tests {
             &tampered_hash,
         )
         .is_err());
+    }
+
+    #[test]
+    fn url_validation_blocks_userinfo_and_non_loopback_http() {
+        assert!(validate_allowed_update_url("https://github.com/pqminh-4/MinViewer/releases/latest/download/latest.json").is_ok());
+        assert!(validate_allowed_update_url("http://127.0.0.1:80@evil.example/latest.json").is_err());
+        assert!(validate_allowed_update_url("http://localhost:8080@evil.example/latest.json").is_err());
+        assert!(validate_allowed_update_url("https://user:pass@github.com/latest.json").is_err());
+        assert!(validate_allowed_update_url("http://example.com/latest.json").is_err());
+        assert!(validate_allowed_update_url("file:///C:/Windows/win.ini").is_err());
     }
 
     #[test]
