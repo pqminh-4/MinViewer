@@ -122,7 +122,7 @@ export function getBootInfo(): BootEnvironmentInfo {
   const modeParam = params.get("mode") === "uninstall" ? "uninstall" : "setup";
   return {
     appMode: modeParam,
-    version: "0.4.0",
+    version: "0.6.0",
     defaultDeviceName: "DESKTOP-MINVIEWER",
     osVersion: "Windows 11 (24H2)",
     osLang: "vi",

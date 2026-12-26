@@ -33,7 +33,7 @@ export function formatPartnerIdDisplay(raw: string): string {
 }
 
 const DEMO_SNAPSHOT: NodeStatusSnapshot = {
-  app_version: "0.4.0",
+  app_version: "0.6.0",
   install_flavor: "Installed",
   partner_id: "842915307",
   formatted_partner_id: "842 915 307",
@@ -108,7 +108,7 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
 };
 
 const DEMO_UPDATER: UpdaterUiSnapshot = {
-  current_version: "0.4.0",
+  current_version: "0.6.0",
   install_flavor: "Installed",
   checking: false,
   downloading: false,
