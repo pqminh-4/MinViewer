@@ -191,7 +191,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                     }}
                     className={`w-full px-3 py-1.5 text-left flex items-center justify-between hover:bg-white/10 transition-colors cursor-pointer ${
                       selectedMonitor === m.index
-                        ? "text-blue-400 font-semibold bg-blue-500/15"
+                        ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
                         : "text-slate-200"
                     }`}
                   >
@@ -210,7 +210,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                     }}
                     className={`w-full px-3 py-1.5 text-left border-t border-white/10 mt-1 pt-1.5 hover:bg-white/10 cursor-pointer ${
                       selectedMonitor === null
-                        ? "text-blue-400 font-semibold bg-blue-500/15"
+                        ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
                         : "text-slate-200"
                     }`}
                   >
@@ -227,7 +227,7 @@ export const FloatingToolbar: React.FC<Props> = ({
               onClick={() =>
                 setOpenMenu(openMenu === "quality" ? null : "quality")
               }
-              className="px-2 py-1 rounded-md hover:bg-white/10 text-blue-400 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              className="px-2 py-1 rounded-md hover:bg-white/10 text-mv-accent-fg font-medium flex items-center gap-1 transition-colors cursor-pointer"
               title="Chất lượng hình ảnh & tốc độ khung hình"
             >
               <span>
@@ -258,7 +258,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                     }}
                     className={`w-full px-3 py-1.5 text-left hover:bg-white/10 transition-colors cursor-pointer ${
                       quality === q
-                        ? "text-blue-400 font-semibold bg-blue-500/15"
+                        ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
                         : "text-slate-200"
                     }`}
                   >
@@ -304,7 +304,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             onClick={onToggleViewOnly}
             className={`p-1.5 rounded-md border transition-colors disabled:opacity-35 cursor-pointer ${
               !viewOnly
-                ? "bg-blue-500/20 border-blue-400/35 text-blue-300"
+                ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                 : "border-transparent hover:bg-white/10 text-slate-400"
             }`}
             title={
@@ -324,7 +324,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             onClick={onToggleAudio}
             className={`p-1.5 rounded-md border transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer ${
               canAudio && !audioMuted
-                ? "bg-blue-500/20 border-blue-400/35 text-blue-300"
+                ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                 : "border-transparent hover:bg-white/10 text-slate-400"
             }`}
             title={
@@ -348,7 +348,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             onClick={onToggleClipboard}
             className={`p-1.5 rounded-md border transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer ${
               canClipboard && clipboardEnabled
-                ? "bg-blue-500/20 border-blue-400/35 text-blue-300"
+                ? "bg-mv-accent-soft border-mv-accent-border text-mv-accent-fg"
                 : "border-transparent hover:bg-white/10 text-slate-400"
             }`}
             title={
@@ -455,7 +455,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             className="relative px-2.5 py-1 rounded-md bg-white/8 hover:bg-white/14 border border-white/10 text-slate-100 font-medium flex items-center gap-1.5 cursor-pointer"
             title="Trò chuyện trực tiếp với đối tác"
           >
-            <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
+            <MessageSquare className="w-3.5 h-3.5 text-mv-accent-fg" />
             <span className="hidden sm:inline">Chat</span>
             {unreadChatCount > 0 && (
               <span className="min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-[10px] font-bold text-white flex items-center justify-center">

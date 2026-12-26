@@ -340,6 +340,50 @@ export const WebCodecsCanvas: React.FC<Props> = ({
             })
             .catch(() => {});
         }
+      } else if (codecId === 0x03) {
+        // Opcode 0x03: DirtyTilesLz4 đã được giải nén sẵn sang RGBA8 nguyên gốc ở Rust
+        let offset = 12;
+        const rgbaTiles: Array<{ x: number; y: number; imageData: ImageData }> = [];
+
+        for (let i = 0; i < tileCount; i++) {
+          if (offset + 12 > bytes.byteLength) break;
+          const tx = view.getUint16(offset, true);
+          const ty = view.getUint16(offset + 2, true);
+          const tw = view.getUint16(offset + 4, true);
+          const th = view.getUint16(offset + 6, true);
+          const payloadLen = view.getUint32(offset + 8, true);
+          offset += 12;
+          if (offset + payloadLen > bytes.byteLength) break;
+
+          const expectedLen = tw * th * 4;
+          if (tw > 0 && th > 0 && payloadLen === expectedLen) {
+            const rgbaCopy = new Uint8ClampedArray(
+              bytes.subarray(offset, offset + payloadLen)
+            );
+            rgbaTiles.push({
+              x: tx,
+              y: ty,
+              imageData: new ImageData(rgbaCopy, tw, th),
+            });
+          }
+          offset += payloadLen;
+        }
+
+        if (rgbaTiles.length > 0) {
+          tileRenderChain = tileRenderChain
+            .then(() => {
+              if (disposed) return;
+              ensureCanvasDimensions(frameW, frameH);
+              const vc = videoCanvasRef.current;
+              const ctx = vc?.getContext("2d", { alpha: false });
+              if (!ctx) return;
+              for (const tile of rgbaTiles) {
+                ctx.putImageData(tile.imageData, tile.x, tile.y);
+              }
+              setHasFirstFrame(true);
+            })
+            .catch(() => {});
+        }
       }
     };
 
@@ -633,9 +677,9 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       } ${viewOnly ? "cursor-default" : "cursor-none"}`}
     >
       {!hasFirstFrame && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#080a0f]">
-          <div className="w-9 h-9 rounded-full border-2 border-slate-700 border-t-blue-500 animate-spin mv-spin-essential" />
-          <p className="text-[12.5px] text-slate-300 font-medium">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-mv-canvas">
+          <div className="w-9 h-9 rounded-full border-2 border-mv-strong border-t-mv-accent animate-spin mv-spin-essential" />
+          <p className="text-[12.5px] text-mv-secondary font-medium">
             Đang đồng bộ khung hình trực tiếp P2P mã hóa đầu-cuối...
           </p>
         </div>

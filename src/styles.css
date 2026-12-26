@@ -322,6 +322,10 @@ html[data-perf="full"] .mv-surface-floating {
 
 /* Remote Session Floating Pill Toolbar — NEVER blurs over live 60 FPS video */
 .mv-toolbar-canvas {
+  --mv-accent: #2b8ae0;
+  --mv-accent-soft: rgba(43, 138, 224, 0.18);
+  --mv-accent-fg: #66b3f5;
+  --mv-accent-border: rgba(102, 179, 245, 0.34);
   background: rgba(18, 22, 29, 0.95);
   border: 1px solid rgba(255, 255, 255, 0.13);
   box-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.10);

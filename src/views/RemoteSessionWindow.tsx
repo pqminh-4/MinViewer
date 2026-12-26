@@ -275,7 +275,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
 
   return (
     <MotionConfig reducedMotion={perfMode === "low_spec" ? "always" : "user"}>
-      <div className="relative w-screen h-screen bg-[#080a0f] text-mv-fg flex flex-col overflow-hidden select-none">
+      <div className="relative w-screen h-screen bg-mv-canvas text-mv-fg flex flex-col overflow-hidden select-none">
         {summary && (
           <FloatingToolbar
             hostname={summary.host_info.hostname}
@@ -349,7 +349,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.14 }}
-              className="absolute inset-0 z-20 bg-[#0b0d11]/95 flex flex-col items-center justify-center gap-3 text-center p-6"
+              className="absolute inset-0 z-20 bg-mv-canvas/95 flex flex-col items-center justify-center gap-3 text-center p-6"
             >
               <div className="w-12 h-12 rounded-xl bg-mv-amber-soft border border-mv-amber-border flex items-center justify-center text-mv-amber-fg">
                 <EyeOff className="w-6 h-6" />

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/icon-app.svg" alt="MinViewer Logo" width="112" height="112" />
+  <img src="public/minviewer-logo.png" alt="MinViewer Logo" width="112" height="112" />
 </p>
 
 <h1 align="center">MinViewer — Điều khiển Máy tính Từ xa P2P Không Server</h1>

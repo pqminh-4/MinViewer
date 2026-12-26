@@ -576,7 +576,7 @@ const BACKDROP_OPTIONS: Array<{
     id: "acrylic",
     title: "Acrylic",
     desc: "Kính mờ xuyên thấu trực tiếp (chỉ kích hoạt ở mức Đầy đủ)",
-    swatch: "from-blue-500/35 via-sky-500/20 to-slate-900/60",
+    swatch: "from-mv-accent/35 via-mv-accent-soft to-slate-900/60",
   },
   {
     id: "solid",
@@ -822,7 +822,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     label: (
                       <span className="inline-flex items-center gap-1.5">
                         <Moon className="w-3 h-3" />
-                        Tối (Obsidian)
+                        Tối (Deep Sky Slate)
                       </span>
                     ),
                   },
@@ -831,7 +831,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     label: (
                       <span className="inline-flex items-center gap-1.5">
                         <Sun className="w-3 h-3" />
-                        Sáng (Paper)
+                        Sáng (Warm Porcelain)
                       </span>
                     ),
                   },

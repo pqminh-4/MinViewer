@@ -1,21 +1,26 @@
 use crate::{
-    decompress_zlib,
-    elevated_worker::{run_spec_with_single_uac_if_needed, ElevatedTaskSpec},
+    decompress_zlib_verified,
+    elevated_worker::{
+        remove_installed_minviewer_files_safely, run_spec_with_single_uac_if_needed,
+        write_bytes_with_retry, ElevatedTaskSpec,
+    },
     get_ui_asset,
     system_ops::{
         cleanup_legacy_previewer_user_artifacts, cleanup_stale_installer_temp_artifacts,
         cleanup_stale_minviewer_scope_artifacts, collect_boot_info, configure_user_autostart,
-        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path, has_hklm_uninstall_entry,
-        inspect_existing_installation_for_upgrade, is_current_process_elevated, pick_folder_dialog,
-        query_disk_free_bytes, register_deferred_temp_delete, start_menu_shortcut_path,
-        terminate_running_app_processes, user_appdata_minviewer_dir, wait_for_process_exit,
-        write_personalized_settings_to_dir, write_uninstall_registry, PRODUCT_REG_SUBKEY,
-        UNINSTALL_REG_SUBKEY,
+        create_windows_shortcut, delete_reg_tree, desktop_shortcut_path_for_scope,
+        has_hklm_uninstall_entry, inspect_existing_installation_for_upgrade,
+        is_current_process_elevated, is_firewall_rule_configured, pick_folder_dialog,
+        query_disk_free_bytes, register_deferred_temp_delete, start_menu_shortcut_path_for_scope,
+        terminate_running_app_processes_for_dir, user_appdata_minviewer_dir,
+        validate_managed_install_dir, wait_for_process_exit, write_personalized_settings_to_dir,
+        write_uninstall_registry, PRODUCT_REG_SUBKEY, UNINSTALL_REG_SUBKEY,
     },
     webview_guard::ensure_webview2_runtime,
     AppMode, EmbeddedPayloads, ExecutionSummary, SetupPlanPayload, APP_BUNDLE_ID,
 };
 use http::{header::CONTENT_TYPE, Response, StatusCode};
+use mv_service::is_admin_protected_service_path;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
 use std::{
@@ -185,20 +190,8 @@ pub fn show_native_error_box(title: &str, message: &str) {
     }
 }
 
-fn write_bytes_with_retry(dst: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let mut last_err = None;
-    for attempt in 0..8 {
-        match fs::write(dst, bytes) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 7 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap())
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 pub fn ensure_real_embedded_payloads(has_real: bool) -> Result<(), String> {
@@ -231,53 +224,47 @@ pub fn execute_auto_upgrade_headless(
     }
 
     let snap = inspect_existing_installation_for_upgrade(explicit_target_dir);
-    let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
-    let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
+    let target_dir = validate_managed_install_dir(&snap.target_dir)?;
 
-    terminate_running_app_processes();
-
-    let final_main_exe = snap.target_dir.join("minviewer.exe");
-    let final_uninst_exe = snap.target_dir.join("uninstall.exe");
+    let final_main_exe = target_dir.join("minviewer.exe");
+    let final_uninst_exe = target_dir.join("uninstall.exe");
+    let keep_service = snap.service_installed
+        && snap.per_machine
+        && is_admin_protected_service_path(&final_main_exe);
     let needs_admin = snap.per_machine || snap.service_installed || snap.firewall_configured;
 
     if needs_admin {
-        let staging_dir =
-            std::env::temp_dir().join(format!("mv_upgrade_stage_{}", std::process::id()));
-        fs::create_dir_all(&staging_dir)
-            .map_err(|e| format!("Không tạo được thư mục tạm nâng cấp: {e}"))?;
-        let staged_main = staging_dir.join("minviewer.exe");
-        let staged_uninst = staging_dir.join("uninstall.exe");
-        fs::write(&staged_main, &main_bytes)
-            .map_err(|e| format!("Lỗi giải nén tạm minviewer.exe: {e}"))?;
-        fs::write(&staged_uninst, &uninst_bytes)
-            .map_err(|e| format!("Lỗi giải nén tạm uninstall.exe: {e}"))?;
-
         let spec = ElevatedTaskSpec::Install {
-            staged_main_exe: staged_main.to_string_lossy().to_string(),
-            staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
-            target_install_dir: snap.target_dir.to_string_lossy().to_string(),
+            target_install_dir: target_dir.to_string_lossy().to_string(),
             per_machine_registry: snap.per_machine,
             clean_hklm_uninstall: false,
-            install_service: snap.service_installed,
+            install_service: keep_service,
             configure_firewall: snap.firewall_configured,
+            create_desktop_shortcut: snap.per_machine && snap.has_desktop_shortcut,
+            create_start_menu_shortcut: snap.per_machine && snap.has_start_menu_shortcut,
         };
 
-        let elevated_res =
-            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated());
-        let _ = fs::remove_dir_all(&staging_dir);
-        elevated_res?;
+        // Thực thi nâng quyền trực tiếp bằng payload nhúng trong chính exe đã ký (0 tệp trung gian %TEMP%)
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), Some(payloads))?;
 
         if !snap.per_machine {
+            let total_bytes = fs::metadata(&final_main_exe).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&final_uninst_exe).map(|m| m.len()).unwrap_or(0);
             #[cfg(windows)]
-            write_uninstall_registry(
-                false,
-                &snap.target_dir,
-                (main_bytes.len() + uninst_bytes.len()) as u64,
-            )?;
+            write_uninstall_registry(false, &target_dir, total_bytes)?;
         }
     } else {
-        fs::create_dir_all(&snap.target_dir)
-            .map_err(|e| format!("Không thể truy cập thư mục {}: {e}", snap.target_dir.display()))?;
+        let main_bytes =
+            decompress_zlib_verified(payloads.compressed_main_exe, payloads.main_exe_blake3)?;
+        let uninst_bytes = decompress_zlib_verified(
+            payloads.compressed_uninstall_exe,
+            payloads.uninstall_exe_blake3,
+        )?;
+        terminate_running_app_processes_for_dir(Some(&target_dir));
+
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            format!("Không thể truy cập thư mục {}: {e}", target_dir.display())
+        })?;
         write_bytes_with_retry(&final_main_exe, &main_bytes)
             .map_err(|e| format!("Không thể cập nhật {}: {e}", final_main_exe.display()))?;
         write_bytes_with_retry(&final_uninst_exe, &uninst_bytes)
@@ -286,7 +273,7 @@ pub fn execute_auto_upgrade_headless(
         #[cfg(windows)]
         write_uninstall_registry(
             false,
-            &snap.target_dir,
+            &target_dir,
             (main_bytes.len() + uninst_bytes.len()) as u64,
         )?;
     }
@@ -296,31 +283,33 @@ pub fn execute_auto_upgrade_headless(
         if snap.autostart_enabled {
             let _ = configure_user_autostart(true, &final_main_exe);
         }
-        let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-        if snap.has_desktop_shortcut {
-            if let Some(desk) = desktop_shortcut_path() {
-                let _ = create_windows_shortcut(&desk, &final_main_exe, &snap.target_dir, desc);
+        if !snap.per_machine {
+            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+            if snap.has_desktop_shortcut {
+                if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+                }
             }
-        }
-        if snap.has_start_menu_shortcut {
-            if let Some(sm) = start_menu_shortcut_path() {
-                let _ = create_windows_shortcut(&sm, &final_main_exe, &snap.target_dir, desc);
+            if snap.has_start_menu_shortcut {
+                if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+                }
             }
         }
     }
 
     if relaunch {
         let mut c = Command::new(&final_main_exe);
-        c.current_dir(&snap.target_dir);
+        c.current_dir(&target_dir);
         let _ = c.spawn();
     }
 
     Ok(ExecutionSummary {
         exe_path: final_main_exe.to_string_lossy().to_string(),
-        install_dir: snap.target_dir.to_string_lossy().to_string(),
+        install_dir: target_dir.to_string_lossy().to_string(),
         portable: false,
         portable_data_dir: None,
-        service_installed: snap.service_installed,
+        service_installed: keep_service,
         firewall_configured: snap.firewall_configured,
     })
 }
@@ -332,20 +321,24 @@ pub fn execute_setup_plan_headless_or_gui(
 ) -> Result<ExecutionSummary, String> {
     ensure_real_embedded_payloads(crate::HAS_EMBEDDED_RELEASE_PAYLOADS)?;
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            0,
-            15,
-            "Đang giải nén nhân MinViewer...",
-            "Extracting MinViewer binary...",
-        );
+    let clean_device = plan.device_name.trim();
+    if clean_device.is_empty() || clean_device.chars().count() > 64 {
+        return Err("Tên hiển thị thiết bị không hợp lệ (cần từ 1 đến 64 ký tự).".into());
     }
-
-    let main_bytes = decompress_zlib(payloads.compressed_main_exe)?;
 
     // 1. Chế độ Chạy ngay không cần cài (Portable / QuickSupport)
     if plan.mode == "portable" {
+        if let Some(p) = proxy {
+            emit_progress(
+                p,
+                0,
+                15,
+                "Đang giải nén và xác thực BLAKE3 nhân MinViewer...",
+                "Extracting & verifying MinViewer binary...",
+            );
+        }
+        let main_bytes =
+            decompress_zlib_verified(payloads.compressed_main_exe, payloads.main_exe_blake3)?;
         let portable_root = std::env::temp_dir().join("MinViewer-Portable");
         let portable_data = portable_root.join("Data");
         fs::create_dir_all(&portable_data)
@@ -354,8 +347,7 @@ pub fn execute_setup_plan_headless_or_gui(
         write_personalized_settings_to_dir(&portable_data, plan)?;
 
         let portable_exe = portable_root.join("minviewer.exe");
-        // Nếu minviewer.exe portable đang chạy sẵn thì ghi sang tệp mới hoặc ghi đè an toàn
-        let target_exe = if fs::write(&portable_exe, &main_bytes).is_ok() {
+        let target_exe = if write_bytes_with_retry(&portable_exe, &main_bytes).is_ok() {
             portable_exe
         } else {
             let alt = portable_root.join(format!("minviewer-{}.exe", std::process::id()));
@@ -385,87 +377,116 @@ pub fn execute_setup_plan_headless_or_gui(
     }
 
     // 2. Chế độ Cài đặt Cá nhân hóa (Per-User hoặc Per-Machine / Office 24-7)
-    let uninst_bytes = decompress_zlib(payloads.compressed_uninstall_exe)?;
-    let target_dir = PathBuf::from(plan.install_dir.trim());
+    let target_dir = validate_managed_install_dir(Path::new(plan.install_dir.trim()))?;
     let per_machine = plan.scope == "perMachine";
-    let clean_hklm_uninstall = !per_machine && has_hklm_uninstall_entry();
-    let needs_admin =
-        per_machine || clean_hklm_uninstall || plan.install_service || plan.configure_firewall;
+    let final_main_exe = target_dir.join("minviewer.exe");
+    let final_uninst_exe = target_dir.join("uninstall.exe");
 
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            1,
-            38,
-            "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
-            "Writing your personalized profile...",
+    if plan.install_service && (!per_machine || !is_admin_protected_service_path(&final_main_exe)) {
+        return Err(
+            "Vì lý do bảo mật chống leo thang đặc quyền SYSTEM, Dịch vụ MinViewerService chỉ được phép cài đặt khi chọn phạm vi Toàn máy (Program Files)."
+                .into(),
         );
     }
 
-    // Dừng tiến trình đang chạy và dọn sạch tàn dư bản PreViewer cũ hoặc scope HKCU cũ (nếu nâng lên perMachine)
-    terminate_running_app_processes();
-    cleanup_legacy_previewer_user_artifacts(&target_dir);
-    if per_machine {
-        cleanup_stale_minviewer_scope_artifacts(false, &target_dir);
+    const REQUIRED_BYTES: u64 = 32 * 1024 * 1024;
+    let free_bytes = query_disk_free_bytes(&target_dir);
+    if free_bytes > 0 && free_bytes < REQUIRED_BYTES {
+        return Err(format!(
+            "Ổ đĩa đích không đủ dung lượng trống (còn {}, cần tối thiểu {}).",
+            format_mb(free_bytes),
+            format_mb(REQUIRED_BYTES)
+        ));
     }
 
-    // Luôn ghi cấu hình cá nhân hóa vào %APPDATA%\MinViewer dưới quyền User thực
-    let user_data_dir = user_appdata_minviewer_dir();
-    write_personalized_settings_to_dir(&user_data_dir, plan)?;
-
-    let final_main_exe = target_dir.join("minviewer.exe");
-    let final_uninst_exe = target_dir.join("uninstall.exe");
+    let clean_hklm_uninstall = !per_machine && has_hklm_uninstall_entry();
+    let needs_admin =
+        per_machine || clean_hklm_uninstall || plan.install_service || plan.configure_firewall;
 
     if needs_admin {
         if let Some(p) = proxy {
             emit_progress(
                 p,
-                2,
-                62,
-                "Đang cấu hình tệp hệ thống, dịch vụ UAC & tường lửa...",
-                "Configuring system files, UAC service & firewall...",
+                1,
+                38,
+                "Đang xin quyền Administrator và cấu hình tệp hệ thống, dịch vụ UAC & tường lửa...",
+                "Requesting elevation and configuring system files, UAC service & firewall...",
             );
         }
 
-        let staging_dir = std::env::temp_dir().join(format!("mv_stage_{}", std::process::id()));
-        fs::create_dir_all(&staging_dir)
-            .map_err(|e| format!("Không tạo được thư mục tạm staging: {e}"))?;
-        let staged_main = staging_dir.join("minviewer.exe");
-        let staged_uninst = staging_dir.join("uninstall.exe");
-        fs::write(&staged_main, &main_bytes)
-            .map_err(|e| format!("Lỗi ghi tệp tạm minviewer.exe: {e}"))?;
-        fs::write(&staged_uninst, &uninst_bytes)
-            .map_err(|e| format!("Lỗi ghi tệp tạm uninstall.exe: {e}"))?;
-
+        // Chạy tác vụ nâng quyền TRƯỚC mọi thay đổi phía người dùng: hủy UAC không làm hỏng bản cài cũ!
         let spec = ElevatedTaskSpec::Install {
-            staged_main_exe: staged_main.to_string_lossy().to_string(),
-            staged_uninstall_exe: staged_uninst.to_string_lossy().to_string(),
             target_install_dir: target_dir.to_string_lossy().to_string(),
             per_machine_registry: per_machine,
             clean_hklm_uninstall,
             install_service: plan.install_service,
             configure_firewall: plan.configure_firewall,
+            create_desktop_shortcut: per_machine && plan.create_desktop_shortcut,
+            create_start_menu_shortcut: per_machine && plan.create_start_menu_shortcut,
         };
 
-        let elevated_res =
-            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated());
-        let _ = fs::remove_dir_all(&staging_dir);
-        elevated_res?;
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), Some(payloads))?;
+
+        if let Some(p) = proxy {
+            emit_progress(
+                p,
+                2,
+                72,
+                "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
+                "Writing your personalized profile...",
+            );
+        }
+
+        cleanup_legacy_previewer_user_artifacts(&target_dir);
+        if per_machine {
+            cleanup_stale_minviewer_scope_artifacts(false, &target_dir);
+        }
+        let user_data_dir = user_appdata_minviewer_dir();
+        write_personalized_settings_to_dir(&user_data_dir, plan)?;
 
         if !per_machine {
+            let total_bytes = fs::metadata(&final_main_exe).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&final_uninst_exe).map(|m| m.len()).unwrap_or(0);
             #[cfg(windows)]
-            write_uninstall_registry(
-                false,
-                &target_dir,
-                (main_bytes.len() + uninst_bytes.len()) as u64,
-            )?;
+            write_uninstall_registry(false, &target_dir, total_bytes)?;
         }
     } else {
         if let Some(p) = proxy {
             emit_progress(
                 p,
+                0,
+                18,
+                "Đang giải nén và xác thực BLAKE3 nhân MinViewer...",
+                "Extracting & verifying MinViewer binary...",
+            );
+        }
+        let main_bytes =
+            decompress_zlib_verified(payloads.compressed_main_exe, payloads.main_exe_blake3)?;
+        let uninst_bytes = decompress_zlib_verified(
+            payloads.compressed_uninstall_exe,
+            payloads.uninstall_exe_blake3,
+        )?;
+
+        if let Some(p) = proxy {
+            emit_progress(
+                p,
+                1,
+                42,
+                "Đang khởi tạo hồ sơ cá nhân hóa của bạn...",
+                "Writing your personalized profile...",
+            );
+        }
+
+        terminate_running_app_processes_for_dir(Some(&target_dir));
+        cleanup_legacy_previewer_user_artifacts(&target_dir);
+        let user_data_dir = user_appdata_minviewer_dir();
+        write_personalized_settings_to_dir(&user_data_dir, plan)?;
+
+        if let Some(p) = proxy {
+            emit_progress(
+                p,
                 2,
-                65,
+                68,
                 "Đang sao chép tệp chương trình vào thư mục người dùng...",
                 "Installing application binaries...",
             );
@@ -473,9 +494,9 @@ pub fn execute_setup_plan_headless_or_gui(
 
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Không thể tạo thư mục {}: {e}", target_dir.display()))?;
-        fs::write(&final_main_exe, &main_bytes)
+        write_bytes_with_retry(&final_main_exe, &main_bytes)
             .map_err(|e| format!("Không thể ghi {}: {e}", final_main_exe.display()))?;
-        fs::write(&final_uninst_exe, &uninst_bytes)
+        write_bytes_with_retry(&final_uninst_exe, &uninst_bytes)
             .map_err(|e| format!("Không thể ghi {}: {e}", final_uninst_exe.display()))?;
 
         #[cfg(windows)]
@@ -499,15 +520,17 @@ pub fn execute_setup_plan_headless_or_gui(
     #[cfg(windows)]
     {
         let _ = configure_user_autostart(plan.launch_at_startup, &final_main_exe);
-        let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-        if plan.create_desktop_shortcut {
-            if let Some(desk) = desktop_shortcut_path() {
-                let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+        if !per_machine {
+            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+            if plan.create_desktop_shortcut {
+                if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&desk, &final_main_exe, &target_dir, desc);
+                }
             }
-        }
-        if plan.create_start_menu_shortcut {
-            if let Some(sm) = start_menu_shortcut_path() {
-                let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+            if plan.create_start_menu_shortcut {
+                if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                    let _ = create_windows_shortcut(&sm, &final_main_exe, &target_dir, desc);
+                }
             }
         }
     }
@@ -531,19 +554,8 @@ pub fn execute_uninstall_workflow(
     remove_user_data: bool,
     proxy: Option<&EventLoopProxy<UserLoopEvent>>,
 ) -> Result<(), String> {
-    if let Some(p) = proxy {
-        emit_progress(
-            p,
-            0,
-            25,
-            "Đang dừng tiến trình MinViewer đang hoạt động...",
-            "Stopping active MinViewer processes...",
-        );
-    }
+    let validated_dir = validate_managed_install_dir(install_dir)?;
 
-    terminate_running_app_processes();
-
-    // Kiểm tra xem cần quyền Admin không (dịch vụ đang cài hoặc nằm trong Program Files / HKLM)
     let needs_admin = {
         #[cfg(windows)]
         {
@@ -554,11 +566,10 @@ pub fn execute_uninstall_workflow(
             let has_hklm =
                 read_reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_REG_SUBKEY, "DisplayName").is_some();
             let has_svc = query_system_service_state() != SystemServiceState::NotInstalled;
-            let in_progfiles = install_dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("program files");
-            has_hklm || has_svc || in_progfiles
+            let has_fw = is_firewall_rule_configured();
+            let in_progfiles =
+                is_admin_protected_service_path(&validated_dir.join("minviewer.exe"));
+            has_hklm || has_svc || has_fw || in_progfiles
         }
         #[cfg(not(windows))]
         {
@@ -571,17 +582,27 @@ pub fn execute_uninstall_workflow(
             emit_progress(
                 p,
                 1,
-                58,
+                48,
                 "Đang gỡ bỏ dịch vụ MinViewerService, tường lửa & tệp hệ thống...",
                 "Removing MinViewerService, firewall rules & system files...",
             );
         }
         let spec = ElevatedTaskSpec::Uninstall {
-            install_dir: install_dir.to_string_lossy().to_string(),
+            install_dir: validated_dir.to_string_lossy().to_string(),
         };
-        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated())?;
-    } else if install_dir.is_dir() {
-        let _ = fs::remove_dir_all(install_dir);
+        run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), None)?;
+    } else {
+        if let Some(p) = proxy {
+            emit_progress(
+                p,
+                0,
+                25,
+                "Đang dừng tiến trình MinViewer đang hoạt động...",
+                "Stopping active MinViewer processes...",
+            );
+        }
+        terminate_running_app_processes_for_dir(Some(&validated_dir));
+        remove_installed_minviewer_files_safely(&validated_dir);
     }
 
     if let Some(p) = proxy {
@@ -597,14 +618,14 @@ pub fn execute_uninstall_workflow(
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-        let _ = configure_user_autostart(false, &install_dir.join("minviewer.exe"));
+        let _ = configure_user_autostart(false, &validated_dir.join("minviewer.exe"));
         delete_reg_tree(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY);
         delete_reg_tree(HKEY_CURRENT_USER, PRODUCT_REG_SUBKEY);
 
-        if let Some(desk) = desktop_shortcut_path() {
+        if let Some(desk) = desktop_shortcut_path_for_scope(false) {
             let _ = fs::remove_file(desk);
         }
-        if let Some(sm) = start_menu_shortcut_path() {
+        if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
             let _ = fs::remove_file(sm);
         }
 
@@ -819,24 +840,55 @@ pub fn run_gui_window(
                             "Đang khôi phục lối tắt & quy tắc hệ thống...",
                             "Restoring shortcuts & system rules...",
                         );
-                        let main_exe = dir.join("minviewer.exe");
-                        #[cfg(windows)]
-                        {
-                            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
-                            if let Some(desk) = desktop_shortcut_path() {
-                                let _ = create_windows_shortcut(&desk, &main_exe, &dir, desc);
+                        let validated_dir = match validate_managed_install_dir(&dir) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                dispatch_host_event(
+                                    &p,
+                                    serde_json::json!({
+                                        "event": "error",
+                                        "message": err,
+                                    }),
+                                );
+                                return;
                             }
-                            if let Some(sm) = start_menu_shortcut_path() {
-                                let _ = create_windows_shortcut(&sm, &main_exe, &dir, desc);
+                        };
+                        let main_exe = validated_dir.join("minviewer.exe");
+                        let is_machine = is_admin_protected_service_path(&main_exe);
+                        let effective_service = install_service && is_machine;
+
+                        #[cfg(windows)]
+                        if !is_machine {
+                            let desc = "MinViewer — Điều khiển Máy tính Từ xa P2P";
+                            if let Some(desk) = desktop_shortcut_path_for_scope(false) {
+                                let _ = create_windows_shortcut(
+                                    &desk,
+                                    &main_exe,
+                                    &validated_dir,
+                                    desc,
+                                );
+                            }
+                            if let Some(sm) = start_menu_shortcut_path_for_scope(false) {
+                                let _ = create_windows_shortcut(
+                                    &sm,
+                                    &main_exe,
+                                    &validated_dir,
+                                    desc,
+                                );
                             }
                         }
-                        let res = if install_service || configure_firewall {
+
+                        let res = if effective_service || configure_firewall || is_machine {
                             let spec = ElevatedTaskSpec::Repair {
-                                install_dir: dir.to_string_lossy().to_string(),
-                                install_service,
+                                install_dir: validated_dir.to_string_lossy().to_string(),
+                                install_service: effective_service,
                                 configure_firewall,
                             };
-                            run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated())
+                            run_spec_with_single_uac_if_needed(
+                                &spec,
+                                is_current_process_elevated(),
+                                None,
+                            )
                         } else {
                             Ok(())
                         };

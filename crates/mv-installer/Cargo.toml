@@ -22,6 +22,7 @@ default = []
 console = []
 
 [build-dependencies]
+blake3 = "1.8"
 embed-resource = "3.0"
 flate2 = "1.1"
 
@@ -29,6 +30,8 @@ flate2 = "1.1"
 mv-protocol = { path = "../mv-protocol" }
 mv-service = { path = "../mv-service" }
 
+base64 = "0.22"
+blake3 = "1.8"
 flate2 = "1.1"
 http = "1.5"
 raw-window-handle = "0.6"

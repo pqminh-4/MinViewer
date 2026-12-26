@@ -45,23 +45,43 @@ fn guess_mime(web_path: &str) -> &'static str {
     }
 }
 
-fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path) -> bool {
+fn compress_file_or_placeholder(src: Option<&Path>, dest: &Path, require_real: bool) -> (bool, String) {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
-    let has_real = if let Some(p) = src.filter(|p| p.is_file()) {
-        if let Ok(bytes) = fs::read(p) {
-            let _ = encoder.write_all(&bytes);
-            true
+    let (has_real, raw_bytes) = if let Some(p) = src {
+        if !p.is_file() {
+            if require_real {
+                panic!(
+                    "MV_EMBED_PAYLOADS=1 yêu cầu tệp nhị phân thực tế tại {} nhưng không tìm thấy!",
+                    p.display()
+                );
+            }
+            (false, b"MV_PLACEHOLDER_BINARY".to_vec())
         } else {
-            let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
-            false
+            match fs::read(p) {
+                Ok(bytes) if !bytes.is_empty() => (true, bytes),
+                Ok(_) if require_real => {
+                    panic!(
+                        "MV_EMBED_PAYLOADS=1: tệp nhị phân {} bị rỗng (0 byte)!",
+                        p.display()
+                    );
+                }
+                Err(e) if require_real => {
+                    panic!(
+                        "MV_EMBED_PAYLOADS=1: không thể đọc tệp nhị phân {}: {e}",
+                        p.display()
+                    );
+                }
+                _ => (false, b"MV_PLACEHOLDER_BINARY".to_vec()),
+            }
         }
     } else {
-        let _ = encoder.write_all(b"MV_PLACEHOLDER_BINARY");
-        false
+        (false, b"MV_PLACEHOLDER_BINARY".to_vec())
     };
-    let compressed = encoder.finish().unwrap_or_default();
+    let digest = blake3::hash(&raw_bytes).to_hex().to_string();
+    encoder.write_all(&raw_bytes).expect("compress payload");
+    let compressed = encoder.finish().expect("finish zlib compression");
     fs::write(dest, compressed).expect("write compressed payload");
-    has_real
+    (has_real, digest)
 }
 
 fn generate_ui_assets_rs(manifest_dir: &Path, out_dir: &Path) {
@@ -202,8 +222,13 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
 
     let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
 
-    if setup_ico.is_file() {
-        let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+    {
+        let icon_line = if setup_ico.is_file() {
+            let setup_ico_escaped = setup_ico.to_string_lossy().replace('\\', "/");
+            format!("1 ICON \"{setup_ico_escaped}\"\n")
+        } else {
+            String::new()
+        };
         let setup_ver_rc = build_versioninfo_rc_block(
             &pkg_version,
             "MinViewer Setup Installer",
@@ -212,7 +237,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         );
         let setup_rc = out_dir.join("mv_setup.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{setup_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{setup_ver_rc}"
+            "#pragma code_page(65001)\n{icon_line}1 24 \"{manifest_escaped}\"\n\n{setup_ver_rc}"
         );
         let mut f = File::create(&setup_rc).expect("create mv_setup.rc");
         f.write_all(rc_body.as_bytes()).expect("write mv_setup.rc");
@@ -221,8 +246,13 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
             .unwrap();
     }
 
-    if uninstall_ico.is_file() {
-        let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+    {
+        let icon_line = if uninstall_ico.is_file() {
+            let uninst_ico_escaped = uninstall_ico.to_string_lossy().replace('\\', "/");
+            format!("1 ICON \"{uninst_ico_escaped}\"\n")
+        } else {
+            String::new()
+        };
         let uninst_ver_rc = build_versioninfo_rc_block(
             &pkg_version,
             "MinViewer Maintenance & Uninstaller",
@@ -231,7 +261,7 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path) {
         );
         let uninst_rc = out_dir.join("mv_uninstall.rc");
         let rc_body = format!(
-            "#pragma code_page(65001)\n1 ICON \"{uninst_ico_escaped}\"\n1 24 \"{manifest_escaped}\"\n\n{uninst_ver_rc}"
+            "#pragma code_page(65001)\n{icon_line}1 24 \"{manifest_escaped}\"\n\n{uninst_ver_rc}"
         );
         let mut f = File::create(&uninst_rc).expect("create mv_uninstall.rc");
         f.write_all(rc_body.as_bytes())
@@ -281,26 +311,30 @@ fn main() {
     let main_zz = out_dir.join("minviewer.exe.zz");
     let uninst_zz = out_dir.join("mv-uninstall.exe.zz");
 
-    let has_main = compress_file_or_placeholder(
+    let (has_main, main_blake3) = compress_file_or_placeholder(
         if embed_real {
             Some(main_path.as_path())
         } else {
             None
         },
         &main_zz,
+        embed_real,
     );
-    let has_uninst = compress_file_or_placeholder(
+    let (has_uninst, uninst_blake3) = compress_file_or_placeholder(
         if embed_real {
             Some(uninst_path.as_path())
         } else {
             None
         },
         &uninst_zz,
+        embed_real,
     );
 
     let meta_rs = format!(
-        "pub const HAS_EMBEDDED_RELEASE_PAYLOADS: bool = {};\n",
-        has_main && has_uninst
+        "pub const HAS_EMBEDDED_RELEASE_PAYLOADS: bool = {};\npub const EMBEDDED_MAIN_EXE_BLAKE3: &str = {:?};\npub const EMBEDDED_UNINSTALL_EXE_BLAKE3: &str = {:?};\n",
+        has_main && has_uninst,
+        main_blake3,
+        uninst_blake3
     );
     fs::write(out_dir.join("payload_meta.rs"), meta_rs).expect("write payload_meta.rs");
 

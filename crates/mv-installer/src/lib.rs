@@ -91,7 +91,9 @@ pub struct ExecutionSummary {
 
 pub struct EmbeddedPayloads {
     pub compressed_main_exe: &'static [u8],
+    pub main_exe_blake3: &'static str,
     pub compressed_uninstall_exe: &'static [u8],
+    pub uninstall_exe_blake3: &'static str,
 }
 
 pub fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -103,6 +105,19 @@ pub fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Giải nén payload nhúng và đối chiếu mã băm toàn vẹn BLAKE3 biên dịch cứng bên trong binary đã ký
+pub fn decompress_zlib_verified(data: &[u8], expected_blake3_hex: &str) -> Result<Vec<u8>, String> {
+    let out = decompress_zlib(data)?;
+    let actual = blake3::hash(&out).to_hex();
+    if actual.as_str() != expected_blake3_hex {
+        return Err(
+            "Xác thực toàn vẹn BLAKE3 gói cài đặt nhúng thất bại — tệp có thể đã bị hỏng hoặc bị can thiệp."
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,14 +125,20 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn zlib_roundtrip_decompresses_cleanly() {
+    fn zlib_roundtrip_and_blake3_verification() {
         let sample = b"MinViewer Setup Payload Integrity Check 2026";
+        let expected = blake3::hash(sample).to_hex().to_string();
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
         enc.write_all(sample).unwrap();
         let compressed = enc.finish().unwrap();
 
-        let restored = decompress_zlib(&compressed).unwrap();
+        let restored = decompress_zlib_verified(&compressed, &expected).unwrap();
         assert_eq!(restored, sample);
+
+        assert!(
+            decompress_zlib_verified(&compressed, "0000000000000000000000000000000000000000000000000000000000000000")
+                .is_err()
+        );
     }
 
     #[test]

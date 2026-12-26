@@ -120,7 +120,7 @@ export const UninstallApp: React.FC<Props> = ({ boot }) => {
           <button
             type="button"
             onClick={() => setTheme(isLight ? "dark" : "light")}
-            title={isLight ? "Obsidian Studio" : "Paper Studio"}
+            title={isLight ? "Deep Sky Slate" : "Warm Porcelain"}
             className="w-7 h-7 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
           >
             {isLight ? (

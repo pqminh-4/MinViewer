@@ -1,14 +1,17 @@
 pub mod abr;
 pub mod color;
+#[cfg(feature = "native-render")]
 pub mod decoder;
 pub mod h264_enc;
 pub mod tile_enc;
 
 pub use abr::{AdaptiveBitrateController, StreamTuning};
+#[cfg(feature = "native-render")]
 pub use color::composite_cursor_rgba;
+#[cfg(feature = "native-render")]
 pub use decoder::{DecodedRgbaFrame, UnifiedVideoDecoder};
 pub use h264_enc::{LowLatencyH264Encoder, MAX_H264_HEIGHT, MAX_H264_WIDTH};
-pub use tile_enc::DirtyTileEncoder;
+pub use tile_enc::{decompress_lz4_tile_rgba, DirtyTileEncoder};
 
 use mv_protocol::{QualityPreset, VideoCodec, VideoFramePacket};
 use std::time::{Duration, Instant};

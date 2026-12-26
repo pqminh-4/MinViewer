@@ -49,6 +49,14 @@ interface Props {
   boot: BootEnvironmentInfo;
 }
 
+function isProgramFilesInstallDir(dir: string): boolean {
+  const norm = dir.trim().replace(/\//g, "\\").toLowerCase();
+  return (
+    norm.includes("\\program files\\") ||
+    norm.includes("\\program files (x86)\\")
+  );
+}
+
 export const SetupApp: React.FC<Props> = ({ boot }) => {
   const [lang, setLang] = useState<InstallerLang>(
     boot.existingSettings?.language ?? boot.osLang ?? "vi"
@@ -86,7 +94,11 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
     boot.freeSpaceBytes
   );
   const [installService, setInstallService] = useState<boolean>(
-    isExistingMachineInstall ? boot.serviceState !== "NotInstalled" : false
+    isExistingMachineInstall &&
+      boot.serviceState !== "NotInstalled" &&
+      isProgramFilesInstallDir(
+        boot.existingInstallDir || boot.machineInstallDir
+      )
   );
   const [configureFirewall, setConfigureFirewall] = useState<boolean>(
     isExistingMachineInstall ? (boot.firewallConfigured ?? true) : false
@@ -126,6 +138,9 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
       if (ev.event === "folderPicked") {
         setInstallDir(ev.path);
         setFreeSpaceBytes(ev.freeSpaceBytes);
+        if (!isProgramFilesInstallDir(ev.path)) {
+          setInstallService(false);
+        }
       } else if (ev.event === "diskSpaceUpdated") {
         setFreeSpaceBytes(ev.freeSpaceBytes);
       } else if (ev.event === "progress") {
@@ -190,7 +205,30 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
       nextScope === "perMachine" ? boot.machineInstallDir : boot.userInstallDir;
     setInstallDir(nextDir);
     installerBridge.queryDiskSpace(nextDir);
+    if (nextScope === "currentUser" && installService) {
+      setInstallService(false);
+    }
   };
+
+  const handleToggleInstallService = (next: boolean) => {
+    if (next) {
+      if (scope !== "perMachine") {
+        setScope("perMachine");
+      }
+      if (!isProgramFilesInstallDir(installDir)) {
+        setInstallDir(boot.machineInstallDir);
+        installerBridge.queryDiskSpace(boot.machineInstallDir);
+      }
+      setInstallService(true);
+    } else {
+      setInstallService(false);
+    }
+  };
+
+  const servicePathInvalid =
+    mode !== "portable" &&
+    installService &&
+    (scope !== "perMachine" || !isProgramFilesInstallDir(installDir));
 
   const requiresAdmin = useMemo(() => {
     if (mode === "portable") return false;
@@ -300,7 +338,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
             <button
               type="button"
               onClick={() => setTheme(isLight ? "dark" : "light")}
-              title={isLight ? "Obsidian Studio" : "Paper Studio"}
+              title={isLight ? "Deep Sky Slate" : "Warm Porcelain"}
               className="w-7 h-7 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
             >
               {isLight ? (
@@ -873,9 +911,15 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     {[
                       {
                         checked: installService,
-                        onChange: setInstallService,
+                        onChange: handleToggleInstallService,
                         title: t.toggles.serviceTitle,
                         desc: t.toggles.serviceDesc,
+                        note: servicePathInvalid
+                          ? t.toggles.servicePathWarn
+                          : scope === "currentUser"
+                          ? t.toggles.serviceSecurityNote
+                          : null,
+                        noteIsError: servicePathInvalid,
                         admin: true,
                       },
                       {
@@ -883,6 +927,8 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         onChange: setConfigureFirewall,
                         title: t.toggles.firewallTitle,
                         desc: t.toggles.firewallDesc,
+                        note: null,
+                        noteIsError: false,
                         admin: true,
                       },
                       {
@@ -890,6 +936,8 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         onChange: setLaunchAtStartup,
                         title: t.toggles.startupTitle,
                         desc: t.toggles.startupDesc,
+                        note: null,
+                        noteIsError: false,
                         admin: false,
                       },
                     ].map((item) => (
@@ -911,6 +959,17 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                           <div className="text-[11px] text-mv-secondary mt-0.5">
                             {item.desc}
                           </div>
+                          {item.note && (
+                            <div
+                              className={`text-[10.5px] mt-1 leading-snug ${
+                                item.noteIsError
+                                  ? "text-mv-danger-fg font-medium"
+                                  : "text-mv-amber-fg"
+                              }`}
+                            >
+                              {item.note}
+                            </div>
+                          )}
                         </div>
                         <ToggleSwitch
                           size="sm"
@@ -960,7 +1019,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
 
                   <button
                     type="button"
-                    disabled={insufficientDisk}
+                    disabled={insufficientDisk || servicePathInvalid}
                     onClick={triggerExecution}
                     className="px-5 py-2 rounded-lg mv-btn-primary disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold flex items-center gap-2 cursor-pointer"
                   >
@@ -1057,7 +1116,10 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                             {t.summaryLabels.appearance}
                           </div>
                           <div className="font-semibold text-mv-fg mt-0.5">
-                            {theme === "dark" ? "Obsidian" : "Paper"} •{" "}
+                            {theme === "dark"
+                              ? "Deep Sky Slate"
+                              : "Warm Porcelain"}{" "}
+                            •{" "}
                             {lang.toUpperCase()}
                           </div>
                         </div>

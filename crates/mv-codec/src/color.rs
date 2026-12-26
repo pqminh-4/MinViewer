@@ -93,6 +93,7 @@ pub fn extract_bgra_rect_to_rgb(
 }
 
 /// Chuyển đổi mặt phẳng YUV 4:2:0 (có thể có stride padding từ OpenH264) sang bộ đệm RGBA8 (BT.601).
+#[cfg(feature = "native-render")]
 #[allow(clippy::too_many_arguments)]
 pub fn yuv420_to_rgba_into(
     y_plane: &[u8],
@@ -148,6 +149,7 @@ pub fn yuv420_to_rgba_into(
 }
 
 /// Ghi đè con trỏ phần cứng RGBA lên bộ đệm khung hình RGBA8 bằng phép hòa trộn Alpha (Alpha Blending).
+#[cfg(feature = "native-render")]
 #[allow(clippy::too_many_arguments)]
 pub fn composite_cursor_rgba(
     frame_rgba: &mut [u8],

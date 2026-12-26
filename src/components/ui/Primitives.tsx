@@ -118,7 +118,7 @@ export const StatusDot: React.FC<StatusDotProps> = ({
   const colorMap = {
     emerald: { core: "bg-emerald-500", ring: "bg-emerald-500/45" },
     amber: { core: "bg-amber-500", ring: "bg-amber-500/45" },
-    accent: { core: "bg-blue-500", ring: "bg-blue-500/45" },
+    accent: { core: "bg-mv-accent", ring: "bg-mv-accent/45" },
     danger: { core: "bg-rose-500", ring: "bg-rose-500/45" },
     muted: { core: "bg-slate-400", ring: "bg-slate-400/35" },
   }[color];

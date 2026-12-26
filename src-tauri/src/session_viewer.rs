@@ -640,6 +640,9 @@ impl ActiveViewerSessionHandle {
 }
 
 /// Đóng gói gói hình ảnh thành khung nhị phân siêu nhẹ đẩy thẳng qua Tauri Raw IPC Channel
+/// - Opcode `0x01`: H.264 Annex-B (WebCodecs `VideoDecoder`)
+/// - Opcode `0x02`: Dirty-Tiles JPEG (Canvas `createImageBitmap`)
+/// - Opcode `0x03`: Dirty-Tiles RGBA8 nguyên gốc đã giải nén từ `DirtyTilesLz4` (Canvas `putImageData`)
 fn pack_raw_video_ipc_frame(pkt: &VideoFramePacket) -> Vec<u8> {
     match pkt.codec {
         VideoCodec::H264AnnexB => {
@@ -653,7 +656,7 @@ fn pack_raw_video_ipc_frame(pkt: &VideoFramePacket) -> Vec<u8> {
             out.extend_from_slice(&pkt.bitstream);
             out
         }
-        VideoCodec::DirtyTilesJpeg | VideoCodec::DirtyTilesLz4 => {
+        VideoCodec::DirtyTilesJpeg => {
             let payload_sum: usize = pkt.tiles.iter().map(|t| 12 + t.payload.len()).sum();
             let mut out = Vec::with_capacity(12 + payload_sum);
             out.push(0x02);
@@ -669,6 +672,44 @@ fn pack_raw_video_ipc_frame(pkt: &VideoFramePacket) -> Vec<u8> {
                 out.extend_from_slice(&tile.height.to_le_bytes());
                 out.extend_from_slice(&(tile.payload.len() as u32).to_le_bytes());
                 out.extend_from_slice(&tile.payload);
+            }
+            out
+        }
+        VideoCodec::DirtyTilesLz4 => {
+            let mut decoded_tiles = Vec::with_capacity(pkt.tiles.len());
+            let mut payload_sum = 0usize;
+            for tile in &pkt.tiles {
+                match mv_codec::decompress_lz4_tile_rgba(tile) {
+                    Ok(rgba) => {
+                        payload_sum += 12 + rgba.len();
+                        decoded_tiles.push((tile, rgba));
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Bỏ qua tile LZ4 lỗi ({}x{}): {e}",
+                            tile.width,
+                            tile.height
+                        );
+                    }
+                }
+            }
+            if decoded_tiles.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(12 + payload_sum);
+            out.push(0x03);
+            out.push(u8::from(pkt.is_keyframe));
+            out.extend_from_slice(&pkt.frame_width.to_le_bytes());
+            out.extend_from_slice(&pkt.frame_height.to_le_bytes());
+            out.extend_from_slice(&(decoded_tiles.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(pkt.frame_seq as u32).to_le_bytes());
+            for (tile, rgba) in decoded_tiles {
+                out.extend_from_slice(&tile.x.to_le_bytes());
+                out.extend_from_slice(&tile.y.to_le_bytes());
+                out.extend_from_slice(&tile.width.to_le_bytes());
+                out.extend_from_slice(&tile.height.to_le_bytes());
+                out.extend_from_slice(&(rgba.len() as u32).to_le_bytes());
+                out.extend_from_slice(&rgba);
             }
             out
         }
@@ -1076,13 +1117,16 @@ pub async fn spawn_verified_viewer_session(
                                         *dc_v.write() = (pkt.frame_width, pkt.frame_height);
                                         *cc_v.write() = match pkt.codec {
                                             VideoCodec::H264AnnexB => "H.264 Low-Latency".into(),
-                                            _ => "4:4:4 Crisp Tiles".into(),
+                                            VideoCodec::DirtyTilesLz4 => "LZ4 Lossless Tiles".into(),
+                                            VideoCodec::DirtyTilesJpeg => "4:4:4 Crisp Tiles".into(),
                                         };
 
                                         let maybe_ch = vs.read().clone();
                                         if let Some(ch) = maybe_ch {
                                             let raw_ipc = pack_raw_video_ipc_frame(&pkt);
-                                            let _ = ch.send(InvokeResponseBody::Raw(raw_ipc));
+                                            if !raw_ipc.is_empty() {
+                                                let _ = ch.send(InvokeResponseBody::Raw(raw_ipc));
+                                            }
                                         }
                                     }
                                 });
@@ -1150,4 +1194,40 @@ pub async fn spawn_verified_viewer_session(
     }
 
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_codec::UnifiedVideoEncoder;
+    use mv_protocol::QualityPreset;
+
+    #[test]
+    fn pack_raw_video_ipc_frame_separates_lz4_opcode_and_decompresses_rgba() {
+        let w = 4u32;
+        let h = 2u32;
+        let stride = (w as usize) * 4;
+        // 1 pixel BGRA = (B=10, G=20, R=30, A=255) -> RGBA = (30, 20, 10, 255)
+        let mut bgra = Vec::with_capacity(stride * h as usize);
+        for _ in 0..(w * h) {
+            bgra.extend_from_slice(&[10, 20, 30, 255]);
+        }
+
+        let mut enc = UnifiedVideoEncoder::new(VideoCodec::DirtyTilesLz4, QualityPreset::UltraSharp);
+        let pkt = enc
+            .encode_bgra_frame(&bgra, w, h, stride, 0, 1234)
+            .unwrap()
+            .expect("expected lz4 keyframe packet");
+        assert_eq!(pkt.codec, VideoCodec::DirtyTilesLz4);
+
+        let raw = pack_raw_video_ipc_frame(&pkt);
+        assert_eq!(raw[0], 0x03, "DirtyTilesLz4 must emit opcode 0x03 (RGBA)");
+        assert_eq!(raw[1], 1, "keyframe flag");
+        assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), w as u16);
+        assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), h as u16);
+        assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 1);
+        let tile_len = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]) as usize;
+        assert_eq!(tile_len, (w * h * 4) as usize);
+        assert_eq!(&raw[24..28], &[30, 20, 10, 255]);
+    }
 }

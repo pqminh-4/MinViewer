@@ -6,6 +6,7 @@ import { Resvg } from "@resvg/resvg-js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const BRAND_DIR = path.join(ROOT, "assets", "brand");
+const MASTER_LOGO_PNG = path.join(BRAND_DIR, "minviewer.png");
 
 /**
  * Pack an array of `{ size, png }` buffers into a Windows multi-resolution
@@ -42,27 +43,36 @@ function encodeIcoFromPngs(entries) {
   ]);
 }
 
-function rasterizeSvg(svgText, size) {
-  const resvg = new Resvg(svgText, {
+/**
+ * Render the master MinLogo v2.0 PNG at the target square pixel size via Resvg.
+ * When `maintenance` is true, applies a desaturated monochrome treatment to match
+ * `BrandMark variant="maintenance"` for the Uninstaller icon.
+ */
+function renderLogoPng(masterBase64, size, { maintenance = false } = {}) {
+  const filterDef = maintenance
+    ? `<defs><filter id="maint"><feColorMatrix type="saturate" values="0.15"/><feComponentTransfer><feFuncA type="linear" slope="0.92"/></feComponentTransfer></filter></defs>`
+    : "";
+  const filterAttr = maintenance ? ` filter="url(#maint)"` : "";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">${filterDef}<image width="${size}" height="${size}" href="data:image/png;base64,${masterBase64}"${filterAttr}/></svg>`;
+  const resvg = new Resvg(svg, {
     fitTo: {
       mode: "width",
       value: size,
     },
-    shapeRendering: 2, // geometricPrecision
+    imageRendering: 0, // optimizeQuality
   });
-  const rendered = resvg.render();
-  return Buffer.from(rendered.asPng());
-}
-
-function readBrandSvg(fileName) {
-  const fullPath = path.join(BRAND_DIR, fileName);
-  if (!fs.existsSync(fullPath)) {
-    throw new Error(`Missing master brand SVG: ${fullPath}`);
-  }
-  return fs.readFileSync(fullPath, "utf8");
+  return Buffer.from(resvg.render().asPng());
 }
 
 function generateSuite() {
+  if (!fs.existsSync(MASTER_LOGO_PNG)) {
+    throw new Error(
+      `Missing MinLogo v2.0 master PNG: ${MASTER_LOGO_PNG}`
+    );
+  }
+
+  const masterBase64 = fs.readFileSync(MASTER_LOGO_PNG).toString("base64");
+
   const tauriIconsDir = path.join(ROOT, "src-tauri", "icons");
   const installerAssetsDir = path.join(ROOT, "crates", "mv-installer", "assets");
   const publicDir = path.join(ROOT, "public");
@@ -70,24 +80,17 @@ function generateSuite() {
   fs.mkdirSync(installerAssetsDir, { recursive: true });
   fs.mkdirSync(publicDir, { recursive: true });
 
-  const appMasterSvg = readBrandSvg("icon-app.svg");
-  const appSmallSvg = readBrandSvg("icon-app-small.svg");
-  const setupSvg = readBrandSvg("icon-setup.svg");
-  const uninstallSvg = readBrandSvg("icon-uninstall.svg");
-
   const icoSizes = [16, 24, 32, 48, 64, 128, 256];
 
-  // 1. Main Application Icon Suite (Optical-hinted for 16-32px, full detail for 48-512px)
+  // 1. Main Application Icon Suite (MinLogo v2.0)
   const appEntries = icoSizes.map((size) => ({
     size,
-    png: rasterizeSvg(size <= 32 ? appSmallSvg : appMasterSvg, size),
+    png: renderLogoPng(masterBase64, size),
   }));
-  const app512 = rasterizeSvg(appMasterSvg, 512);
+  const app512 = renderLogoPng(masterBase64, 512);
+  const appIcoBuf = encodeIcoFromPngs(appEntries);
 
-  fs.writeFileSync(
-    path.join(tauriIconsDir, "icon.ico"),
-    encodeIcoFromPngs(appEntries)
-  );
+  fs.writeFileSync(path.join(tauriIconsDir, "icon.ico"), appIcoBuf);
   fs.writeFileSync(
     path.join(tauriIconsDir, "32x32.png"),
     appEntries.find((e) => e.size === 32).png
@@ -102,39 +105,31 @@ function generateSuite() {
   );
   fs.writeFileSync(path.join(tauriIconsDir, "512x512.png"), app512);
 
-  // 2. Setup Icon Suite
-  const setupEntries = icoSizes.map((size) => ({
-    size,
-    png: rasterizeSvg(setupSvg, size),
-  }));
+  // 2. Web / Installer Frontend Public Brand Assets
   fs.writeFileSync(
-    path.join(installerAssetsDir, "setup-icon.ico"),
-    encodeIcoFromPngs(setupEntries)
+    path.join(publicDir, "minviewer-logo.png"),
+    appEntries.find((e) => e.size === 256).png
   );
   fs.writeFileSync(
-    path.join(installerAssetsDir, "setup-preview.png"),
-    setupEntries.find((e) => e.size === 256).png
+    path.join(publicDir, "favicon-32x32.png"),
+    appEntries.find((e) => e.size === 32).png
   );
 
-  // 3. Uninstall / Maintenance Icon Suite
+  // 3. Setup Icon Suite (MinLogo v2.0)
+  fs.writeFileSync(path.join(installerAssetsDir, "setup-icon.ico"), appIcoBuf);
+
+  // 4. Uninstall / Maintenance Icon Suite (Desaturated MinLogo v2.0)
   const uninstallEntries = icoSizes.map((size) => ({
     size,
-    png: rasterizeSvg(uninstallSvg, size),
+    png: renderLogoPng(masterBase64, size, { maintenance: true }),
   }));
   fs.writeFileSync(
     path.join(installerAssetsDir, "uninstall-icon.ico"),
     encodeIcoFromPngs(uninstallEntries)
   );
-  fs.writeFileSync(
-    path.join(installerAssetsDir, "uninstall-preview.png"),
-    uninstallEntries.find((e) => e.size === 256).png
-  );
-
-  // 4. Sync crisp SVG favicon into public/ for index.html & installer.html
-  fs.writeFileSync(path.join(publicDir, "favicon.svg"), appSmallSvg, "utf8");
 
   console.log(
-    "Generated cohesive MinViewer Concept A icon suite (App, Setup, Uninstall, 512px & favicon.svg)."
+    "Generated MinLogo v2.0 icon suite directly from assets/brand/minviewer.png (App, Setup, Uninstall, Tauri PNGs & public brand assets)."
   );
 }
 

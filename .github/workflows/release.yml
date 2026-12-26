@@ -53,13 +53,15 @@ jobs:
         env:
           SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
         run: |
           $Pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
           $Ver = $Pkg.version.Trim()
-          if ("${{ github.ref_type }}" -eq "tag") {
+          if ($env:GH_REF_TYPE -eq "tag") {
             $ExpectedTag = "v$Ver"
-            if ("${{ github.ref_name }}" -ne $ExpectedTag) {
-              throw "Git tag '${{ github.ref_name }}' does not match package.json/Cargo.toml version '$ExpectedTag'!"
+            if ($env:GH_REF_NAME -ne $ExpectedTag) {
+              throw "Git tag '$($env:GH_REF_NAME)' does not match package.json/Cargo.toml version '$ExpectedTag'!"
             }
           }
           $HasSignPath = (![string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID)) -and (![string]::IsNullOrWhiteSpace($env:SIGNPATH_TOKEN))
@@ -85,19 +87,22 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+          if ($env:GH_EVENT_NAME -eq "workflow_dispatch") {
             "skip_upload=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             exit 0
           }
           $ErrorActionPreference = "Continue"
-          $Raw = gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" --json assets 2>$null
+          $Raw = gh release view $env:RELEASE_TAG --repo $env:GH_REPO --json assets 2>$null
           $GhCode = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           if ($GhCode -eq 0 -and ![string]::IsNullOrWhiteSpace($Raw)) {
             $Parsed = $Raw | ConvertFrom-Json
             if (@($Parsed.assets | Where-Object { $_.name -eq "latest.json" }).Count -gt 0) {
-              Write-Host "Release ${{ steps.meta.outputs.tag }} already contains signed latest.json; skipping duplicate CI build."
+              Write-Host "Release $($env:RELEASE_TAG) already contains signed latest.json; skipping duplicate CI build."
               "skip_upload=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
               exit 0
             }
@@ -143,8 +148,10 @@ jobs:
       - name: Restore signed inner binaries into target/release
         if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
         shell: pwsh
+        env:
+          SIGNED_INNER_DIR: ${{ runner.temp }}/signed-inner
         run: |
-          $OutDir = "${{ runner.temp }}/signed-inner"
+          $OutDir = $env:SIGNED_INNER_DIR
           Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
             Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
           }
@@ -185,12 +192,15 @@ jobs:
       - name: Restore signed Setup installer into release/
         if: steps.check_rel.outputs.skip_upload != 'true' && steps.meta.outputs.has_signpath == 'true'
         shell: pwsh
+        env:
+          SIGNED_SETUP_DIR: ${{ runner.temp }}/signed-setup
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $OutDir = "${{ runner.temp }}/signed-setup"
+          $OutDir = $env:SIGNED_SETUP_DIR
           Get-ChildItem -Path $OutDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
             Expand-Archive -Path $_.FullName -DestinationPath "$OutDir/unpacked" -Force
           }
-          $SetupName = "MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe"
+          $SetupName = "MinViewer_$($env:RELEASE_VERSION)_x64-setup.exe"
           $found = Get-ChildItem -Path $OutDir -Recurse -Filter $SetupName | Select-Object -First 1
           if ($null -eq $found) { throw "Signed $SetupName not found in SignPath output directory!" }
           Copy-Item -Force $found.FullName "release/$SetupName"
@@ -209,8 +219,10 @@ jobs:
       - name: Verify Smart App Control & Release Security Gate
         if: steps.check_rel.outputs.skip_upload != 'true'
         shell: pwsh
+        env:
+          HAS_SIGNPATH: ${{ steps.meta.outputs.has_signpath }}
         run: |
-          if ("${{ steps.meta.outputs.has_signpath }}" -eq "true") {
+          if ($env:HAS_SIGNPATH -eq "true") {
             powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1 -StrictAuthenticode
           } else {
             powershell -ExecutionPolicy Bypass -File scripts/verify-release-security.ps1
