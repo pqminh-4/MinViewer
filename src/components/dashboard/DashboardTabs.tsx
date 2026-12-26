@@ -9,10 +9,12 @@ import {
   Check,
   CheckCircle2,
   Cpu,
+  Download,
   Eye,
   EyeOff,
   FolderSync,
   Gauge,
+  Globe,
   KeyRound,
   Laptop,
   Layers,
@@ -33,6 +35,7 @@ import {
   Wifi,
   Zap,
 } from "lucide-react";
+import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import { formatPartnerIdDisplay, mvApi } from "../../lib/tauriBridge";
 import type {
   AppSettings,
@@ -52,12 +55,14 @@ import {
 
 interface ContactsTabProps {
   snapshot: NodeStatusSnapshot | null;
+  language: AppLang;
   onUpdateSavedPeers: (peers: AppSettings["saved_peers"]) => void;
   onQuickConnect: (partnerId: string, mode?: SessionMode) => void;
 }
 
 export const ContactsTab: React.FC<ContactsTabProps> = ({
   snapshot,
+  language,
   onUpdateSavedPeers,
   onQuickConnect,
 }) => {
@@ -65,6 +70,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
   const [query, setQuery] = useState("");
   const allPeers = snapshot?.settings.saved_peers ?? [];
   const favCount = allPeers.filter((p) => p.is_favorite).length;
+  const t = APP_TEXT[language].contacts;
 
   const visiblePeers = useMemo(() => {
     const base =
@@ -85,11 +91,9 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
-            Thiết bị đã lưu
+            {t.heading}
           </h1>
-          <p className="text-[12.5px] text-mv-secondary mt-0.5">
-            Các máy đối tác đã từng kết nối được lưu cục bộ để truy cập lại nhanh chóng
-          </p>
+          <p className="text-[12.5px] text-mv-secondary mt-0.5">{t.sub}</p>
         </div>
 
         <SegmentedControl
@@ -97,8 +101,8 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           value={filter}
           onChange={setFilter}
           options={[
-            { value: "all", label: `Tất cả (${allPeers.length})` },
-            { value: "fav", label: `Yêu thích (${favCount})` },
+            { value: "all", label: t.all(allPeers.length) },
+            { value: "fav", label: t.fav(favCount) },
           ]}
         />
       </div>
@@ -110,7 +114,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Tìm theo tên máy hoặc Partner ID..."
+            placeholder={t.searchPlaceholder}
             className="w-full pl-9 pr-3 py-2 rounded-lg mv-input text-[12.5px] text-mv-fg placeholder:text-mv-muted"
           />
         </div>
@@ -123,15 +127,13 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           </div>
           <div className="text-[13.5px] font-semibold text-mv-fg">
             {query.trim()
-              ? "Không tìm thấy thiết bị phù hợp"
+              ? t.emptySearchTitle
               : filter === "fav"
-              ? "Chưa có thiết bị yêu thích nào"
-              : "Sổ địa chỉ thiết bị đang trống"}
+              ? t.emptyFavTitle
+              : t.emptyAllTitle}
           </div>
           <p className="text-[12.5px] text-mv-secondary mt-1 max-w-md mx-auto">
-            {query.trim()
-              ? "Hãy thử từ khóa hoặc mã Partner ID khác."
-              : "Khi bạn kết nối thành công tới một máy đối tác, Partner ID 9 số sẽ tự động được lưu tại đây."}
+            {query.trim() ? t.emptySearchDesc : t.emptyAllDesc}
           </p>
         </StudioCard>
       ) : (
@@ -160,7 +162,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                         <span className="truncate text-mv-muted">
                           {new Date(
                             peer.last_connected_unix_ms
-                          ).toLocaleDateString("vi-VN")}
+                          ).toLocaleDateString(APP_TEXT[language].locale)}
                         </span>
                       </>
                     )}
@@ -182,7 +184,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                       ? "text-mv-amber-fg bg-mv-amber-soft border-mv-amber-border"
                       : "text-mv-muted border-transparent hover:bg-mv-hover hover:text-mv-fg"
                   }`}
-                  title="Đánh dấu yêu thích"
+                  title={t.favoriteTooltip}
                 >
                   <Star
                     className={`w-3.5 h-3.5 ${
@@ -197,7 +199,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                     onUpdateSavedPeers(updated);
                   }}
                   className="p-1.5 rounded-lg text-mv-muted hover:text-mv-danger-fg hover:bg-mv-danger-soft transition-colors cursor-pointer"
-                  title="Xóa khỏi sổ địa chỉ"
+                  title={t.removeTooltip}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -206,7 +208,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
                   onClick={() => onQuickConnect(peer.partner_id)}
                   className="ml-1 px-3 py-1.5 rounded-lg mv-btn-primary text-[12px] font-medium flex items-center gap-1 cursor-pointer"
                 >
-                  <span>Kết nối</span>
+                  <span>{t.connectBtn}</span>
                   <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
@@ -219,6 +221,7 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
 };
 
 interface QuickTransferTabProps {
+  language: AppLang;
   targetIdInput: string;
   onChangeTargetId: (val: string) => void;
   targetPassword: string;
@@ -231,6 +234,7 @@ interface QuickTransferTabProps {
 }
 
 export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
+  language,
   targetIdInput,
   onChangeTargetId,
   targetPassword,
@@ -242,16 +246,16 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
   onSubmitFileTransfer,
 }) => {
   const [revealPw, setRevealPw] = useState(false);
+  const t = APP_TEXT[language].quickTransfer;
+  const h = APP_TEXT[language].home;
 
   return (
     <div className="space-y-5">
       <div>
         <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
-          Truyền tệp nhanh P2P
+          {t.heading}
         </h1>
-        <p className="text-[12.5px] text-mv-secondary mt-0.5">
-          Mở thẳng trình quản lý tệp 2 cột mà không cần truyền hình ảnh màn hình, tiết kiệm băng thông tối đa
-        </p>
+        <p className="text-[12.5px] text-mv-secondary mt-0.5">{t.sub}</p>
       </div>
 
       <StudioCard className="rounded-xl p-6 max-w-lg space-y-4">
@@ -261,7 +265,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
               <FolderSync className="w-4 h-4 text-mv-emerald-fg" />
             </div>
             <h2 className="text-[14.5px] font-semibold text-mv-fg">
-              Kết nối kênh truyền tệp
+              {t.cardTitle}
             </h2>
           </div>
           <StudioBadge tone="emerald" mono>
@@ -275,7 +279,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
               htmlFor="ft-id-input"
               className="block text-[12px] font-medium text-mv-secondary mb-1.5"
             >
-              ID đối tác
+              {h.partnerIdLabel}
             </label>
             <div className="relative">
               <input
@@ -306,7 +310,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
               htmlFor="ft-pw-input"
               className="block text-[12px] font-medium text-mv-secondary mb-1.5"
             >
-              Mật khẩu đối tác
+              {h.partnerPwLabel}
             </label>
             <div className="relative">
               <KeyRound className="w-4 h-4 text-mv-muted absolute left-3 top-1/2 -translate-y-1/2" />
@@ -315,14 +319,14 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
                 type={revealPw ? "text" : "password"}
                 value={targetPassword}
                 onChange={(e) => onChangePassword(e.target.value)}
-                placeholder="Mật khẩu phiên hoặc cố định"
+                placeholder={h.partnerPwPlaceholder}
                 className="w-full pl-9 pr-9 py-2.5 rounded-lg mv-input text-[13px] font-mono text-mv-fg placeholder:text-mv-muted/60"
               />
               <button
                 type="button"
                 onClick={() => setRevealPw((v) => !v)}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-mv-muted hover:text-mv-fg cursor-pointer"
-                title={revealPw ? "Ẩn mật khẩu" : "Hiện mật khẩu"}
+                title={revealPw ? h.hidePassword : h.showPassword}
               >
                 {revealPw ? (
                   <EyeOff className="w-3.5 h-3.5" />
@@ -349,11 +353,11 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
           {connecting ? (
             <>
               <RefreshCw className="w-4 h-4 animate-spin mv-spin-essential" />
-              <span>Đang mở kênh truyền tệp QUIC...</span>
+              <span>{t.connectingBtn}</span>
             </>
           ) : (
             <>
-              <span>Mở Trình Quản lý & Truyền tệp</span>
+              <span>{t.openBtn}</span>
               <ArrowRight className="w-4 h-4" />
             </>
           )}
@@ -362,7 +366,7 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
         <div className="pt-3 border-t border-mv-subtle flex items-center justify-between text-[11.5px] text-mv-muted">
           <span className="flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5 text-mv-emerald-fg" />
-            <span>Chia khối 256 KB • Kiểm tra toàn vẹn BLAKE3</span>
+            <span>{t.footer}</span>
           </span>
           <span className="font-mono">QUIC</span>
         </div>
@@ -371,37 +375,95 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
   );
 };
 
-export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
+interface AuditLogTabProps {
+  snapshot: NodeStatusSnapshot | null;
+  language: AppLang;
+  onClearLogs: () => Promise<void>;
+}
+
+export const AuditLogTab: React.FC<AuditLogTabProps> = ({
   snapshot,
+  language,
+  onClearLogs,
 }) => {
   const [kindFilter, setKindFilter] = useState<
     "all" | "incoming" | "outgoing" | "update"
   >("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
   const logs = snapshot?.settings.audit_logs ?? [];
+  const t = APP_TEXT[language].audit;
 
   const filteredLogs = useMemo(() => {
-    if (kindFilter === "all") return logs;
+    const q = searchQuery.trim().toLowerCase();
+    const digitsQ = q.replace(/\s+/g, "");
     return logs.filter((log) => {
-      if (kindFilter === "update") return log.event_type === "SOFTWARE_UPDATE";
-      if (kindFilter === "incoming")
-        return log.event_type.startsWith("INCOMING");
+      if (kindFilter === "update" && log.event_type !== "SOFTWARE_UPDATE") {
+        return false;
+      }
+      if (kindFilter === "incoming" && !log.event_type.startsWith("INCOMING")) {
+        return false;
+      }
+      if (
+        kindFilter === "outgoing" &&
+        (log.event_type.startsWith("INCOMING") ||
+          log.event_type === "SOFTWARE_UPDATE")
+      ) {
+        return false;
+      }
+      if (!q) return true;
       return (
-        !log.event_type.startsWith("INCOMING") &&
-        log.event_type !== "SOFTWARE_UPDATE"
+        log.peer_name.toLowerCase().includes(q) ||
+        log.peer_id.toLowerCase().includes(q) ||
+        log.peer_id.replace(/\s+/g, "").includes(digitsQ) ||
+        log.details.toLowerCase().includes(q) ||
+        log.event_type.toLowerCase().includes(q)
       );
     });
-  }, [logs, kindFilter]);
+  }, [logs, kindFilter, searchQuery]);
+
+  const handleExportJson = () => {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      device_name: snapshot?.settings.device_name ?? "MinViewer",
+      partner_id: snapshot?.formatted_partner_id ?? "",
+      total_entries: filteredLogs.length,
+      entries: filteredLogs,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `minviewer-audit-log-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleConfirmClear = async () => {
+    setClearing(true);
+    try {
+      await onClearLogs();
+      setConfirmingClear(false);
+    } finally {
+      setClearing(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
-            Nhật ký bảo mật
+            {t.heading}
           </h1>
-          <p className="text-[12.5px] text-mv-secondary mt-0.5">
-            Lịch sử kết nối P2P, chiều truy cập và mã vân tay xác thực SPAKE2 / TLS 1.3
-          </p>
+          <p className="text-[12.5px] text-mv-secondary mt-0.5">{t.sub}</p>
         </div>
 
         <SegmentedControl
@@ -409,25 +471,82 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
           value={kindFilter}
           onChange={setKindFilter}
           options={[
-            { value: "all", label: `Tất cả (${logs.length})` },
-            { value: "incoming", label: "Đến" },
-            { value: "outgoing", label: "Đi" },
-            { value: "update", label: "Cập nhật" },
+            { value: "all", label: t.all(logs.length) },
+            { value: "incoming", label: t.incoming },
+            { value: "outgoing", label: t.outgoing },
+            { value: "update", label: t.update },
           ]}
         />
       </div>
 
+      {/* Search + Export JSON + Clear Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <Search className="w-4 h-4 text-mv-muted absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t.searchPlaceholder}
+            className="w-full pl-9 pr-3 py-2 rounded-lg mv-input text-[12.5px] text-mv-fg placeholder:text-mv-muted"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={filteredLogs.length === 0}
+            onClick={handleExportJson}
+            className="px-3 py-1.5 rounded-lg mv-btn-secondary disabled:opacity-40 text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-mv-accent-fg" />
+            <span>{t.exportJson}</span>
+          </button>
+
+          {logs.length > 0 &&
+            (!confirmingClear ? (
+              <button
+                type="button"
+                onClick={() => setConfirmingClear(true)}
+                className="px-3 py-1.5 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t.clearBtn}</span>
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={clearing}
+                  onClick={() => void handleConfirmClear()}
+                  className="px-3 py-1.5 rounded-lg bg-mv-danger hover:bg-mv-danger-hover text-white text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {t.confirmClearBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearing}
+                  onClick={() => setConfirmingClear(false)}
+                  className="px-2.5 py-1.5 rounded-lg mv-btn-secondary text-[12px] font-medium cursor-pointer"
+                >
+                  {t.cancelClearBtn}
+                </button>
+              </div>
+            ))}
+        </div>
+      </div>
+
       <StudioCard className="rounded-xl overflow-hidden">
         <div className="px-4 py-2.5 bg-mv-elevated border-b border-mv-subtle grid grid-cols-12 gap-3 text-[11px] font-semibold text-mv-secondary">
-          <div className="col-span-2">Loại</div>
-          <div className="col-span-4">Thiết bị đối tác</div>
-          <div className="col-span-4">Chi tiết xác thực</div>
-          <div className="col-span-2 text-right">Thời gian</div>
+          <div className="col-span-2">{t.colType}</div>
+          <div className="col-span-4">{t.colPeer}</div>
+          <div className="col-span-4">{t.colDetails}</div>
+          <div className="col-span-2 text-right">{t.colTime}</div>
         </div>
 
         {filteredLogs.length === 0 ? (
           <div className="p-10 text-center text-[12.5px] text-mv-secondary">
-            Chưa có bản ghi nhật ký phù hợp trên thiết bị này.
+            {t.empty}
           </div>
         ) : (
           <div className="divide-y divide-mv-subtle">
@@ -446,10 +565,10 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
                       }
                     >
                       {isUpdate
-                        ? "Cập nhật"
+                        ? t.badgeUpdate
                         : incoming
-                        ? "Kết nối đến"
-                        : "Kết nối đi"}
+                        ? t.badgeIncoming
+                        : t.badgeOutgoing}
                     </StudioBadge>
                   </div>
                   <div className="col-span-4 min-w-0">
@@ -464,7 +583,9 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
                     {log.details}
                   </div>
                   <div className="col-span-2 text-right text-[11.5px] font-mono text-mv-muted tabular-nums">
-                    {new Date(log.timestamp_ms).toLocaleString("vi-VN")}
+                    {new Date(log.timestamp_ms).toLocaleString(
+                      APP_TEXT[language].locale
+                    )}
                   </div>
                 </div>
               );
@@ -478,6 +599,7 @@ export const AuditLogTab: React.FC<{ snapshot: NodeStatusSnapshot | null }> = ({
 
 interface SystemSettingsTabProps {
   snapshot: NodeStatusSnapshot;
+  language: AppLang;
   activeBackdrop: string;
   updater: UpdaterUiSnapshot | null;
   updateFeedbackMsg: string | null;
@@ -508,86 +630,22 @@ type SettingsSection =
   | "network"
   | "updates";
 
-const PERF_TIERS: Array<{
-  id: PerformanceMode;
-  title: string;
-  tag: string;
-  desc: string;
-  highlights: string[];
-  icon: React.ElementType;
-}> = [
-  {
-    id: "full",
-    title: "Đầy đủ",
-    tag: "Máy mạnh",
-    desc: "Trải nghiệm trực quan cao cấp nhất với kính DWM nhẹ và chuyển cảnh mượt.",
-    highlights: [
-      "Hỗ trợ Mica / Mica Alt / Acrylic",
-      "Bóng đổ tinh tế & chuyển cảnh mượt",
-      "Mặc định 60 FPS khi điều khiển",
-    ],
-    icon: Sparkles,
-  },
-  {
-    id: "balanced",
-    title: "Cân bằng",
-    tag: "Khuyên dùng",
-    desc: "Giao diện sắc nét, loại bỏ hoàn toàn CSS blur nặng để máy luôn mát và nhanh.",
-    highlights: [
-      "0% CSS backdrop-blur trên mọi thẻ",
-      "Chuyển tab tức thì, tiết kiệm GPU",
-      "Mặc định 60 FPS, toolbar không blur",
-    ],
-    icon: Gauge,
-  },
-  {
-    id: "low_spec",
-    title: "Máy cấu hình yếu",
-    tag: "Siêu mượt",
-    desc: "Tối ưu triệt để CPU, GPU và RAM cho laptop văn phòng, máy cũ hoặc máy ảo.",
-    highlights: [
-      "Tắt toàn bộ kính mờ DWM, bóng đổ & animation",
-      "Giảm tần suất polling nền & dừng khi ẩn khay",
-      "Tự động 30 FPS + tối ưu canvas & chuột 60Hz",
-    ],
-    icon: Zap,
-  },
-];
+const PERF_ICONS: Record<PerformanceMode, React.ElementType> = {
+  full: Sparkles,
+  balanced: Gauge,
+  low_spec: Zap,
+};
 
-const BACKDROP_OPTIONS: Array<{
-  id: BackdropMaterial;
-  title: string;
-  desc: string;
-  swatch: string;
-}> = [
-  {
-    id: "mica",
-    title: "Mica Chuẩn",
-    desc: "Nhẹ nhàng theo hình nền Windows 11, tiêu thụ GPU rất thấp",
-    swatch: "from-slate-500/30 to-slate-800/50",
-  },
-  {
-    id: "mica_alt",
-    title: "Mica Alt",
-    desc: "Tông sâu hơn, phù hợp cửa sổ làm việc nhiều tab",
-    swatch: "from-slate-600/40 to-slate-900/75",
-  },
-  {
-    id: "acrylic",
-    title: "Acrylic",
-    desc: "Kính mờ xuyên thấu trực tiếp (chỉ kích hoạt ở mức Đầy đủ)",
-    swatch: "from-mv-accent/35 via-mv-accent-soft to-slate-900/60",
-  },
-  {
-    id: "solid",
-    title: "Đặc (Solid)",
-    desc: "Tắt xuyên thấu DWM hoàn toàn, tương phản cao nhất",
-    swatch: "from-slate-800 to-slate-950",
-  },
+const BACKDROP_SWATCHES: Array<{ id: BackdropMaterial; swatch: string }> = [
+  { id: "mica", swatch: "from-slate-500/30 to-slate-800/50" },
+  { id: "mica_alt", swatch: "from-slate-600/40 to-slate-900/75" },
+  { id: "acrylic", swatch: "from-mv-accent/35 via-mv-accent-soft to-slate-900/60" },
+  { id: "solid", swatch: "from-slate-800 to-slate-950" },
 ];
 
 export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   snapshot,
+  language,
   activeBackdrop,
   updater,
   updateFeedbackMsg,
@@ -613,6 +671,9 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [showUnattendedPw, setShowUnattendedPw] = useState(false);
 
+  const t = APP_TEXT[language].settings;
+  const navT = APP_TEXT[language].nav;
+
   const launchAtStartup = snapshot.settings.launch_at_startup ?? false;
   const startMinimizedToTray = snapshot.settings.start_minimized_to_tray ?? true;
   const minimizeToTray = snapshot.settings.minimize_to_tray ?? true;
@@ -629,7 +690,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   const hw = snapshot.hardware_profile;
 
   const activeBackdropLabel = (() => {
-    if (perfMode === "low_spec") return "Đặc (Khóa theo Máy yếu)";
+    if (perfMode === "low_spec") return t.backdropLowSpecLock;
     switch (activeBackdrop) {
       case "acrylic":
         return "Win11 DWM Acrylic";
@@ -638,9 +699,9 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
       case "mica":
         return "Win11 DWM Mica";
       case "solid":
-        return "Bề mặt Đặc (Solid)";
+        return t.backdropSolid;
       default:
-        return "Studio Đặc";
+        return t.backdropDefault;
     }
   })();
 
@@ -653,22 +714,20 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
     <div className="space-y-5">
       <div>
         <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
-          Cài đặt hệ thống
+          {t.heading}
         </h1>
-        <p className="text-[12.5px] text-mv-secondary mt-0.5">
-          Tinh chỉnh giao diện, hiệu năng cho phần cứng của bạn, bảo mật truy cập và mạng P2P
-        </p>
+        <p className="text-[12.5px] text-mv-secondary mt-0.5">{t.sub}</p>
       </div>
 
       {/* Categorized Horizontal Sub-Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-mv-subtle pb-3">
         {(
           [
-            ["appearance", Palette, "Giao diện & Hiệu năng"],
-            ["system", Rocket, "Hệ thống & Khay"],
-            ["unattended", ShieldCheck, "Truy cập cố định"],
-            ["network", Wifi, "Mạng & Video"],
-            ["updates", ArrowUpCircle, "Cập nhật"],
+            ["appearance", Palette, t.tabs.appearance],
+            ["system", Rocket, t.tabs.system],
+            ["unattended", ShieldCheck, t.tabs.unattended],
+            ["network", Wifi, t.tabs.network],
+            ["updates", ArrowUpCircle, t.tabs.updates],
           ] as Array<[SettingsSection, React.ElementType, string]>
         ).map(([id, Icon, label]) => {
           const active = section === id;
@@ -697,26 +756,26 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         })}
       </div>
 
-      {/* SECTION 1: Giao diện & Hiệu năng */}
+      {/* SECTION 1: Appearance, Language & Performance */}
       {section === "appearance" && (
         <div className="space-y-4">
-          {/* Performance Tier Selector */}
           <StudioCard as="section" className="rounded-xl p-4 space-y-3.5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                    Chế độ Hiệu năng & Tối ưu Phần cứng
+                    {t.perfHeading}
                   </h2>
                   {hw && (
                     <StudioBadge mono>
                       <Cpu className="w-3 h-3" />
-                      {hw.cpu_cores} luồng{ramLabel ? ` • ${ramLabel}` : ""}
+                      {t.coresLabel(hw.cpu_cores)}
+                      {ramLabel ? ` • ${ramLabel}` : ""}
                     </StudioBadge>
                   )}
                 </div>
                 <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                  Chọn mức phù hợp với máy của bạn. Chế độ Máy yếu giúp ứng dụng phản hồi tức thì và nhẹ tối đa.
+                  {t.perfSub}
                 </p>
               </div>
             </div>
@@ -731,76 +790,81 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   }
                   className="px-2.5 py-1 rounded-md mv-btn-primary text-[11.5px] font-medium shrink-0 cursor-pointer"
                 >
-                  Áp dụng ngay
+                  {t.applyNow}
                 </button>
               </div>
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {PERF_TIERS.map((tier) => {
-                const active = perfMode === tier.id;
-                const Icon = tier.icon;
-                return (
-                  <button
-                    key={tier.id}
-                    type="button"
-                    onClick={() =>
-                      onSaveSettings({ performance_mode: tier.id })
-                    }
-                    className={`p-4 rounded-xl border text-left transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
-                      active
-                        ? "bg-mv-accent-soft border-mv-accent text-mv-fg"
-                        : "bg-mv-recessed border-mv-subtle hover:border-mv-strong"
-                    }`}
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-2 font-semibold text-[13.5px] text-mv-fg">
-                          <Icon
-                            className={`w-4 h-4 ${
-                              active ? "text-mv-accent-fg" : "text-mv-secondary"
-                            }`}
-                          />
-                          {tier.title}
-                        </span>
-                        <StudioBadge
-                          tone={
-                            active
-                              ? "accent"
-                              : tier.id === "low_spec"
-                              ? "emerald"
-                              : "neutral"
-                          }
-                        >
-                          {tier.tag}
-                        </StudioBadge>
+              {(["full", "balanced", "low_spec"] as PerformanceMode[]).map(
+                (tierId) => {
+                  const tier = t.perfTiers[tierId];
+                  const active = perfMode === tierId;
+                  const Icon = PERF_ICONS[tierId];
+                  return (
+                    <button
+                      key={tierId}
+                      type="button"
+                      onClick={() =>
+                        onSaveSettings({ performance_mode: tierId })
+                      }
+                      className={`p-4 rounded-xl border text-left transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
+                        active
+                          ? "bg-mv-accent-soft border-mv-accent text-mv-fg"
+                          : "bg-mv-recessed border-mv-subtle hover:border-mv-strong"
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2 font-semibold text-[13.5px] text-mv-fg">
+                            <Icon
+                              className={`w-4 h-4 ${
+                                active
+                                  ? "text-mv-accent-fg"
+                                  : "text-mv-secondary"
+                              }`}
+                            />
+                            {tier.title}
+                          </span>
+                          <StudioBadge
+                            tone={
+                              active
+                                ? "accent"
+                                : tierId === "low_spec"
+                                ? "emerald"
+                                : "neutral"
+                            }
+                          >
+                            {tier.tag}
+                          </StudioBadge>
+                        </div>
+                        <p className="text-[12px] text-mv-secondary leading-relaxed">
+                          {tier.desc}
+                        </p>
                       </div>
-                      <p className="text-[12px] text-mv-secondary leading-relaxed">
-                        {tier.desc}
-                      </p>
-                    </div>
 
-                    <ul className="space-y-1.5 pt-2.5 border-t border-mv-subtle text-[11.5px] text-mv-secondary">
-                      {tier.highlights.map((item) => (
-                        <li key={item} className="flex items-start gap-1.5">
-                          <Check className="w-3.5 h-3.5 text-mv-emerald-fg shrink-0 mt-0.5" />
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </button>
-                );
-              })}
+                      <ul className="space-y-1.5 pt-2.5 border-t border-mv-subtle text-[11.5px] text-mv-secondary">
+                        {tier.highlights.map((item) => (
+                          <li key={item} className="flex items-start gap-1.5">
+                            <Check className="w-3.5 h-3.5 text-mv-emerald-fg shrink-0 mt-0.5" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </button>
+                  );
+                }
+              )}
             </div>
           </StudioCard>
 
-          {/* Theme & Window Backdrop Material */}
+          {/* Theme, Language & Window Backdrop Material */}
           <StudioCard as="section" className="rounded-xl p-4 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                    Chủ đề màu & Chất liệu cửa sổ
+                    {t.appearanceHeading}
                   </h2>
                   <StudioBadge mono>
                     <Layers className="w-3 h-3" />
@@ -808,56 +872,78 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   </StudioBadge>
                 </div>
                 <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                  Tùy chỉnh giao diện Tối / Sáng và hiệu ứng nền cửa sổ Windows 11
+                  {t.appearanceSub}
                 </p>
               </div>
 
-              <SegmentedControl
-                size="xs"
-                value={currentTheme}
-                onChange={(nextTheme) => onSaveSettings({ theme: nextTheme })}
-                options={[
-                  {
-                    value: "dark",
-                    label: (
-                      <span className="inline-flex items-center gap-1.5">
-                        <Moon className="w-3 h-3" />
-                        Tối (Deep Sky Slate)
-                      </span>
-                    ),
-                  },
-                  {
-                    value: "light",
-                    label: (
-                      <span className="inline-flex items-center gap-1.5">
-                        <Sun className="w-3 h-3" />
-                        Sáng (Warm Porcelain)
-                      </span>
-                    ),
-                  },
-                ]}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <SegmentedControl
+                  size="xs"
+                  value={language}
+                  onChange={(nextLang) => onSaveSettings({ language: nextLang })}
+                  options={[
+                    {
+                      value: "vi",
+                      label: (
+                        <span className="inline-flex items-center gap-1">
+                          <Globe className="w-3 h-3" />
+                          Tiếng Việt
+                        </span>
+                      ),
+                    },
+                    { value: "en", label: "English" },
+                  ]}
+                />
+
+                <SegmentedControl
+                  size="xs"
+                  value={currentTheme}
+                  onChange={(nextTheme) => onSaveSettings({ theme: nextTheme })}
+                  options={[
+                    {
+                      value: "dark",
+                      label: (
+                        <span className="inline-flex items-center gap-1.5">
+                          <Moon className="w-3 h-3" />
+                          {t.themeDark}
+                        </span>
+                      ),
+                    },
+                    {
+                      value: "light",
+                      label: (
+                        <span className="inline-flex items-center gap-1.5">
+                          <Sun className="w-3 h-3" />
+                          {t.themeLight}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
             </div>
 
             {perfMode === "low_spec" && (
               <div className="px-3.5 py-2 rounded-lg mv-surface-recessed text-[12px] text-mv-secondary">
-                Chế độ <strong>Máy cấu hình yếu</strong> đang tự động khóa chất liệu cửa sổ về <strong>Đặc (Solid)</strong> để giảm 100% tải kính mờ DWM. Tùy chọn bên dưới sẽ được áp dụng lại khi bạn chuyển về Cân bằng hoặc Đầy đủ.
+                {t.lowSpecBackdropNotePrefix ? `${t.lowSpecBackdropNotePrefix} ` : ""}
+                <strong>{t.lowSpecBackdropNoteBold1}</strong>{" "}
+                {t.lowSpecBackdropNoteMid}{" "}
+                <strong>{t.lowSpecBackdropNoteBold2}</strong>{" "}
+                {t.lowSpecBackdropNoteSuffix}
               </div>
             )}
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              {BACKDROP_OPTIONS.map((opt) => {
-                const active = currentMaterial === opt.id;
-                const lockedByPerf =
-                  perfMode === "low_spec" && opt.id !== "solid";
+              {BACKDROP_SWATCHES.map(({ id, swatch }) => {
+                const opt = t.backdrops[id];
+                const active = currentMaterial === id;
+                const lockedByPerf = perfMode === "low_spec" && id !== "solid";
                 return (
                   <button
-                    key={opt.id}
+                    key={id}
                     type="button"
                     disabled={lockedByPerf}
-                    onClick={() =>
-                      onSaveSettings({ backdrop_material: opt.id })
-                    }
+                    onClick={() => onSaveSettings({ backdrop_material: id })}
                     className={`p-3 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                       active && !lockedByPerf
                         ? "bg-mv-accent-soft border-mv-accent"
@@ -865,7 +951,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     }`}
                   >
                     <div
-                      className={`h-7 rounded-md mb-2.5 border border-white/10 bg-gradient-to-br ${opt.swatch}`}
+                      className={`h-7 rounded-md mb-2.5 border border-white/10 bg-gradient-to-br ${swatch}`}
                     />
                     <div className="text-[12.5px] font-semibold text-mv-fg">
                       {opt.title}
@@ -881,25 +967,25 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </div>
       )}
 
-      {/* SECTION 2: Hệ thống & Khay */}
+      {/* SECTION 2: System & Tray */}
       {section === "system" && (
         <div className="space-y-5">
           <StudioCard as="section" className="rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                  Khởi động cùng Windows & Khay hệ thống
+                  {t.startupHeading}
                 </h2>
                 <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                  Giữ kết nối P2P sẵn sàng ngay khi mở máy mà không chiếm thanh tác vụ
+                  {t.startupSub}
                 </p>
               </div>
               {autostartDisabledByOs ? (
-                <StudioBadge tone="amber">Đang bị Task Manager tắt</StudioBadge>
+                <StudioBadge tone="amber">{t.startupDisabledByOs}</StudioBadge>
               ) : launchAtStartup ? (
-                <StudioBadge tone="emerald">Tự khởi động: Bật</StudioBadge>
+                <StudioBadge tone="emerald">{t.startupOnBadge}</StudioBadge>
               ) : (
-                <StudioBadge>Khay hệ thống sẵn sàng</StudioBadge>
+                <StudioBadge>{t.trayReadyBadge}</StudioBadge>
               )}
             </div>
 
@@ -907,16 +993,16 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <div className="p-3.5 flex items-center justify-between gap-4">
                 <div>
                   <div className="text-[13px] font-medium text-mv-fg">
-                    Khởi động cùng Windows
+                    {t.launchAtStartupTitle}
                   </div>
                   <div className="text-[12px] text-mv-secondary mt-0.5">
-                    Tự động chạy MinViewer khi bạn đăng nhập tài khoản Windows
+                    {t.launchAtStartupDesc}
                   </div>
                 </div>
                 <ToggleSwitch
                   disabled={Boolean(autostartBlockedReason)}
                   checked={launchAtStartup}
-                  label="Bật hoặc tắt khởi động cùng Windows"
+                  label={t.launchAtStartupTitle}
                   onChange={(checked) =>
                     onSaveSettings({ launch_at_startup: checked })
                   }
@@ -930,16 +1016,16 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               >
                 <div>
                   <div className="text-[13px] font-medium text-mv-fg">
-                    Khởi động ẩn dưới khay hệ thống
+                    {t.startMinimizedTitle}
                   </div>
                   <div className="text-[12px] text-mv-secondary mt-0.5">
-                    Không mở cửa sổ lớn che màn hình khi mới khởi động máy
+                    {t.startMinimizedDesc}
                   </div>
                 </div>
                 <ToggleSwitch
                   disabled={!launchAtStartup}
                   checked={startMinimizedToTray}
-                  label="Khởi động ẩn dưới khay hệ thống"
+                  label={t.startMinimizedTitle}
                   onChange={(checked) =>
                     onSaveSettings({ start_minimized_to_tray: checked })
                   }
@@ -949,15 +1035,15 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <div className="p-3.5 flex items-center justify-between gap-4">
                 <div>
                   <div className="text-[13px] font-medium text-mv-fg">
-                    Bấm đóng (×) để thu gọn xuống khay
+                    {t.minimizeToTrayTitle}
                   </div>
                   <div className="text-[12px] text-mv-secondary mt-0.5">
-                    Giữ P2P và Dịch vụ UAC trực tuyến khi đóng cửa sổ chính (dừng polling UI hoàn toàn)
+                    {t.minimizeToTrayDesc}
                   </div>
                 </div>
                 <ToggleSwitch
                   checked={minimizeToTray}
-                  label="Thu gọn xuống khay hệ thống khi bấm nút đóng"
+                  label={t.minimizeToTrayTitle}
                   onChange={(checked) =>
                     onSaveSettings({ minimize_to_tray: checked })
                   }
@@ -975,15 +1061,13 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             {!autostartBlockedReason && autostartDisabledByOs && (
               <div className="px-3.5 py-2.5 rounded-lg bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg text-[12px] flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  Mục khởi động MinViewer hiện đang bị tắt trong Windows Task Manager. Hãy bật lại công tắc ở trên để kích hoạt.
-                </span>
+                <span>{t.osDisabledWarn}</span>
               </div>
             )}
 
             {!autostartBlockedReason && isPortable && (
               <div className="px-3.5 py-2 rounded-lg mv-surface-recessed text-[11.5px] text-mv-secondary">
-                Đang chạy <strong>Bản Portable</strong>: nếu bạn di chuyển tệp <code>.exe</code> sang thư mục khác, hãy tắt rồi bật lại Tự khởi động.
+                {t.portableAutostartNote}
               </div>
             )}
 
@@ -994,9 +1078,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             )}
 
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-[12px] text-mv-muted">
-                Nhấn chuột phải biểu tượng khay để sao chép nhanh ID/Mật khẩu hoặc thoát hẳn.
-              </span>
+              <span className="text-[12px] text-mv-muted">{t.trayHint}</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1004,7 +1086,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   className="px-3 py-1.5 rounded-lg mv-btn-secondary text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
                 >
                   <PanelBottomClose className="w-3.5 h-3.5" />
-                  <span>Thu xuống khay ngay</span>
+                  <span>{t.hideToTrayNow}</span>
                 </button>
                 <button
                   type="button"
@@ -1012,7 +1094,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   className="px-3 py-1.5 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  <span>Thoát hoàn toàn</span>
+                  <span>{navT.quitFull}</span>
                 </button>
               </div>
             </div>
@@ -1030,7 +1112,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                    Dịch vụ nền Windows (UAC Session 0)
+                    {t.uacHeading}
                   </h2>
                   <StudioBadge
                     tone={
@@ -1042,14 +1124,14 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     }
                   >
                     {snapshot.service_state === "Running"
-                      ? "Đang hoạt động"
+                      ? t.uacBadgeRunning
                       : snapshot.service_state === "Stopped"
-                      ? "Đã cài • Đang dừng"
-                      : "Chưa cài đặt"}
+                      ? t.uacBadgeStopped
+                      : t.uacBadgeNotInstalled}
                   </StudioBadge>
                 </div>
                 <p className="text-[12.5px] text-mv-secondary mt-1 leading-relaxed">
-                  Hỗ trợ nhìn thấy và bấm chọn hộp thoại bảo mật UAC, màn hình khóa Windows (Win+L). Tự động tắt sạch khi bạn thoát MinViewer.
+                  {t.uacDesc}
                 </p>
               </div>
             </div>
@@ -1065,8 +1147,8 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   <Shield className="w-3.5 h-3.5" />
                   <span>
                     {snapshot.service_state === "Stopped"
-                      ? "Khởi động Dịch vụ"
-                      : "Cài đặt & Bật Dịch vụ"}
+                      ? t.uacStartBtn
+                      : t.uacInstallBtn}
                   </span>
                 </button>
               )}
@@ -1079,7 +1161,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   onClick={() => onManageService(false)}
                   className="px-3.5 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-[12.5px] font-medium transition-colors cursor-pointer"
                 >
-                  Gỡ Dịch vụ
+                  {t.uacRemoveBtn}
                 </button>
               )}
 
@@ -1089,7 +1171,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   onClick={() => void mvApi.elevateCurrentApp()}
                   className="px-3.5 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium cursor-pointer"
                 >
-                  Chạy quyền Admin
+                  {t.runAsAdminBtn}
                 </button>
               )}
             </div>
@@ -1097,34 +1179,36 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </div>
       )}
 
-      {/* SECTION 3: Truy cập cố định */}
+      {/* SECTION 3: Unattended Access */}
       {section === "unattended" && (
         <StudioCard as="section" className="rounded-xl p-5 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                  Truy cập cố định không người trực (Unattended Access)
+                  {t.unattendedHeading}
                 </h2>
                 {snapshot.settings.has_unattended_password && (
                   <StudioBadge tone="emerald">
-                    Đã bảo vệ bằng Windows DPAPI
+                    {t.unattendedDpapiBadge}
                   </StudioBadge>
                 )}
               </div>
               <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                Khóa dẫn xuất Argon2id được mã hóa gắn với tài khoản Windows cục bộ, không lưu mật khẩu thuần.
+                {t.unattendedDesc}
               </p>
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
               <span className="text-[12px] font-medium text-mv-secondary">
-                {snapshot.settings.unattended_enabled ? "Đang bật" : "Đang tắt"}
+                {snapshot.settings.unattended_enabled
+                  ? t.enabledLabel
+                  : t.disabledLabel}
               </span>
               <ToggleSwitch
                 disabled={!snapshot.settings.has_unattended_password}
                 checked={snapshot.settings.unattended_enabled}
-                label="Bật/tắt truy cập cố định"
+                label={t.unattendedHeading}
                 onChange={(checked) =>
                   onSaveSettings({ unattended_enabled: checked })
                 }
@@ -1135,7 +1219,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
             <div>
               <label className="block text-[12px] font-medium text-mv-secondary mb-1.5">
-                Tên hiển thị của máy này
+                {t.deviceNameLabel}
               </label>
               <div className="flex gap-2">
                 <div className="relative flex-1">
@@ -1162,7 +1246,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     onClick={onCommitDeviceName}
                     className="px-3.5 py-2 rounded-lg mv-btn-primary text-[12.5px] font-medium shrink-0 cursor-pointer"
                   >
-                    Lưu
+                    {t.saveBtn}
                   </button>
                 )}
               </div>
@@ -1171,8 +1255,8 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             <form onSubmit={onSaveUnattended}>
               <label className="block text-[12px] font-medium text-mv-secondary mb-1.5">
                 {snapshot.settings.has_unattended_password
-                  ? "Đổi mật khẩu cố định mới"
-                  : "Đặt mật khẩu truy cập cố định"}
+                  ? t.changeUnattendedLabel
+                  : t.setUnattendedLabel}
               </label>
               <div className="flex gap-1.5">
                 <div className="relative flex-1 min-w-0">
@@ -1180,7 +1264,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     type={showUnattendedPw ? "text" : "password"}
                     value={unattendedPwInput}
                     onChange={(e) => onChangeUnattendedPw(e.target.value)}
-                    placeholder="Tối thiểu 6 ký tự..."
+                    placeholder={t.unattendedPlaceholder}
                     className="w-full pl-3 pr-8 py-2 rounded-lg mv-input text-[13px] font-mono text-mv-fg"
                   />
                   <button
@@ -1202,7 +1286,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   }
                   className="px-3.5 py-2 rounded-lg mv-btn-primary disabled:opacity-40 text-[12.5px] font-medium shrink-0 cursor-pointer"
                 >
-                  {savingUnattended ? "..." : "Đặt"}
+                  {savingUnattended ? "..." : t.setBtn}
                 </button>
                 {snapshot.settings.has_unattended_password && (
                   <button
@@ -1210,9 +1294,8 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                     disabled={savingUnattended}
                     onClick={onClearUnattended}
                     className="px-3 py-2 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-[12.5px] font-medium text-mv-danger-fg shrink-0 transition-colors cursor-pointer"
-                    title="Xóa mật khẩu cố định khỏi máy"
                   >
-                    Xóa
+                    {t.clearBtn}
                   </button>
                 )}
               </div>
@@ -1227,16 +1310,16 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </StudioCard>
       )}
 
-      {/* SECTION 4: Mạng & Video */}
+      {/* SECTION 4: Network & Video */}
       {section === "network" && (
         <StudioCard as="section" className="rounded-xl p-5 space-y-5">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                Mạng P2P, Bộ mã hóa Video & Chẩn đoán NAT
+                {t.networkHeading}
               </h2>
               <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                Truyền tải trực tiếp QUIC over UDP kết hợp lựa chọn bộ mã hóa hình ảnh tối ưu
+                {t.networkSub}
               </p>
             </div>
             <button
@@ -1250,7 +1333,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   diagRefreshing ? "animate-spin mv-spin-essential" : ""
                 }`}
               />
-              <span>Chẩn đoán lại</span>
+              <span>{t.rediagnoseBtn}</span>
             </button>
           </div>
 
@@ -1258,10 +1341,10 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             <div className="p-3.5 rounded-xl mv-surface-recessed flex items-center justify-between gap-3">
               <div>
                 <div className="text-[12.5px] font-semibold text-mv-fg">
-                  Đục lỗ NAT hai chiều
+                  {t.natPunchTitle}
                 </div>
                 <div className="text-[11.5px] text-mv-secondary mt-0.5">
-                  STUN + Dự phòng Relay E2EE
+                  {t.natPunchSub}
                 </div>
               </div>
               <ToggleSwitch
@@ -1275,10 +1358,10 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             <div className="p-3.5 rounded-xl mv-surface-recessed flex items-center justify-between gap-3">
               <div>
                 <div className="text-[12.5px] font-semibold text-mv-fg">
-                  Khám phá mạng LAN
+                  {t.lanDiscTitle}
                 </div>
                 <div className="text-[11.5px] text-mv-secondary mt-0.5">
-                  UDP Multicast + Ed25519
+                  {t.lanDiscSub}
                 </div>
               </div>
               <ToggleSwitch
@@ -1291,7 +1374,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
 
             <div className="p-3.5 rounded-xl mv-surface-recessed flex flex-col justify-between gap-1.5">
               <label className="text-[11.5px] font-medium text-mv-secondary">
-                Codec hiển thị ưu tiên
+                {t.preferredCodecLabel}
               </label>
               <select
                 value={snapshot.settings.preferred_codec}
@@ -1303,12 +1386,9 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                 }
                 className="w-full px-2.5 py-1.5 rounded-lg mv-input text-[12px] font-medium text-mv-fg"
               >
-                <option value="DirtyTilesJpeg">
-                  4:4:4 Dirty-Tiles (Siêu nét, 0% CPU tĩnh)
-                </option>
-                <option value="H264AnnexB">
-                  H.264 Low-Latency (Mượt video + ABR)
-                </option>
+                <option value="DirtyTilesJpeg">{t.codecJpegOpt}</option>
+                <option value="DirtyTilesLz4">{t.codecLz4Opt}</option>
+                <option value="H264AnnexB">{t.codecH264Opt}</option>
               </select>
             </div>
           </div>
@@ -1316,26 +1396,26 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12.5px]">
             <div className="p-3.5 rounded-xl mv-surface-recessed">
               <div className="text-[11px] font-medium text-mv-muted">
-                Loại NAT
+                {t.natTypeLabel}
               </div>
               <div className="font-mono font-semibold mt-1 text-mv-emerald-fg flex items-center gap-1.5">
                 <StatusDot color="emerald" size="xs" />
-                <span>{snapshot.diagnostics?.topology ?? "Đang kiểm tra..."}</span>
+                <span>{snapshot.diagnostics?.topology ?? t.checkingLabel}</span>
               </div>
             </div>
 
             <div className="p-3.5 rounded-xl mv-surface-recessed">
               <div className="text-[11px] font-medium text-mv-muted">
-                Địa chỉ STUN Public
+                {t.stunPublicLabel}
               </div>
               <div className="font-mono font-medium mt-1 text-mv-fg truncate">
-                {snapshot.diagnostics?.public_ipv4 ?? "Nội bộ LAN"}
+                {snapshot.diagnostics?.public_ipv4 ?? t.lanLocalLabel}
               </div>
             </div>
 
             <div className="p-3.5 rounded-xl mv-surface-recessed">
               <div className="text-[11px] font-medium text-mv-muted">
-                IP LAN Nội bộ
+                {t.localIpLabel}
               </div>
               <div className="font-mono font-medium mt-1 text-mv-fg truncate">
                 {snapshot.diagnostics?.local_ipv4s.join(", ") || "127.0.0.1"}
@@ -1345,39 +1425,39 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
         </StudioCard>
       )}
 
-      {/* SECTION 5: Cập nhật */}
+      {/* SECTION 5: Updates */}
       {section === "updates" && (
         <StudioCard as="section" className="rounded-xl p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                  Phiên bản & Cập nhật tự động
+                  {t.updatesHeading}
                 </h2>
                 <StudioBadge mono>
                   v{snapshot.app_version} •{" "}
                   {snapshot.install_flavor === "Portable"
                     ? "Portable"
-                    : "Bản Cài đặt"}
+                    : t.installedFlavor}
                 </StudioBadge>
                 {updater?.available && (
                   <StudioBadge tone="emerald">
-                    Có bản mới v{updater.available.version}
+                    {t.newAvailableBadge(updater.available.version)}
                   </StudioBadge>
                 )}
               </div>
               <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                Tự động kiểm tra GitHub Releases, xác thực chữ ký Ed25519 + BLAKE3 và bảo toàn cấu hình.
+                {t.updatesDesc}
               </p>
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
               <span className="text-[12px] font-medium text-mv-secondary">
-                Tự kiểm tra
+                {t.autoCheckLabel}
               </span>
               <ToggleSwitch
                 checked={snapshot.settings.auto_check_updates ?? true}
-                label="Tự động kiểm tra phiên bản mới"
+                label={t.autoCheckLabel}
                 onChange={(checked) =>
                   onSaveSettings({ auto_check_updates: checked })
                 }
@@ -1396,15 +1476,15 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                 <span className="text-mv-danger-fg">{updater.last_error}</span>
               ) : updater?.last_checked_unix_ms ? (
                 <span>
-                  Lần kiểm tra gần nhất:{" "}
+                  {t.lastCheckedLabel}{" "}
                   <span className="font-mono text-mv-fg">
                     {new Date(updater.last_checked_unix_ms).toLocaleTimeString(
-                      "vi-VN"
+                      APP_TEXT[language].locale
                     )}
                   </span>
                 </span>
               ) : (
-                <span>Kiểm tra ngầm mỗi khi mở ứng dụng và định kỳ 6 giờ.</span>
+                <span>{t.bgCheckHint}</span>
               )}
             </div>
 
@@ -1416,7 +1496,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   className="px-3.5 py-2 rounded-lg mv-btn-primary text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                 >
                   <ArrowUpCircle className="w-3.5 h-3.5" />
-                  <span>Cập nhật lên v{updater.available.version}</span>
+                  <span>{t.updateToBtn(updater.available.version)}</span>
                 </button>
               )}
 
@@ -1432,9 +1512,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
                   }`}
                 />
                 <span>
-                  {updater?.checking
-                    ? "Đang kiểm tra..."
-                    : "Kiểm tra cập nhật"}
+                  {updater?.checking ? t.checkingUpdateBtn : t.checkUpdateBtn}
                 </span>
               </button>
             </div>

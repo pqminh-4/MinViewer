@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   ChevronDown,
   ClipboardCheck,
+  Cpu,
   Expand,
   FolderSync,
   Lock,
@@ -17,22 +18,27 @@ import {
   VolumeX,
   Zap,
 } from "lucide-react";
+import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import type {
   MonitorDescriptor,
   PerformanceMode,
   QualityPreset,
   SessionTelemetry,
   SpecialSystemAction,
+  VideoCodec,
 } from "../../types/protocol";
 import { StatusDot } from "../ui/Primitives";
 
 interface Props {
   hostname: string;
   fingerprint: string;
+  language?: AppLang;
   performanceMode?: PerformanceMode;
   monitors: MonitorDescriptor[];
   selectedMonitor: number | null;
   onSelectMonitor: (idx: number | null) => void;
+  codec: VideoCodec;
+  onChangeCodec: (c: VideoCodec) => void;
   quality: QualityPreset;
   onChangeQuality: (q: QualityPreset) => void;
   scaleMode: "fit" | "original";
@@ -62,10 +68,13 @@ interface Props {
 export const FloatingToolbar: React.FC<Props> = ({
   hostname,
   fingerprint,
+  language = "vi",
   performanceMode = "balanced",
   monitors,
   selectedMonitor,
   onSelectMonitor,
+  codec,
+  onChangeCodec,
   quality,
   onChangeQuality,
   scaleMode,
@@ -94,9 +103,10 @@ export const FloatingToolbar: React.FC<Props> = ({
   const [pinned, setPinned] = useState(true);
   const [hovered, setHovered] = useState(false);
   const [openMenu, setOpenMenu] = useState<
-    "monitor" | "quality" | "actions" | null
+    "monitor" | "codec" | "quality" | "actions" | null
   >(null);
 
+  const t = APP_TEXT[language].toolbar;
   const visible = pinned || hovered || openMenu !== null;
 
   const formatBandwidth = (kbps: number): string => {
@@ -119,7 +129,7 @@ export const FloatingToolbar: React.FC<Props> = ({
         <div className="px-3.5 py-1 rounded-b-lg mv-toolbar-canvas border-t-0 text-[11px] text-slate-300 cursor-pointer flex items-center gap-2">
           <StatusDot color="emerald" size="xs" />
           <span className="font-semibold text-slate-100">{hostname}</span>
-          <span className="text-slate-400">• Di chuột lên để mở thanh công cụ</span>
+          <span className="text-slate-400">{t.hoverHint}</span>
         </div>
       ) : (
         <div className="mt-2 px-2.5 py-1.5 rounded-xl mv-toolbar-canvas flex items-center gap-1.5 text-[12px]">
@@ -139,10 +149,10 @@ export const FloatingToolbar: React.FC<Props> = ({
                 {performanceMode === "low_spec" && (
                   <span
                     className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/30 text-[9.5px] font-medium text-emerald-300"
-                    title="Đang tối ưu cho máy cấu hình yếu"
+                    title={t.lowSpecTooltip}
                   >
                     <Zap className="w-2.5 h-2.5" />
-                    Nhẹ
+                    {t.lowSpecTag}
                   </span>
                 )}
               </div>
@@ -161,7 +171,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Group 2: Display, Quality, Scale & Fullscreen */}
+          {/* Group 2: Display, Live Codec, Quality, Scale & Fullscreen */}
           <div className="relative">
             <button
               type="button"
@@ -169,12 +179,12 @@ export const FloatingToolbar: React.FC<Props> = ({
                 setOpenMenu(openMenu === "monitor" ? null : "monitor")
               }
               className="px-2 py-1 rounded-md hover:bg-white/10 text-slate-100 font-medium flex items-center gap-1 transition-colors cursor-pointer"
-              title="Chuyển đổi màn hình từ xa"
+              title={t.monitorTooltip}
             >
               <span>
                 {selectedMonitor === null
-                  ? "Tất cả"
-                  : `Màn ${selectedMonitor + 1}`}
+                  ? t.allMonitors
+                  : t.monitorIndex(selectedMonitor + 1)}
               </span>
               <ChevronDown className="w-3 h-3 text-slate-400" />
             </button>
@@ -214,9 +224,51 @@ export const FloatingToolbar: React.FC<Props> = ({
                         : "text-slate-200"
                     }`}
                   >
-                    Ghép tất cả màn hình
+                    {t.mergeMonitors}
                   </button>
                 )}
+              </div>
+            )}
+          </div>
+
+          {/* Live Codec Switcher */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu(openMenu === "codec" ? null : "codec")}
+              className="px-2 py-1 rounded-md hover:bg-white/10 text-slate-200 font-mono text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              title={t.codecTooltip}
+            >
+              <Cpu className="w-3 h-3 text-mv-accent-fg shrink-0" />
+              <span>{t.codecShort[codec]}</span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+
+            {openMenu === "codec" && (
+              <div className="absolute top-full left-0 mt-1.5 w-64 rounded-xl mv-toolbar-canvas py-1 z-50 overflow-hidden">
+                {(
+                  [
+                    "DirtyTilesJpeg",
+                    "DirtyTilesLz4",
+                    "H264AnnexB",
+                  ] as VideoCodec[]
+                ).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => {
+                      onChangeCodec(c);
+                      setOpenMenu(null);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left hover:bg-white/10 transition-colors cursor-pointer ${
+                      codec === c
+                        ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
+                        : "text-slate-200"
+                    }`}
+                  >
+                    {t.codecLabels[c]}
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -228,43 +280,39 @@ export const FloatingToolbar: React.FC<Props> = ({
                 setOpenMenu(openMenu === "quality" ? null : "quality")
               }
               className="px-2 py-1 rounded-md hover:bg-white/10 text-mv-accent-fg font-medium flex items-center gap-1 transition-colors cursor-pointer"
-              title="Chất lượng hình ảnh & tốc độ khung hình"
+              title={t.qualityTooltip}
             >
               <span>
                 {quality === "UltraSharp"
-                  ? "Siêu nét"
+                  ? t.qualityUltra
                   : quality === "Balanced"
-                  ? "Cân bằng"
-                  : "Tốc độ (30 FPS)"}
+                  ? t.qualityBalanced
+                  : t.qualitySpeed}
               </span>
               <ChevronDown className="w-3 h-3 opacity-75" />
             </button>
 
             {openMenu === "quality" && (
-              <div className="absolute top-full left-0 mt-1.5 w-60 rounded-xl mv-toolbar-canvas py-1 z-50 overflow-hidden">
-                {(
-                  [
-                    ["Speed", "Tốc độ 30 FPS (Máy yếu / Mạng 4G)"],
-                    ["Balanced", "Cân bằng 60 FPS (Khuyên dùng)"],
-                    ["UltraSharp", "Siêu nét 4:4:4 (Lập trình / Đồ họa)"],
-                  ] as Array<[QualityPreset, string]>
-                ).map(([q, label]) => (
-                  <button
-                    key={q}
-                    type="button"
-                    onClick={() => {
-                      onChangeQuality(q);
-                      setOpenMenu(null);
-                    }}
-                    className={`w-full px-3 py-1.5 text-left hover:bg-white/10 transition-colors cursor-pointer ${
-                      quality === q
-                        ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
-                        : "text-slate-200"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
+              <div className="absolute top-full left-0 mt-1.5 w-64 rounded-xl mv-toolbar-canvas py-1 z-50 overflow-hidden">
+                {(["Speed", "Balanced", "UltraSharp"] as QualityPreset[]).map(
+                  (q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => {
+                        onChangeQuality(q);
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full px-3 py-1.5 text-left hover:bg-white/10 transition-colors cursor-pointer ${
+                        quality === q
+                          ? "text-mv-accent-fg font-semibold bg-mv-accent-soft"
+                          : "text-slate-200"
+                      }`}
+                    >
+                      {t.qualityOpts[q]}
+                    </button>
+                  )
+                )}
               </div>
             )}
           </div>
@@ -273,11 +321,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             type="button"
             onClick={onToggleScaleMode}
             className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
-            title={
-              scaleMode === "fit"
-                ? "Đang vừa cửa sổ (Nhấn xem tỷ lệ gốc 1:1)"
-                : "Đang tỷ lệ gốc 1:1 (Nhấn để co giãn vừa cửa sổ)"
-            }
+            title={scaleMode === "fit" ? t.scaleFitTooltip : t.scaleOrigTooltip}
           >
             <Expand className="w-3.5 h-3.5" />
           </button>
@@ -286,7 +330,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             type="button"
             onClick={onToggleFullscreen}
             className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
-            title={isFullscreen ? "Thoát toàn màn hình" : "Toàn màn hình"}
+            title={isFullscreen ? t.exitFullscreen : t.enterFullscreen}
           >
             {isFullscreen ? (
               <Minimize2 className="w-3.5 h-3.5" />
@@ -309,10 +353,10 @@ export const FloatingToolbar: React.FC<Props> = ({
             }`}
             title={
               !canControlInput
-                ? "Chủ máy hiện đang tắt quyền điều khiển chuột/phím"
+                ? t.inputDenied
                 : viewOnly
-                ? "Đang ở chế độ Chỉ xem (Nhấn bật điều khiển)"
-                : "Đang bật điều khiển Chuột & Phím"
+                ? t.inputViewOnly
+                : t.inputActive
             }
           >
             <MousePointerClick className="w-3.5 h-3.5" />
@@ -329,10 +373,10 @@ export const FloatingToolbar: React.FC<Props> = ({
             }`}
             title={
               !canAudio
-                ? "Chủ máy đã tắt quyền nghe âm thanh"
+                ? t.audioDenied
                 : audioMuted
-                ? "Bật âm thanh từ xa"
-                : "Tắt tiếng máy từ xa"
+                ? t.audioUnmute
+                : t.audioMute
             }
           >
             {!canAudio || audioMuted ? (
@@ -353,10 +397,10 @@ export const FloatingToolbar: React.FC<Props> = ({
             }`}
             title={
               !canClipboard
-                ? "Chủ máy đã tắt quyền đồng bộ Clipboard"
+                ? t.clipDenied
                 : clipboardEnabled
-                ? "Đang tự động đồng bộ Clipboard 2 chiều"
-                : "Đã tắt đồng bộ Clipboard"
+                ? t.clipOn
+                : t.clipOff
             }
           >
             <ClipboardCheck className="w-3.5 h-3.5" />
@@ -370,13 +414,13 @@ export const FloatingToolbar: React.FC<Props> = ({
                 setOpenMenu(openMenu === "actions" ? null : "actions")
               }
               className="px-2 py-1 rounded-md bg-white/8 hover:bg-white/14 border border-white/10 disabled:opacity-35 font-mono text-[11px] font-medium text-slate-100 cursor-pointer"
-              title="Gửi tổ hợp phím hệ thống (Ctrl+Alt+Del, Task Manager...)"
+              title={t.sysActionsTooltip}
             >
               Ctrl+Alt+Del
             </button>
 
             {openMenu === "actions" && actionsAvailable && (
-              <div className="absolute top-full right-0 mt-1.5 w-56 rounded-xl mv-toolbar-canvas py-1 z-50 overflow-hidden">
+              <div className="absolute top-full right-0 mt-1.5 w-60 rounded-xl mv-toolbar-canvas py-1 z-50 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => {
@@ -385,7 +429,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                   }}
                   className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
-                  Gửi Ctrl + Alt + Delete
+                  {t.actCad}
                 </button>
                 <button
                   type="button"
@@ -395,7 +439,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                   }}
                   className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
-                  Mở Task Manager (Ctrl+Shift+Esc)
+                  {t.actTaskMgr}
                 </button>
                 <button
                   type="button"
@@ -405,7 +449,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                   }}
                   className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
-                  Thu nhỏ ra Desktop (Win+D)
+                  {t.actDesktop}
                 </button>
                 <button
                   type="button"
@@ -415,7 +459,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                   }}
                   className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
-                  Mở Start Menu (Phím Windows)
+                  {t.actStart}
                 </button>
                 <button
                   type="button"
@@ -425,7 +469,7 @@ export const FloatingToolbar: React.FC<Props> = ({
                   }}
                   className="w-full px-3 py-1.5 text-left text-amber-300 hover:bg-white/10 border-t border-white/10 mt-1 pt-1.5 flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Lock className="w-3.5 h-3.5" /> Khóa màn hình máy từ xa
+                  <Lock className="w-3.5 h-3.5" /> {t.actLock}
                 </button>
               </div>
             )}
@@ -443,20 +487,20 @@ export const FloatingToolbar: React.FC<Props> = ({
                 ? "mv-btn-primary"
                 : "bg-white/8 hover:bg-white/14 border border-white/10 text-slate-100"
             }`}
-            title="Mở Trình quản lý & Truyền tệp 2 chiều"
+            title={t.filesTooltip}
           >
             <FolderSync className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Tệp tin</span>
+            <span className="hidden sm:inline">{t.filesBtn}</span>
           </button>
 
           <button
             type="button"
             onClick={onOpenChat}
             className="relative px-2.5 py-1 rounded-md bg-white/8 hover:bg-white/14 border border-white/10 text-slate-100 font-medium flex items-center gap-1.5 cursor-pointer"
-            title="Trò chuyện trực tiếp với đối tác"
+            title={t.chatTooltip}
           >
             <MessageSquare className="w-3.5 h-3.5 text-mv-accent-fg" />
-            <span className="hidden sm:inline">Chat</span>
+            <span className="hidden sm:inline">{t.chatBtn}</span>
             {unreadChatCount > 0 && (
               <span className="min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-[10px] font-bold text-white flex items-center justify-center">
                 {unreadChatCount}
@@ -468,7 +512,7 @@ export const FloatingToolbar: React.FC<Props> = ({
             type="button"
             onClick={() => setPinned(!pinned)}
             className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
-            title={pinned ? "Tự động thu gọn thanh công cụ" : "Ghim thanh công cụ"}
+            title={pinned ? t.unpinTooltip : t.pinTooltip}
           >
             {pinned ? (
               <Pin className="w-3.5 h-3.5" />
@@ -481,10 +525,10 @@ export const FloatingToolbar: React.FC<Props> = ({
             type="button"
             onClick={onDisconnect}
             className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-semibold flex items-center gap-1 transition-colors cursor-pointer"
-            title="Ngắt kết nối phiên điều khiển"
+            title={t.endTooltip}
           >
             <PhoneOff className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Kết thúc</span>
+            <span className="hidden md:inline">{t.endBtn}</span>
           </button>
         </div>
       )}

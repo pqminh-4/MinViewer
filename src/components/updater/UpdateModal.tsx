@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { APP_TEXT, normalizeAppLang } from "../../lib/i18n";
 import type {
   UpdateAvailableInfo,
   UpdateDownloadProgress,
@@ -46,6 +47,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   onSkipVersion,
 }) => {
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const lang = normalizeAppLang(language);
+  const t = APP_TEXT[lang].updater;
 
   useEffect(() => {
     if (!open) {
@@ -66,17 +69,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   const isPortable = update?.install_flavor === "Portable";
   const releaseNotes = update
-    ? (language === "en" ? update.notes_en : update.notes_vi).trim() ||
+    ? (lang === "en" ? update.notes_en : update.notes_vi).trim() ||
       update.notes_vi ||
       update.notes_en ||
-      "Cải thiện hiệu năng truyền hình ảnh P2P và nâng cao độ ổn định hệ thống."
+      t.defaultNotes
     : "";
 
   const pubDateFormatted = (() => {
     if (!update) return "";
     const d = new Date(update.pub_date);
     if (Number.isNaN(d.getTime())) return update.pub_date;
-    return d.toLocaleDateString("vi-VN", {
+    return d.toLocaleDateString(APP_TEXT[lang].locale, {
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
@@ -120,20 +123,18 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                      Cập nhật MinViewer v{update.version}
+                      {t.modalTitle(update.version)}
                     </h2>
                     <StudioBadge tone="emerald">
                       <ShieldCheck className="w-3 h-3" />
                       Ed25519 + BLAKE3
                     </StudioBadge>
                     {update.mandatory && (
-                      <StudioBadge tone="amber">Bắt buộc</StudioBadge>
+                      <StudioBadge tone="amber">{t.mandatory}</StudioBadge>
                     )}
                   </div>
                   <p className="text-[12px] text-mv-secondary mt-0.5">
-                    {isPortable
-                      ? "Tự động tráo tệp thực thi tại chỗ và khởi động lại ngay"
-                      : "Tự động nâng cấp hệ thống, giữ nguyên cấu hình & dịch vụ UAC"}
+                    {isPortable ? t.portableSub : t.installedSub}
                   </p>
                 </div>
               </div>
@@ -143,7 +144,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   type="button"
                   onClick={onClose}
                   className="p-1.5 rounded-lg text-mv-muted hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-                  title="Đóng"
+                  title={t.close}
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -155,7 +156,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <div className="grid grid-cols-3 gap-3 p-3.5 rounded-xl mv-surface-recessed text-[12px]">
                 <div>
                   <div className="text-[11px] font-medium text-mv-muted">
-                    Phiên bản
+                    {t.versionLabel}
                   </div>
                   <div className="font-mono font-semibold mt-1 flex items-center gap-1.5 text-mv-fg">
                     <span className="text-mv-secondary">
@@ -169,7 +170,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div>
                   <div className="text-[11px] font-medium text-mv-muted flex items-center gap-1">
                     <HardDrive className="w-3 h-3" />
-                    Dung lượng
+                    {t.sizeLabel}
                   </div>
                   <div className="font-mono font-semibold mt-1 text-mv-fg">
                     {formatFileSizeMb(update.size_bytes)}
@@ -179,7 +180,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div>
                   <div className="text-[11px] font-medium text-mv-muted flex items-center gap-1">
                     <Calendar className="w-3 h-3" />
-                    Phát hành
+                    {t.releaseDateLabel}
                   </div>
                   <div className="font-mono font-semibold mt-1 text-mv-fg">
                     {pubDateFormatted}
@@ -189,7 +190,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
               <div>
                 <div className="text-[12px] font-medium text-mv-secondary mb-1.5">
-                  Điểm mới trong phiên bản v{update.version}
+                  {t.whatsNew(update.version)}
                 </div>
                 <div className="max-h-44 overflow-y-auto rounded-xl mv-surface-recessed p-3.5 text-[12.5px] text-mv-fg leading-relaxed whitespace-pre-line">
                   {releaseNotes}
@@ -202,10 +203,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                     <div>
                       <div className="font-semibold">
-                        Đang có {activeSessionsCount} phiên điều khiển từ xa hoạt động
+                        {t.activeSessionsWarn(activeSessionsCount)}
                       </div>
                       <p className="text-[11.5px] opacity-90 mt-0.5">
-                        Cập nhật sẽ tạm đóng các kết nối P2P hiện tại và tự động mở lại MinViewer.
+                        {t.activeSessionsDesc}
                       </p>
                     </div>
                   </div>
@@ -213,7 +214,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     <CheckOption
                       checked={confirmDisconnect}
                       onChange={setConfirmDisconnect}
-                      label="Tôi đồng ý ngắt các phiên đang kết nối để cập nhật ngay"
+                      label={t.confirmDisconnectLabel}
                     />
                   </div>
                 </div>
@@ -226,10 +227,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       <RefreshCw className="w-3.5 h-3.5 text-mv-accent-fg animate-spin mv-spin-essential shrink-0" />
                       <span>
                         {isApplying
-                          ? "Đang áp dụng bản cập nhật và khởi động lại..."
+                          ? t.phaseApplying
                           : isVerifying
-                          ? "Đang xác thực mã băm BLAKE3 & chữ ký Ed25519..."
-                          : "Đang tải gói cập nhật bảo mật..."}
+                          ? t.phaseVerifying
+                          : t.phaseDownloading}
                       </span>
                     </span>
                     <span className="font-mono font-semibold text-mv-accent-fg tabular-nums">
@@ -274,9 +275,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               {downloading ? (
                 <div className="w-full flex items-center justify-between gap-2">
                   <span className="text-[11.5px] text-mv-muted">
-                    {isApplying
-                      ? "Vui lòng chờ vài giây trong khi MinViewer tự mở lại..."
-                      : "Bạn có thể ẩn hộp thoại này, tiến trình tải vẫn chạy ngầm."}
+                    {isApplying ? t.applyingWait : t.bgDownloadHint}
                   </span>
                   {!isApplying && !isVerifying && (
                     <button
@@ -284,7 +283,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       onClick={onCancelDownload}
                       className="px-3 py-1.5 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-[12px] font-medium text-mv-danger-fg transition-colors cursor-pointer shrink-0"
                     >
-                      Hủy tải
+                      {t.cancelDownload}
                     </button>
                   )}
                 </div>
@@ -296,7 +295,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       onClick={() => onSkipVersion(update.version)}
                       className="px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-mv-muted hover:text-mv-fg hover:bg-mv-hover transition-colors cursor-pointer"
                     >
-                      Bỏ qua bản v{update.version}
+                      {t.skipVersion(update.version)}
                     </button>
                   ) : (
                     <span />
@@ -308,7 +307,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       onClick={onClose}
                       className="px-3.5 py-2 rounded-lg mv-btn-secondary text-[12.5px] font-medium cursor-pointer"
                     >
-                      Để sau
+                      {t.later}
                     </button>
                     <button
                       type="button"
@@ -317,7 +316,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       className="px-4 py-2 rounded-lg mv-btn-primary disabled:opacity-45 disabled:cursor-not-allowed text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Xác nhận & Cập nhật</span>
+                      <span>{t.confirmUpdate}</span>
                     </button>
                   </div>
                 </>

@@ -47,11 +47,13 @@ import {
   StudioBadge,
   StudioCard,
 } from "../components/ui/Primitives";
+import { APP_TEXT, normalizeAppLang, type AppLang } from "../lib/i18n";
 import { formatPartnerIdDisplay, mvApi } from "../lib/tauriBridge";
 import type {
   AppSettings,
-  ChatTextMessage,
+  ChatIncomingPacket,
   HostPermissions,
+  IncomingHostSessionInfo,
   LanPeerAnnouncement,
   NodeStatusSnapshot,
   PerformanceMode,
@@ -118,7 +120,7 @@ export const HomeDashboard: React.FC = () => {
   );
   const [savingUnattended, setSavingUnattended] = useState(false);
 
-  // Host multi-session chat
+  // Host multi-session chat & typing indicator
   const [hostChatSessionId, setHostChatSessionId] = useState<string | null>(
     null
   );
@@ -128,6 +130,10 @@ export const HomeDashboard: React.FC = () => {
   const [hostUnreadBySession, setHostUnreadBySession] = useState<
     Record<string, number>
   >({});
+  const [hostPeerTypingBySession, setHostPeerTypingBySession] = useState<
+    Record<string, boolean>
+  >({});
+  const typingTimersRef = useRef<Record<string, number>>({});
 
   const [serviceBusy, setServiceBusy] = useState(false);
   const [diagRefreshing, setDiagRefreshing] = useState(false);
@@ -141,6 +147,10 @@ export const HomeDashboard: React.FC = () => {
   const [updateFeedbackMsg, setUpdateFeedbackMsg] = useState<string | null>(
     null
   );
+
+  const lang: AppLang = normalizeAppLang(snapshot?.settings.language);
+  const navT = APP_TEXT[lang].nav;
+  const h = APP_TEXT[lang].home;
 
   const perfMode: PerformanceMode =
     snapshot?.settings.performance_mode ?? "balanced";
@@ -180,6 +190,21 @@ export const HomeDashboard: React.FC = () => {
       mvApi.subscribeEvent("node:dht-status", () => void reloadSnapshot()),
       mvApi.subscribeEvent("service:state-changed", () => void reloadSnapshot()),
       mvApi.subscribeEvent("host:session-started", () => void reloadSnapshot()),
+      mvApi.subscribeEvent<IncomingHostSessionInfo>(
+        "host:session-updated",
+        (updated) => {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  active_host_sessions: prev.active_host_sessions.map((s) =>
+                    s.session_id === updated.session_id ? updated : s
+                  ),
+                }
+              : prev
+          );
+        }
+      ),
       mvApi.subscribeEvent<AppSettings>("settings:updated", (updated) => {
         setSnapshot((prev) => (prev ? { ...prev, settings: updated } : prev));
         void reloadSnapshot();
@@ -208,13 +233,45 @@ export const HomeDashboard: React.FC = () => {
           delete next[endedId];
           return next;
         });
+        setHostPeerTypingBySession((prev) => {
+          const next = { ...prev };
+          delete next[endedId];
+          return next;
+        });
         void reloadSnapshot();
       }),
-      mvApi.subscribeEvent<{ sessionId: string; packet: ChatTextMessage }>(
-        "chat:incoming",
-        (ev) => {
+      mvApi.subscribeEvent<{
+        sessionId: string;
+        fromHost?: boolean;
+        packet: ChatIncomingPacket;
+      }>("chat:incoming", (ev) => {
+        const typingPkt = ev.packet?.TypingState;
+        if (typingPkt && ev.fromHost === false) {
+          const sid = ev.sessionId;
+          if (typingTimersRef.current[sid]) {
+            window.clearTimeout(typingTimersRef.current[sid]);
+          }
+          setHostPeerTypingBySession((prev) => ({
+            ...prev,
+            [sid]: typingPkt.is_typing,
+          }));
+          if (typingPkt.is_typing) {
+            typingTimersRef.current[sid] = window.setTimeout(() => {
+              setHostPeerTypingBySession((prev) => ({
+                ...prev,
+                [sid]: false,
+              }));
+            }, 4000);
+          }
+          return;
+        }
+
           const m = ev.packet?.TextMessage;
           if (!m || m.from_host) return;
+          setHostPeerTypingBySession((prev) => ({
+            ...prev,
+            [ev.sessionId]: false,
+          }));
           setHostMessages((prev) => ({
             ...prev,
             [ev.sessionId]: [
@@ -243,6 +300,9 @@ export const HomeDashboard: React.FC = () => {
     ];
 
     return () => {
+      Object.values(typingTimersRef.current).forEach((id) =>
+        window.clearTimeout(id)
+      );
       unsubs.forEach((u) => u());
     };
   }, [reloadSnapshot]);
@@ -286,15 +346,22 @@ export const HomeDashboard: React.FC = () => {
     };
   }, [perfMode, reloadSnapshot]);
 
-  // Synchronize root DOM theme, backdrop, and performance attributes atomically
+  // Synchronize root DOM theme, language, backdrop, and performance attributes atomically
   useEffect(() => {
+    document.documentElement.lang = lang;
     const effectiveBackdrop =
       perfMode === "low_spec" ||
       snapshot?.settings.backdrop_material === "solid"
         ? "solid"
         : activeBackdrop;
     applyThemeDom(isLight, effectiveBackdrop, perfMode);
-  }, [isLight, activeBackdrop, snapshot?.settings.backdrop_material, perfMode]);
+  }, [
+    lang,
+    isLight,
+    activeBackdrop,
+    snapshot?.settings.backdrop_material,
+    perfMode,
+  ]);
 
   const copyText = async (text: string, tag: "id" | "pw" | "both") => {
     await navigator.clipboard.writeText(text);
@@ -320,6 +387,34 @@ export const HomeDashboard: React.FC = () => {
       settings: { ...snapshot.settings, permissions: updated },
     });
     await mvApi.updateHostPermissions(updated);
+  };
+
+  const handleUpdateSessionPermissions = async (
+    sessionId: string,
+    perms: HostPermissions
+  ) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            active_host_sessions: prev.active_host_sessions.map((s) =>
+              s.session_id === sessionId ? { ...s, permissions: perms } : s
+            ),
+          }
+        : prev
+    );
+    try {
+      await mvApi.updateHostSessionPermissions(sessionId, perms);
+    } catch {
+      void reloadSnapshot();
+    }
+  };
+
+  const handleClearAuditLogs = async () => {
+    await mvApi.clearAuditLogs();
+    setSnapshot((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, audit_logs: [] } } : prev
+    );
   };
 
   const handleSaveSettings = async (patch: Partial<AppSettings>) => {
@@ -353,9 +448,7 @@ export const HomeDashboard: React.FC = () => {
     setUnattendedStatusMsg(null);
     const trimmed = unattendedPwInput.trim();
     if (trimmed.length < 6) {
-      setUnattendedStatusMsg(
-        "Mật khẩu truy cập cố định cần tối thiểu 6 ký tự."
-      );
+      setUnattendedStatusMsg(h.errUnattendedShort);
       return;
     }
     setSavingUnattended(true);
@@ -363,9 +456,7 @@ export const HomeDashboard: React.FC = () => {
       const updatedCfg = await mvApi.setUnattendedPassword(trimmed);
       setSnapshot((prev) => (prev ? { ...prev, settings: updatedCfg } : prev));
       setUnattendedPwInput("");
-      setUnattendedStatusMsg(
-        "Đã mã hóa khóa bằng Windows DPAPI và xuất bản khe cố định thành công."
-      );
+      setUnattendedStatusMsg(h.unattendedSaved);
     } catch (err) {
       setUnattendedStatusMsg(String(err));
     } finally {
@@ -380,7 +471,7 @@ export const HomeDashboard: React.FC = () => {
       const updatedCfg = await mvApi.setUnattendedPassword(null);
       setSnapshot((prev) => (prev ? { ...prev, settings: updatedCfg } : prev));
       setUnattendedPwInput("");
-      setUnattendedStatusMsg("Đã xóa mật khẩu truy cập cố định.");
+      setUnattendedStatusMsg(h.unattendedCleared);
     } catch (err) {
       setUnattendedStatusMsg(String(err));
     } finally {
@@ -400,25 +491,19 @@ export const HomeDashboard: React.FC = () => {
     setConnectError(null);
 
     if (rawTargetDigits.length !== 9) {
-      setConnectError("Vui lòng nhập đủ 9 chữ số ID của máy đối tác.");
+      setConnectError(h.errNeed9Digits);
       return;
     }
     if (!isTargetIdChecksumValid) {
-      setConnectError(
-        "Mã ID 9 số không hợp lệ (sai số kiểm tra chống gõ nhầm). Vui lòng kiểm tra lại từng chữ số."
-      );
+      setConnectError(h.errInvalidChecksum);
       return;
     }
     if (rawTargetDigits === snapshot?.partner_id) {
-      setConnectError(
-        "Đây là ID của chính máy tính hiện tại. Hãy nhập ID của máy đối tác cần điều khiển."
-      );
+      setConnectError(h.errSelfId);
       return;
     }
     if (targetPassword.trim().length < 4) {
-      setConnectError(
-        "Vui lòng nhập mật khẩu phiên của đối tác (tối thiểu 4 ký tự)."
-      );
+      setConnectError(h.errShortPassword);
       return;
     }
 
@@ -478,9 +563,7 @@ export const HomeDashboard: React.FC = () => {
         setUpdateBannerDismissed(false);
         setUpdateModalOpen(true);
       } else {
-        setUpdateFeedbackMsg(
-          `Bạn đang sử dụng phiên bản mới nhất (v${res.current_version}).`
-        );
+        setUpdateFeedbackMsg(h.upToDateMsg(res.current_version));
       }
     } catch (err) {
       const msg = String(err);
@@ -545,7 +628,7 @@ export const HomeDashboard: React.FC = () => {
 
   const networkSummary = (() => {
     if (!isNodeReady) {
-      return { dot: "amber" as const, label: "Đang khởi tạo P2P..." };
+      return { dot: "amber" as const, label: h.netInitializing };
     }
     const diag = snapshot?.diagnostics;
     const rttSuffix =
@@ -553,18 +636,21 @@ export const HomeDashboard: React.FC = () => {
     if (!diag) {
       return {
         dot: "emerald" as const,
-        label: snapshot?.dht_published ? "P2P Trực tuyến" : "LAN Sẵn sàng",
+        label: snapshot?.dht_published ? h.netOnline : h.netLan,
       };
     }
     switch (diag.topology) {
       case "OpenDirect":
-        return { dot: "emerald" as const, label: `NAT Mở${rttSuffix}` };
+        return { dot: "emerald" as const, label: `${h.netOpenNat}${rttSuffix}` };
       case "ConeNatFriendly":
-        return { dot: "emerald" as const, label: `P2P Sẵn sàng${rttSuffix}` };
+        return { dot: "emerald" as const, label: `${h.netConeNat}${rttSuffix}` };
       case "SymmetricStrict":
-        return { dot: "amber" as const, label: `Symmetric NAT${rttSuffix}` };
+        return {
+          dot: "amber" as const,
+          label: `${h.netSymmetricNat}${rttSuffix}`,
+        };
       default:
-        return { dot: "accent" as const, label: "Mạng nội bộ LAN" };
+        return { dot: "accent" as const, label: h.netLanOnly };
     }
   })();
 
@@ -578,6 +664,10 @@ export const HomeDashboard: React.FC = () => {
       <div className="w-screen h-screen flex flex-col overflow-hidden mv-window-shell text-mv-fg border border-mv-subtle">
         <Titlebar
           appVersion={snapshot?.app_version}
+          language={lang}
+          onChangeLanguage={(nextLang) =>
+            void handleSaveSettings({ language: nextLang })
+          }
           theme={theme}
           onToggleTheme={() =>
             void handleSaveSettings({
@@ -606,7 +696,7 @@ export const HomeDashboard: React.FC = () => {
               {/* Quiet Local Workstation Summary */}
               <div className="px-2.5 py-2 rounded-lg">
                 <div className="text-[13px] font-semibold text-mv-fg truncate">
-                  {snapshot?.settings.device_name ?? "Đang khởi tạo..."}
+                  {snapshot?.settings.device_name ?? navT.initializing}
                 </div>
                 <div className="flex items-center gap-1.5 mt-1 text-[11.5px] text-mv-secondary">
                   <StatusDot
@@ -617,9 +707,9 @@ export const HomeDashboard: React.FC = () => {
                   <span className="truncate">
                     {isNodeReady
                       ? snapshot?.dht_published
-                        ? "DHT & LAN Trực tuyến"
-                        : "Mạng LAN sẵn sàng"
-                      : "Đang kết nối mạng..."}
+                        ? navT.dhtOnline
+                        : navT.lanReady
+                      : navT.connectingNet}
                   </span>
                 </div>
               </div>
@@ -629,11 +719,23 @@ export const HomeDashboard: React.FC = () => {
               <nav className="space-y-1">
                 {(
                   [
-                    ["remote", MonitorSmartphone, "Điều khiển", 0, "text-sky-500"],
-                    ["contacts", BookUser, "Thiết bị đã lưu", savedPeersCount, "text-indigo-400"],
-                    ["transfer", FolderSync, "Truyền tệp", 0, "text-emerald-500"],
-                    ["audit", History, "Nhật ký", 0, "text-amber-500"],
-                    ["settings", Settings, "Cài đặt", 0, "text-slate-400"],
+                    ["remote", MonitorSmartphone, navT.remote, 0, "text-sky-500"],
+                    [
+                      "contacts",
+                      BookUser,
+                      navT.contacts,
+                      savedPeersCount,
+                      "text-indigo-400",
+                    ],
+                    [
+                      "transfer",
+                      FolderSync,
+                      navT.transfer,
+                      0,
+                      "text-emerald-500",
+                    ],
+                    ["audit", History, navT.audit, 0, "text-amber-500"],
+                    ["settings", Settings, navT.settings, 0, "text-slate-400"],
                   ] as Array<[NavTab, React.ElementType, string, number, string]>
                 ).map(([key, Icon, label, count, iconTint]) => {
                   const active = activeTab === key;
@@ -673,7 +775,7 @@ export const HomeDashboard: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11.5px] font-medium text-mv-secondary flex items-center gap-1.5">
                     <Shield className="w-3.5 h-3.5 text-mv-muted shrink-0" />
-                    <span>Dịch vụ UAC</span>
+                    <span>{navT.uacService}</span>
                   </span>
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-medium">
                     <StatusDot
@@ -694,12 +796,12 @@ export const HomeDashboard: React.FC = () => {
                       }
                     >
                       {snapshot?.service_state === "Running"
-                        ? "Hoạt động"
+                        ? navT.uacRunning
                         : snapshot?.service_state === "Stopped"
-                        ? "Đang dừng"
+                        ? navT.uacStopped
                         : snapshot?.is_elevated_admin
-                        ? "Admin"
-                        : "Chưa bật"}
+                        ? navT.uacAdmin
+                        : navT.uacInactive}
                     </span>
                   </span>
                 </div>
@@ -712,10 +814,10 @@ export const HomeDashboard: React.FC = () => {
                     className="w-full py-1.5 rounded-md mv-btn-secondary text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
                   >
                     {serviceBusy
-                      ? "Đang xử lý..."
+                      ? navT.uacBusy
                       : snapshot?.service_state === "Stopped"
-                      ? "Khởi động UAC Service"
-                      : "Bật Dịch vụ UAC"}
+                      ? navT.uacStartBtn
+                      : navT.uacEnableBtn}
                   </button>
                 )}
               </div>
@@ -724,11 +826,11 @@ export const HomeDashboard: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void mvApi.quitApplication()}
-                  title="Đóng hoàn toàn ứng dụng và dừng dịch vụ nền MinViewerService"
+                  title={navT.quitFullTooltip}
                   className="w-full px-2.5 py-1.5 rounded-lg mv-btn-ghost hover:bg-mv-danger-soft hover:text-mv-danger-fg text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  <span>Thoát hoàn toàn</span>
+                  <span>{navT.quitFull}</span>
                 </button>
               )}
             </div>
@@ -740,6 +842,7 @@ export const HomeDashboard: React.FC = () => {
               {visibleAvailableUpdate && !updateBannerDismissed && (
                 <UpdateBanner
                   update={visibleAvailableUpdate}
+                  language={lang}
                   downloading={updater?.downloading ?? false}
                   progressPercent={updater?.progress?.percent}
                   onOpenModal={() => {
@@ -756,7 +859,7 @@ export const HomeDashboard: React.FC = () => {
                     <Zap className="w-4 h-4 shrink-0" />
                     <span className="truncate">
                       {snapshot?.hardware_profile?.low_spec_reason ??
-                        "Phát hiện cấu hình phù hợp với Chế độ máy yếu để chạy mượt hơn."}
+                        h.lowSpecHintFallback}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -767,13 +870,13 @@ export const HomeDashboard: React.FC = () => {
                       }
                       className="px-3 py-1 rounded-md mv-btn-primary text-[12px] font-medium cursor-pointer"
                     >
-                      Bật Chế độ máy yếu
+                      {h.enableLowSpecBtn}
                     </button>
                     <button
                       type="button"
                       onClick={() => setLowSpecHintDismissed(true)}
                       className="p-1 rounded-md text-mv-amber-fg hover:bg-mv-hover cursor-pointer"
-                      title="Ẩn gợi ý"
+                      title={h.dismissHint}
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -787,10 +890,10 @@ export const HomeDashboard: React.FC = () => {
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-mv-fg">
-                        Điều khiển từ xa
+                        {h.heading}
                       </h1>
                       <p className="text-[12.5px] text-mv-secondary mt-0.5">
-                        Kết nối trực tiếp P2P mã hóa đầu-cuối, không qua máy chủ trung gian
+                        {h.sub}
                       </p>
                     </div>
 
@@ -820,7 +923,7 @@ export const HomeDashboard: React.FC = () => {
                         type="button"
                         disabled={diagRefreshing}
                         onClick={() => void handleRefreshDiagnostics()}
-                        title="Kiểm tra lại trạng thái mạng & độ trễ STUN"
+                        title={h.refreshDiagTooltip}
                         className="p-2 rounded-lg mv-btn-secondary text-mv-secondary hover:text-mv-fg cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw
@@ -848,12 +951,12 @@ export const HomeDashboard: React.FC = () => {
                               <Monitor className="w-4 h-4 text-mv-accent-fg" />
                             </div>
                             <h2 className="text-[14.5px] font-semibold text-mv-fg truncate">
-                              Cho phép điều khiển máy này
+                              {h.allowControlTitle}
                             </h2>
                           </div>
                           <StudioBadge tone="emerald">
                             <StatusDot color="emerald" size="xs" />
-                            Sẵn sàng
+                            {h.readyBadge}
                           </StudioBadge>
                         </div>
 
@@ -861,10 +964,10 @@ export const HomeDashboard: React.FC = () => {
                         <div className="rounded-xl mv-surface-recessed p-4 space-y-3.5 mb-3.5">
                           <div>
                             <div className="flex items-center justify-between text-[11.5px] text-mv-secondary mb-1.5">
-                              <span>ID của bạn</span>
+                              <span>{h.yourIdLabel}</span>
                               {copiedField === "id" && (
                                 <span className="text-mv-emerald-fg font-medium flex items-center gap-1">
-                                  <Check className="w-3 h-3" /> Đã sao chép
+                                  <Check className="w-3 h-3" /> {h.copied}
                                 </span>
                               )}
                             </div>
@@ -882,7 +985,7 @@ export const HomeDashboard: React.FC = () => {
                                   )
                                 }
                                 className="p-2 rounded-lg mv-btn-ghost cursor-pointer"
-                                title="Sao chép ID của bạn"
+                                title={h.copyIdTooltip}
                               >
                                 {copiedField === "id" ? (
                                   <Check className="w-4 h-4 text-mv-emerald-fg" />
@@ -895,10 +998,10 @@ export const HomeDashboard: React.FC = () => {
 
                           <div className="pt-3.5 border-t border-mv-subtle">
                             <div className="flex items-center justify-between text-[11.5px] text-mv-secondary mb-1.5">
-                              <span>Mật khẩu phiên tạm thời</span>
+                              <span>{h.tempPasswordLabel}</span>
                               {copiedField === "pw" && (
                                 <span className="text-mv-emerald-fg font-medium flex items-center gap-1">
-                                  <Check className="w-3 h-3" /> Đã sao chép
+                                  <Check className="w-3 h-3" /> {h.copied}
                                 </span>
                               )}
                             </div>
@@ -915,8 +1018,8 @@ export const HomeDashboard: React.FC = () => {
                                   className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
                                   title={
                                     showPassword
-                                      ? "Ẩn mật khẩu"
-                                      : "Hiện mật khẩu"
+                                      ? h.hidePassword
+                                      : h.showPassword
                                   }
                                 >
                                   {showPassword ? (
@@ -929,7 +1032,7 @@ export const HomeDashboard: React.FC = () => {
                                   type="button"
                                   onClick={() => void handleRegeneratePassword()}
                                   className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
-                                  title="Tạo mật khẩu mới (thu hồi mật khẩu cũ ngay)"
+                                  title={h.regenPasswordTooltip}
                                 >
                                   <RefreshCw className="w-3.5 h-3.5" />
                                 </button>
@@ -940,7 +1043,7 @@ export const HomeDashboard: React.FC = () => {
                                     void copyText(snapshot.session_password, "pw")
                                   }
                                   className="p-1.5 rounded-lg mv-btn-ghost cursor-pointer"
-                                  title="Sao chép mật khẩu"
+                                  title={h.copyPasswordTooltip}
                                 >
                                   {copiedField === "pw" ? (
                                     <Check className="w-3.5 h-3.5 text-mv-emerald-fg" />
@@ -957,7 +1060,7 @@ export const HomeDashboard: React.FC = () => {
                           type="button"
                           onClick={() => {
                             if (!snapshot) return;
-                            const invite = `MinViewer P2P\nID: ${snapshot.formatted_partner_id}\nMật khẩu: ${snapshot.session_password}`;
+                            const invite = `MinViewer P2P\nID: ${snapshot.formatted_partner_id}\n${h.invitePasswordWord}: ${snapshot.session_password}`;
                             void copyText(invite, "both");
                           }}
                           className={`w-full py-2 px-3 rounded-lg border text-[12.5px] font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer ${
@@ -969,33 +1072,41 @@ export const HomeDashboard: React.FC = () => {
                           {copiedField === "both" ? (
                             <>
                               <Check className="w-3.5 h-3.5" />
-                              <span>Đã sao chép ID & Mật khẩu</span>
+                              <span>{h.copiedBoth}</span>
                             </>
                           ) : (
                             <>
                               <Share2 className="w-3.5 h-3.5 text-mv-secondary" />
-                              <span>Sao chép nhanh ID & Mật khẩu</span>
+                              <span>{h.copyBoth}</span>
                             </>
                           )}
                         </button>
                       </div>
 
-                      {/* Clean Permission Grid */}
+                      {/* Clean Default Permission Grid (for new incoming sessions) */}
                       <div className="mt-4 pt-4 border-t border-mv-subtle">
                         <div className="text-[11.5px] font-medium text-mv-secondary mb-2.5">
-                          Quyền cấp cho đối tác
+                          {h.defaultPermsTitle}
                         </div>
                         <div className="grid grid-cols-2 gap-2 text-[12px]">
                           {(
                             [
-                              ["allow_input", MousePointerClick, "Chuột & Phím"],
-                              ["allow_file_transfer", FolderSync, "Truyền tệp"],
-                              ["allow_clipboard", ClipboardCheck, "Clipboard"],
-                              ["allow_audio", Volume2, "Âm thanh"],
+                              ["allow_input", MousePointerClick, h.perms.allow_input],
+                              [
+                                "allow_file_transfer",
+                                FolderSync,
+                                h.perms.allow_file_transfer,
+                              ],
+                              [
+                                "allow_clipboard",
+                                ClipboardCheck,
+                                h.perms.allow_clipboard,
+                              ],
+                              ["allow_audio", Volume2, h.perms.allow_audio],
                               [
                                 "allow_system_actions",
                                 Command,
-                                "Lệnh hệ thống (Ctrl+Alt+Del, UAC)",
+                                h.perms.allow_system_actions,
                               ],
                             ] as Array<
                               [keyof HostPermissions, React.ElementType, string]
@@ -1057,7 +1168,7 @@ export const HomeDashboard: React.FC = () => {
                             <MonitorSmartphone className="w-4 h-4 text-mv-fg" />
                           </div>
                           <h2 className="text-[14.5px] font-semibold text-mv-fg">
-                            Kết nối tới máy khác
+                            {h.connectTitle}
                           </h2>
                         </div>
 
@@ -1066,7 +1177,7 @@ export const HomeDashboard: React.FC = () => {
                             htmlFor="partner-id-input"
                             className="block text-[12px] font-medium text-mv-secondary mb-1.5"
                           >
-                            ID đối tác
+                            {h.partnerIdLabel}
                           </label>
                           <div className="relative">
                             <input
@@ -1088,8 +1199,8 @@ export const HomeDashboard: React.FC = () => {
                                 className="absolute right-3 top-1/2 -translate-y-1/2"
                                 title={
                                   isTargetIdChecksumValid
-                                    ? "Định dạng ID hợp lệ"
-                                    : "Sai số kiểm tra chống gõ nhầm"
+                                    ? h.validIdTooltip
+                                    : h.invalidIdTooltip
                                 }
                               >
                                 {isTargetIdChecksumValid ? (
@@ -1107,7 +1218,7 @@ export const HomeDashboard: React.FC = () => {
                             htmlFor="partner-pw-input"
                             className="block text-[12px] font-medium text-mv-secondary mb-1.5"
                           >
-                            Mật khẩu đối tác
+                            {h.partnerPwLabel}
                           </label>
                           <div className="relative">
                             <KeyRound className="w-4 h-4 text-mv-muted absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1119,7 +1230,7 @@ export const HomeDashboard: React.FC = () => {
                                 setConnectError(null);
                                 setTargetPassword(e.target.value);
                               }}
-                              placeholder="Mật khẩu phiên hoặc cố định"
+                              placeholder={h.partnerPwPlaceholder}
                               className="w-full pl-9 pr-9 py-2.5 rounded-lg mv-input text-[13px] font-mono text-mv-fg placeholder:text-mv-muted/60"
                             />
                             <button
@@ -1130,8 +1241,8 @@ export const HomeDashboard: React.FC = () => {
                               className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-mv-muted hover:text-mv-fg cursor-pointer"
                               title={
                                 showTargetPassword
-                                  ? "Ẩn mật khẩu"
-                                  : "Hiện mật khẩu"
+                                  ? h.hidePassword
+                                  : h.showPassword
                               }
                             >
                               {showTargetPassword ? (
@@ -1145,16 +1256,19 @@ export const HomeDashboard: React.FC = () => {
 
                         <div>
                           <div className="text-[12px] font-medium text-mv-secondary mb-1.5">
-                            Chế độ làm việc
+                            {h.workModeLabel}
                           </div>
                           <SegmentedControl
                             fullWidth
                             value={connectMode}
                             onChange={setConnectMode}
                             options={[
-                              { value: "RemoteControl", label: "Điều khiển" },
-                              { value: "ViewOnly", label: "Chỉ xem" },
-                              { value: "FileTransferOnly", label: "Truyền tệp" },
+                              { value: "RemoteControl", label: h.modeControl },
+                              { value: "ViewOnly", label: h.modeViewOnly },
+                              {
+                                value: "FileTransferOnly",
+                                label: h.modeFileTransfer,
+                              },
                             ]}
                           />
                         </div>
@@ -1173,11 +1287,11 @@ export const HomeDashboard: React.FC = () => {
                           {connecting ? (
                             <>
                               <RefreshCw className="w-4 h-4 animate-spin mv-spin-essential" />
-                              <span>Đang kết nối & xác thực SPAKE2...</span>
+                              <span>{h.connectingBtn}</span>
                             </>
                           ) : (
                             <>
-                              <span>Bắt đầu kết nối</span>
+                              <span>{h.connectBtn}</span>
                               <ArrowRight className="w-4 h-4" />
                             </>
                           )}
@@ -1187,11 +1301,11 @@ export const HomeDashboard: React.FC = () => {
                       <div className="mt-5 pt-3.5 border-t border-mv-subtle flex items-center justify-between text-[11.5px] text-mv-muted">
                         <span className="flex items-center gap-1.5">
                           <Lock className="w-3.5 h-3.5 text-mv-emerald-fg" />
-                          <span>Bảo mật SPAKE2 + QUIC TLS 1.3</span>
+                          <span>{h.securityFooter}</span>
                         </span>
                         {perfMode === "low_spec" && (
                           <span className="font-mono text-[11px] text-mv-emerald-fg">
-                            30 FPS nhẹ
+                            {h.lowSpec30Fps}
                           </span>
                         )}
                       </div>
@@ -1204,18 +1318,18 @@ export const HomeDashboard: React.FC = () => {
                       <div className="flex items-center gap-2">
                         <Radio className="w-4 h-4 text-mv-emerald-fg" />
                         <h3 className="text-[13px] font-semibold text-mv-fg">
-                          Thiết bị trong cùng mạng LAN
+                          {h.lanHeading}
                         </h3>
                         <StudioBadge mono>{lanPeers.length}</StudioBadge>
                       </div>
                       <span className="text-[11.5px] text-mv-muted">
-                        Tự động phát hiện qua mạng nội bộ
+                        {h.lanSub}
                       </span>
                     </div>
 
                     {lanPeers.length === 0 ? (
                       <div className="px-4 py-3 rounded-xl mv-surface-recessed text-[12.5px] text-mv-secondary">
-                        Chưa phát hiện máy tính nào khác đang mở MinViewer trong cùng mạng Wi-Fi / Ethernet.
+                        {h.lanEmpty}
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
@@ -1254,6 +1368,7 @@ export const HomeDashboard: React.FC = () => {
               {activeTab === "contacts" && (
                 <ContactsTab
                   snapshot={snapshot}
+                  language={lang}
                   onUpdateSavedPeers={(updated) =>
                     setSnapshot((prev) =>
                       prev
@@ -1270,6 +1385,7 @@ export const HomeDashboard: React.FC = () => {
 
               {activeTab === "transfer" && (
                 <QuickTransferTab
+                  language={lang}
                   targetIdInput={targetIdInput}
                   onChangeTargetId={(val) => {
                     setConnectError(null);
@@ -1290,11 +1406,18 @@ export const HomeDashboard: React.FC = () => {
                 />
               )}
 
-              {activeTab === "audit" && <AuditLogTab snapshot={snapshot} />}
+              {activeTab === "audit" && (
+                <AuditLogTab
+                  snapshot={snapshot}
+                  language={lang}
+                  onClearLogs={handleClearAuditLogs}
+                />
+              )}
 
               {activeTab === "settings" && snapshot && (
                 <SystemSettingsTab
                   snapshot={snapshot}
+                  language={lang}
                   activeBackdrop={activeBackdrop}
                   updater={updater}
                   updateFeedbackMsg={updateFeedbackMsg}
@@ -1335,8 +1458,12 @@ export const HomeDashboard: React.FC = () => {
         <HostActiveBanner
           sessions={snapshot?.active_host_sessions ?? []}
           unreadBySession={hostUnreadBySession}
+          language={lang}
           onTogglePauseScreen={(sid, next) =>
             void mvApi.hostPauseScreen(sid, next).then(() => reloadSnapshot())
+          }
+          onUpdateSessionPermissions={(sid, perms) =>
+            void handleUpdateSessionPermissions(sid, perms)
           }
           onOpenChat={(sid) => {
             setHostChatSessionId(sid);
@@ -1352,11 +1479,22 @@ export const HomeDashboard: React.FC = () => {
           peerName={
             snapshot?.active_host_sessions.find(
               (s) => s.session_id === hostChatSessionId
-            )?.viewer_name ?? "Người điều khiển"
+            )?.viewer_name ?? h.defaultViewerName
           }
+          language={lang}
           messages={
             hostChatSessionId ? hostMessages[hostChatSessionId] ?? [] : []
           }
+          peerTyping={
+            hostChatSessionId
+              ? Boolean(hostPeerTypingBySession[hostChatSessionId])
+              : false
+          }
+          onTypingChange={(typing) => {
+            if (hostChatSessionId) {
+              mvApi.sendChatTyping(hostChatSessionId, typing, true);
+            }
+          }}
           onSend={(t) => void handleHostSendChat(t)}
           onClose={() => setHostChatSessionId(null)}
         />
@@ -1364,7 +1502,7 @@ export const HomeDashboard: React.FC = () => {
         <UpdateModal
           open={updateModalOpen}
           update={updater?.available ?? null}
-          language={snapshot?.settings.language}
+          language={lang}
           activeSessionsCount={totalActiveP2pSessions}
           downloading={updater?.downloading ?? false}
           progress={updater?.progress ?? null}

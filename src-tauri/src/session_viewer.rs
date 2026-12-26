@@ -12,7 +12,7 @@ use mv_transfer::{
     compute_file_blake3, compute_file_prefix_blake3, sanitize_single_filename, ClipboardBridge,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
@@ -137,6 +137,10 @@ impl ActiveViewerSessionHandle {
             .send(ControlMessage::SetQuality { preset, target_fps });
     }
 
+    pub fn set_codec(&self, codec: VideoCodec) {
+        let _ = self.control_tx.send(ControlMessage::SetCodec { codec });
+    }
+
     pub fn request_keyframe(&self) {
         let _ = self.control_tx.send(ControlMessage::RequestKeyframe);
     }
@@ -164,6 +168,10 @@ impl ActiveViewerSessionHandle {
         };
         let _ = self.chat_tx.send(pkt.clone());
         pkt
+    }
+
+    pub fn send_typing(&self, is_typing: bool) {
+        let _ = self.chat_tx.send(ChatPacket::TypingState { is_typing });
     }
 
     pub fn cancel_transfer(&self, transfer_id: &str) {
@@ -499,6 +507,7 @@ impl ActiveViewerSessionHandle {
             .map_err(|e| format!("Không thể tạo tệp lưu cục bộ: {e}"))?;
 
         let mut offset = 0u64;
+        let mut full_hasher = blake3::Hasher::new();
         let started = Instant::now();
 
         while offset < total_size {
@@ -545,8 +554,24 @@ impl ActiveViewerSessionHandle {
                     if *blake3::hash(&data).as_bytes() != chunk_blake3 {
                         drop(out_file);
                         let _ = fs::remove_file(&part_path).await;
-                        return Err("Mã kiểm tra BLAKE3 khối tải xuống không khớp!".into());
+                        let err = "Mã kiểm tra BLAKE3 khối tải xuống không khớp!".to_string();
+                        let _ = app.emit(
+                            "transfer:progress",
+                            FileTransferProgressEvent {
+                                session_id,
+                                transfer_id,
+                                file_name: safe_name,
+                                direction: "download".into(),
+                                transferred_bytes: offset,
+                                total_bytes: total_size,
+                                speed_mbps: 0.0,
+                                status: "error".into(),
+                                error: Some(err.clone()),
+                            },
+                        );
+                        return Err(err);
                     }
+                    full_hasher.update(&data);
                     out_file
                         .write_all(&data)
                         .await
@@ -577,6 +602,20 @@ impl ActiveViewerSessionHandle {
                 FileRpcResponse::Error { error, .. } => {
                     drop(out_file);
                     let _ = fs::remove_file(&part_path).await;
+                    let _ = app.emit(
+                        "transfer:progress",
+                        FileTransferProgressEvent {
+                            session_id,
+                            transfer_id,
+                            file_name: safe_name,
+                            direction: "download".into(),
+                            transferred_bytes: offset,
+                            total_bytes: total_size,
+                            speed_mbps: 0.0,
+                            status: "error".into(),
+                            error: Some(error.clone()),
+                        },
+                    );
                     return Err(error);
                 }
                 _ => {
@@ -587,8 +626,74 @@ impl ActiveViewerSessionHandle {
             }
         }
 
-        let _ = out_file.flush().await;
+        out_file
+            .flush()
+            .await
+            .map_err(|e| format!("Lỗi xả bộ đệm tệp tải về: {e}"))?;
         drop(out_file);
+
+        // Xác minh toàn vẹn BLAKE3 toàn tệp với máy đối tác trước khi đổi tên .mvpart -> tệp đích
+        match stream
+            .call(&FileRpcRequest::FinalizeDownload {
+                transfer_id: transfer_id.clone(),
+            })
+            .await?
+        {
+            FileRpcResponse::DownloadVerified {
+                total_size: verified_total,
+                file_blake3,
+                ..
+            } => {
+                let actual_hash = *full_hasher.finalize().as_bytes();
+                if offset != verified_total || actual_hash != file_blake3 {
+                    let _ = fs::remove_file(&part_path).await;
+                    let _ = stream.send.finish();
+                    let err =
+                        "Mã băm toàn vẹn BLAKE3 toàn tệp không khớp — đã hủy tệp tải xuống."
+                            .to_string();
+                    let _ = app.emit(
+                        "transfer:progress",
+                        FileTransferProgressEvent {
+                            session_id,
+                            transfer_id,
+                            file_name: safe_name,
+                            direction: "download".into(),
+                            transferred_bytes: offset,
+                            total_bytes: total_size,
+                            speed_mbps: 0.0,
+                            status: "error".into(),
+                            error: Some(err.clone()),
+                        },
+                    );
+                    return Err(err);
+                }
+            }
+            FileRpcResponse::Error { error, .. } => {
+                let _ = fs::remove_file(&part_path).await;
+                let _ = stream.send.finish();
+                let _ = app.emit(
+                    "transfer:progress",
+                    FileTransferProgressEvent {
+                        session_id,
+                        transfer_id,
+                        file_name: safe_name,
+                        direction: "download".into(),
+                        transferred_bytes: offset,
+                        total_bytes: total_size,
+                        speed_mbps: 0.0,
+                        status: "error".into(),
+                        error: Some(error.clone()),
+                    },
+                );
+                return Err(error);
+            }
+            _ => {
+                let _ = fs::remove_file(&part_path).await;
+                let _ = stream.send.finish();
+                return Err("Phản hồi FinalizeDownload không hợp lệ".into());
+            }
+        }
+
         if final_path.exists() {
             let _ = fs::remove_file(&final_path).await;
         }
@@ -617,6 +722,187 @@ impl ActiveViewerSessionHandle {
         Ok(final_path.to_string_lossy().to_string())
     }
 
+    /// Tự động tải lên một tệp đơn hoặc duyệt đệ quy toàn bộ thư mục cục bộ (bỏ qua symlink, giới hạn độ sâu/số tệp an toàn)
+    pub async fn upload_path_recursive(
+        &self,
+        app: AppHandle,
+        local_path: String,
+        remote_parent_dir: String,
+    ) -> Result<u32, String> {
+        const MAX_DEPTH: usize = 16;
+        const MAX_FILES: u32 = 1000;
+
+        let src = PathBuf::from(&local_path);
+        let meta = fs::symlink_metadata(&src)
+            .await
+            .map_err(|e| format!("Không thể đọc đường dẫn nguồn '{}': {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err("Từ chối tải lên liên kết tượng trưng (Symlink) vì lý do bảo mật.".into());
+        }
+        if meta.is_file() {
+            self.upload_file(app, local_path, remote_parent_dir).await?;
+            return Ok(1);
+        }
+        if !meta.is_dir() {
+            return Err("Đường dẫn nguồn không phải tệp tin hoặc thư mục hợp lệ.".into());
+        }
+
+        let resolved_remote_parent = if remote_parent_dir.trim().is_empty() {
+            let (_, _, roots) = self.list_remote_dir(String::new()).await?;
+            roots
+                .into_iter()
+                .find(|e| {
+                    e.is_dir
+                        && !e.is_drive_root
+                        && e.full_path.to_ascii_lowercase().ends_with("downloads")
+                })
+                .map(|e| e.full_path)
+                .ok_or_else(|| {
+                    "Hãy mở một thư mục đích cụ thể trên máy đối tác trước khi gửi thư mục."
+                        .to_string()
+                })?
+        } else {
+            remote_parent_dir
+        };
+
+        let root_leaf = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(sanitize_single_filename)
+            .ok_or_else(|| "Tên thư mục nguồn không hợp lệ.".to_string())?;
+        let remote_root = join_remote_path(&resolved_remote_parent, &root_leaf);
+
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        queue.push_back((src, remote_root, 0));
+        let mut uploaded_files = 0u32;
+
+        while let Some((cur_local, cur_remote, depth)) = queue.pop_front() {
+            if depth > MAX_DEPTH {
+                return Err(format!("Độ sâu thư mục vượt giới hạn an toàn ({MAX_DEPTH})."));
+            }
+            match self
+                .file_rpc_call(FileRpcRequest::CreateDirectory {
+                    path: cur_remote.clone(),
+                })
+                .await?
+            {
+                FileRpcResponse::OperationOk { .. } => {}
+                FileRpcResponse::Error { error, .. } => return Err(error),
+                _ => return Err("Phản hồi CreateDirectory không hợp lệ.".into()),
+            }
+
+            let mut rd = fs::read_dir(&cur_local)
+                .await
+                .map_err(|e| format!("Không đọc được thư mục '{}': {e}", cur_local.display()))?;
+            while let Some(entry) = rd
+                .next_entry()
+                .await
+                .map_err(|e| format!("Lỗi duyệt thư mục '{}': {e}", cur_local.display()))?
+            {
+                let p = entry.path();
+                let Ok(ft) = entry.file_type().await else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let Some(safe_leaf) = entry.file_name().to_str().and_then(sanitize_single_filename)
+                else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    queue.push_back((p, join_remote_path(&cur_remote, &safe_leaf), depth + 1));
+                } else if ft.is_file() {
+                    if uploaded_files >= MAX_FILES {
+                        return Err(format!(
+                            "Thư mục vượt giới hạn {MAX_FILES} tệp mỗi lượt truyền."
+                        ));
+                    }
+                    self.upload_file(
+                        app.clone(),
+                        p.to_string_lossy().to_string(),
+                        cur_remote.clone(),
+                    )
+                    .await?;
+                    uploaded_files += 1;
+                }
+            }
+        }
+
+        Ok(uploaded_files)
+    }
+
+    /// Tải về đệ quy toàn bộ một thư mục từ máy đối tác về máy cục bộ (kèm kiểm tra toàn vẹn BLAKE3 từng tệp)
+    pub async fn download_dir_recursive(
+        &self,
+        app: AppHandle,
+        remote_dir: String,
+        local_parent_dir: String,
+    ) -> Result<u32, String> {
+        const MAX_DEPTH: usize = 16;
+        const MAX_FILES: u32 = 1000;
+
+        let local_base = if local_parent_dir.trim().is_empty() {
+            mv_transfer::file_manager::default_downloads_dir()
+        } else {
+            let cand = PathBuf::from(&local_parent_dir);
+            if cand.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err("Thư mục lưu cục bộ không hợp lệ.".into());
+            }
+            cand
+        };
+
+        let raw_leaf = remote_dir
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("downloaded_folder");
+        let safe_root = sanitize_single_filename(raw_leaf)
+            .ok_or_else(|| "Tên thư mục từ xa không hợp lệ.".to_string())?;
+        let local_root = local_base.join(safe_root);
+
+        let mut queue: VecDeque<(String, PathBuf, usize)> = VecDeque::new();
+        queue.push_back((remote_dir, local_root, 0));
+        let mut downloaded_files = 0u32;
+
+        while let Some((cur_remote, cur_local, depth)) = queue.pop_front() {
+            if depth > MAX_DEPTH {
+                return Err(format!("Độ sâu thư mục vượt giới hạn an toàn ({MAX_DEPTH})."));
+            }
+            fs::create_dir_all(&cur_local).await.map_err(|e| {
+                format!("Không thể tạo thư mục cục bộ '{}': {e}", cur_local.display())
+            })?;
+
+            let (_, _, entries) = self.list_remote_dir(cur_remote).await?;
+            for entry in entries {
+                if entry.is_drive_root {
+                    continue;
+                }
+                let Some(safe_name) = sanitize_single_filename(&entry.name) else {
+                    continue;
+                };
+                if entry.is_dir {
+                    queue.push_back((entry.full_path, cur_local.join(safe_name), depth + 1));
+                } else {
+                    if downloaded_files >= MAX_FILES {
+                        return Err(format!(
+                            "Thư mục vượt giới hạn {MAX_FILES} tệp mỗi lượt tải về."
+                        ));
+                    }
+                    self.download_file(
+                        app.clone(),
+                        entry.full_path,
+                        cur_local.to_string_lossy().to_string(),
+                    )
+                    .await?;
+                    downloaded_files += 1;
+                }
+            }
+        }
+
+        Ok(downloaded_files)
+    }
+
     pub fn disconnect(&self) {
         let _ = self.control_tx.send(ControlMessage::Disconnect {
             reason: "Người điều khiển đã đóng phiên kết nối".into(),
@@ -636,6 +922,23 @@ impl ActiveViewerSessionHandle {
 
     pub fn stop_now(&self) {
         let _ = self.stop_tx.send(true);
+    }
+}
+
+fn join_remote_path(base: &str, child: &str) -> String {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return child.to_string();
+    }
+    let sep = if trimmed.contains('/') && !trimmed.contains('\\') {
+        '/'
+    } else {
+        '\\'
+    };
+    if trimmed.ends_with('\\') || trimmed.ends_with('/') {
+        format!("{trimmed}{child}")
+    } else {
+        format!("{trimmed}{sep}{child}")
     }
 }
 
@@ -1142,6 +1445,7 @@ pub async fn spawn_verified_viewer_session(
                                             "chat:incoming",
                                             serde_json::json!({
                                                 "sessionId": sid_c,
+                                                "fromHost": true,
                                                 "packet": pkt,
                                             }),
                                         );
@@ -1229,5 +1533,22 @@ mod tests {
         let tile_len = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]) as usize;
         assert_eq!(tile_len, (w * h * 4) as usize);
         assert_eq!(&raw[24..28], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn join_remote_path_handles_windows_posix_and_empty_bases() {
+        assert_eq!(join_remote_path("", "docs"), "docs");
+        assert_eq!(
+            join_remote_path(r"C:\Users\Minh\Downloads", "folder"),
+            r"C:\Users\Minh\Downloads\folder"
+        );
+        assert_eq!(
+            join_remote_path(r"C:\Users\Minh\Downloads\", "folder"),
+            r"C:\Users\Minh\Downloads\folder"
+        );
+        assert_eq!(
+            join_remote_path("/home/minh/Downloads", "folder"),
+            "/home/minh/Downloads/folder"
+        );
     }
 }

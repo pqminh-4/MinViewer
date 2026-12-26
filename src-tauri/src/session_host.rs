@@ -33,12 +33,14 @@ pub struct IncomingHostSessionInfo {
     pub mode: SessionMode,
     pub started_unix_ms: u64,
     pub paused_screen: bool,
+    pub permissions: HostPermissions,
 }
 
 #[derive(Debug, Clone)]
 enum CaptureCtrlCmd {
     SelectMonitor(Option<u8>),
     SetQuality { preset: QualityPreset, target_fps: u8 },
+    SetCodec(VideoCodec),
     ReportRtt(u32),
     ForceKeyframe,
 }
@@ -56,8 +58,13 @@ pub struct ActiveHostSessionHandle {
 }
 
 impl ActiveHostSessionHandle {
-    pub fn set_permissions(&self, perms: HostPermissions) {
+    pub fn set_permissions(&self, perms: HostPermissions) -> IncomingHostSessionInfo {
         *self.permissions.write() = perms;
+        let updated_info = {
+            let mut info = self.info.write();
+            info.permissions = perms;
+            info.clone()
+        };
         let should_capture_audio =
             perms.allow_audio && !self.audio_muted_by_viewer.load(Ordering::Relaxed);
         self.audio_capture_active
@@ -65,6 +72,7 @@ impl ActiveHostSessionHandle {
         let _ = self
             .control_out_tx
             .send(ControlMessage::PermissionsUpdated { permissions: perms });
+        updated_info
     }
 
     pub fn set_paused_screen(&self, paused: bool) {
@@ -88,6 +96,10 @@ impl ActiveHostSessionHandle {
         };
         let _ = self.chat_out_tx.send(pkt.clone());
         pkt
+    }
+
+    pub fn send_typing(&self, is_typing: bool) {
+        let _ = self.chat_out_tx.send(ChatPacket::TypingState { is_typing });
     }
 
     pub fn disconnect(&self) {
@@ -134,6 +146,7 @@ pub fn spawn_verified_host_session(
         mode: verified.mode,
         started_unix_ms,
         paused_screen: false,
+        permissions: initial_permissions,
     };
 
     let permissions = Arc::new(RwLock::new(initial_permissions));
@@ -218,6 +231,9 @@ pub fn spawn_verified_host_session(
                             }
                             ControlMessage::SetQuality { preset, target_fps } => {
                                 let _ = cap_tx.send(CaptureCtrlCmd::SetQuality { preset, target_fps });
+                            }
+                            ControlMessage::SetCodec { codec } => {
+                                let _ = cap_tx.send(CaptureCtrlCmd::SetCodec(codec));
                             }
                             ControlMessage::RequestKeyframe => {
                                 let _ = cap_tx.send(CaptureCtrlCmd::ForceKeyframe);
@@ -310,6 +326,9 @@ pub fn spawn_verified_host_session(
                                 }
                                 CaptureCtrlCmd::SetQuality { preset, target_fps } => {
                                     encoder.set_quality(preset, target_fps);
+                                }
+                                CaptureCtrlCmd::SetCodec(codec) => {
+                                    encoder.set_preferred_codec(codec);
                                 }
                                 CaptureCtrlCmd::ReportRtt(rtt_ms) => {
                                     let _ = encoder.report_network_rtt(rtt_ms);
@@ -640,6 +659,7 @@ pub fn spawn_verified_host_session(
                                         "chat:incoming",
                                         serde_json::json!({
                                             "sessionId": sid_c,
+                                            "fromHost": false,
                                             "packet": pkt,
                                         }),
                                     );

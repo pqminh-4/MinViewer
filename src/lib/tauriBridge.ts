@@ -7,6 +7,7 @@ import type {
   ChatTextMessage,
   DirectoryListingDto,
   HostPermissions,
+  IncomingHostSessionInfo,
   InputEvent,
   LanPeerAnnouncement,
   NetworkDiagnostics,
@@ -16,6 +17,7 @@ import type {
   SessionMode,
   SystemServiceState,
   UpdaterUiSnapshot,
+  VideoCodec,
   ViewerSessionSummary,
 } from "../types/protocol";
 
@@ -64,6 +66,7 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
     theme: "dark",
     backdrop_material: "mica",
     performance_mode: "balanced",
+    language: "vi",
     auto_check_updates: true,
     launch_at_startup: false,
     start_minimized_to_tray: true,
@@ -71,7 +74,24 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
     skipped_update_version: null,
     update_manifest_url: null,
     saved_peers: [],
-    audit_logs: [],
+    audit_logs: [
+      {
+        id: "demo-audit-1",
+        timestamp_ms: Date.now() - 3600_000,
+        event_type: "OUTGOING_CONNECTED",
+        peer_name: "WORKSTATION-LAB",
+        peer_id: "914 208 635",
+        details: "SPAKE2 + QUIC TLS 1.3 (e2ee:9b4f:21c8)",
+      },
+      {
+        id: "demo-audit-2",
+        timestamp_ms: Date.now() - 7200_000,
+        event_type: "INCOMING_CONNECTED",
+        peer_name: "LAPTOP-DEV",
+        peer_id: "531 804 297",
+        details: "RemoteControl E2EE verified (e2ee:41d5:8f32)",
+      },
+    ],
   },
   active_backdrop: "fallback",
   hardware_profile: {
@@ -141,6 +161,34 @@ export const mvApi = {
     return invoke("update_host_permissions", { permissions });
   },
 
+  async updateHostSessionPermissions(
+    sessionId: string,
+    permissions: HostPermissions
+  ): Promise<IncomingHostSessionInfo | null> {
+    if (!isTauriRuntime()) {
+      DEMO_SNAPSHOT.active_host_sessions = DEMO_SNAPSHOT.active_host_sessions.map(
+        (s) => (s.session_id === sessionId ? { ...s, permissions } : s)
+      );
+      return (
+        DEMO_SNAPSHOT.active_host_sessions.find(
+          (s) => s.session_id === sessionId
+        ) ?? null
+      );
+    }
+    return invoke<IncomingHostSessionInfo>("update_host_session_permissions", {
+      sessionId,
+      permissions,
+    });
+  },
+
+  async clearAuditLogs(): Promise<void> {
+    if (!isTauriRuntime()) {
+      DEMO_SNAPSHOT.settings = { ...DEMO_SNAPSHOT.settings, audit_logs: [] };
+      return;
+    }
+    return invoke("clear_audit_logs_cmd");
+  },
+
   async updateAppSettings(newSettings: AppSettings): Promise<void> {
     if (!isTauriRuntime()) {
       DEMO_SNAPSHOT.settings = { ...newSettings };
@@ -171,6 +219,14 @@ export const mvApi = {
       partnerId,
       password,
       mode,
+    });
+  },
+
+  async reconnectViewerSession(
+    sessionId: string
+  ): Promise<ViewerSessionSummary> {
+    return invoke<ViewerSessionSummary>("reconnect_viewer_session_cmd", {
+      sessionId,
     });
   },
 
@@ -232,6 +288,11 @@ export const mvApi = {
     return invoke("viewer_set_quality", { sessionId, preset, targetFps });
   },
 
+  async setCodec(sessionId: string, codec: VideoCodec): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("viewer_set_codec", { sessionId, codec });
+  },
+
   async requestKeyframe(sessionId: string): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke("viewer_request_keyframe", { sessionId });
@@ -257,6 +318,11 @@ export const mvApi = {
       body,
       asHost,
     });
+  },
+
+  sendChatTyping(sessionId: string, typing: boolean, asHost: boolean): void {
+    if (!isTauriRuntime()) return;
+    void invoke("send_session_typing", { sessionId, typing, asHost });
   },
 
   async hostPauseScreen(sessionId: string, paused: boolean): Promise<void> {
@@ -285,12 +351,32 @@ export const mvApi = {
     return invoke("delete_remote_entry_cmd", { sessionId, path });
   },
 
+  async renameRemoteEntry(
+    sessionId: string,
+    oldPath: string,
+    newPath: string
+  ): Promise<void> {
+    return invoke("rename_remote_entry_cmd", { sessionId, oldPath, newPath });
+  },
+
   async uploadFileToRemote(
     sessionId: string,
     localPath: string,
     remoteDir: string
   ): Promise<string> {
     return invoke<string>("upload_file_to_remote_cmd", {
+      sessionId,
+      localPath,
+      remoteDir,
+    });
+  },
+
+  async uploadPathToRemote(
+    sessionId: string,
+    localPath: string,
+    remoteDir: string
+  ): Promise<number> {
+    return invoke<number>("upload_path_to_remote_cmd", {
       sessionId,
       localPath,
       remoteDir,
@@ -305,6 +391,18 @@ export const mvApi = {
     return invoke<string>("download_file_from_remote_cmd", {
       sessionId,
       remotePath,
+      localDir,
+    });
+  },
+
+  async downloadDirFromRemote(
+    sessionId: string,
+    remoteDir: string,
+    localDir: string
+  ): Promise<number> {
+    return invoke<number>("download_dir_from_remote_cmd", {
+      sessionId,
+      remoteDir,
       localDir,
     });
   },

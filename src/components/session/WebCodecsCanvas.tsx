@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import { mvApi } from "../../lib/tauriBridge";
 import { mapDomCodeToWinScancode } from "../../lib/scancodes";
 import { RemoteAudioPlayer } from "../../lib/audioPlayer";
@@ -19,6 +20,7 @@ interface Props {
   selectedMonitor: number | null;
   audioMuted: boolean;
   performanceMode?: PerformanceMode;
+  language?: AppLang;
   onResolutionChange?: (w: number, h: number) => void;
 }
 
@@ -67,6 +69,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   selectedMonitor,
   audioMuted,
   performanceMode = "balanced",
+  language = "vi",
   onResolutionChange,
 }) => {
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -680,7 +683,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
         <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-mv-canvas">
           <div className="w-9 h-9 rounded-full border-2 border-mv-strong border-t-mv-accent animate-spin mv-spin-essential" />
           <p className="text-[12.5px] text-mv-secondary font-medium">
-            Đang đồng bộ khung hình trực tiếp P2P mã hóa đầu-cuối...
+            {APP_TEXT[language].session.loadingStream}
           </p>
         </div>
       )}

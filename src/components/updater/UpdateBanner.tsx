@@ -1,5 +1,6 @@
 import React from "react";
 import { ArrowUpCircle, ShieldCheck, X } from "lucide-react";
+import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import type { UpdateAvailableInfo } from "../../types/protocol";
 import { StudioBadge, StudioCard } from "../ui/Primitives";
 
@@ -10,6 +11,7 @@ export function formatFileSizeMb(bytes: number): string {
 
 interface UpdateBannerProps {
   update: UpdateAvailableInfo;
+  language: AppLang;
   downloading: boolean;
   progressPercent?: number;
   onOpenModal: () => void;
@@ -18,12 +20,14 @@ interface UpdateBannerProps {
 
 export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   update,
+  language,
   downloading,
   progressPercent,
   onOpenModal,
   onDismissSession,
 }) => {
   const isPortable = update.install_flavor === "Portable";
+  const t = APP_TEXT[language].updater;
 
   return (
     <StudioCard
@@ -37,10 +41,10 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[13px] font-semibold text-mv-fg">
-              MinViewer v{update.version} đã sẵn sàng
+              {t.readyTitle(update.version)}
             </span>
             {update.mandatory && (
-              <StudioBadge tone="amber">Bắt buộc</StudioBadge>
+              <StudioBadge tone="amber">{t.mandatory}</StudioBadge>
             )}
             <StudioBadge mono>
               {formatFileSizeMb(update.size_bytes)} •{" "}
@@ -53,8 +57,8 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           </div>
           <div className="text-[12px] text-mv-secondary truncate mt-0.5">
             {downloading
-              ? `Đang tải gói cập nhật (${(progressPercent ?? 0).toFixed(0)}%)... Nhấn để xem chi tiết.`
-              : "Tự động bảo toàn ID 9 số và cấu hình cá nhân sau khi cập nhật."}
+              ? t.downloadingLine((progressPercent ?? 0).toFixed(0))
+              : t.bannerHint}
           </div>
         </div>
       </div>
@@ -65,13 +69,13 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           onClick={onOpenModal}
           className="px-3.5 py-1.5 rounded-lg mv-btn-primary text-[12px] font-medium cursor-pointer"
         >
-          {downloading ? "Xem tiến trình" : "Xem & Cập nhật"}
+          {downloading ? t.viewProgress : t.viewAndUpdate}
         </button>
         {!downloading && !update.mandatory && (
           <button
             type="button"
             onClick={onDismissSession}
-            title="Ẩn thông báo trong phiên này"
+            title={t.dismissSession}
             className="p-1.5 rounded-lg text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />

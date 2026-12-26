@@ -112,6 +112,7 @@ export interface IncomingHostSessionInfo {
   mode: SessionMode;
   started_unix_ms: number;
   paused_screen: boolean;
+  permissions: HostPermissions;
 }
 
 export interface NodeStatusSnapshot {
@@ -209,6 +210,15 @@ export interface ChatTextMessage {
     sent_unix_ms: number;
   };
 }
+
+export interface ChatTypingStatePacket {
+  TypingState: {
+    is_typing: boolean;
+  };
+}
+
+export type ChatIncomingPacket = Partial<ChatTextMessage> &
+  Partial<ChatTypingStatePacket>;
 
 export interface UiChatMessage {
   id: string;

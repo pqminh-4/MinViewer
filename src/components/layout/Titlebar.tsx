@@ -9,12 +9,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import { mvApi } from "../../lib/tauriBridge";
 import type { PerformanceMode } from "../../types/protocol";
 import { BrandMark } from "../ui/Primitives";
 
 interface Props {
   appVersion?: string;
+  language: AppLang;
+  onChangeLanguage: (next: AppLang) => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   performanceMode: PerformanceMode;
@@ -27,6 +30,8 @@ interface Props {
 
 export const Titlebar: React.FC<Props> = ({
   appVersion,
+  language,
+  onChangeLanguage,
   theme,
   onToggleTheme,
   performanceMode,
@@ -38,6 +43,7 @@ export const Titlebar: React.FC<Props> = ({
 }) => {
   const isLight = theme === "light";
   const isLowSpec = performanceMode === "low_spec";
+  const t = APP_TEXT[language].titlebar;
 
   return (
     <header
@@ -63,7 +69,7 @@ export const Titlebar: React.FC<Props> = ({
           <button
             type="button"
             onClick={onOpenUpdateModal}
-            title={`Đã có phiên bản mới v${updateAvailableVersion} — Nhấn để xem chi tiết & cập nhật`}
+            title={t.updateTooltip(updateAvailableVersion)}
             className="px-2 py-0.5 rounded-md bg-mv-emerald-soft hover:brightness-105 border border-mv-emerald-border text-mv-emerald-fg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             {isDownloadingUpdate ? (
@@ -73,8 +79,8 @@ export const Titlebar: React.FC<Props> = ({
             )}
             <span>
               {isDownloadingUpdate
-                ? `Đang tải v${updateAvailableVersion}...`
-                : `Bản mới v${updateAvailableVersion}`}
+                ? t.downloadingUpdate(updateAvailableVersion)
+                : t.newVersion(updateAvailableVersion)}
             </span>
           </button>
         )}
@@ -83,16 +89,12 @@ export const Titlebar: React.FC<Props> = ({
       {/* Center Drag Spacer */}
       <div data-tauri-drag-region className="flex-1 h-full" />
 
-      {/* Right: Quick Low-Spec Mode Toggle + Theme + Native Window Captions */}
+      {/* Right: Quick Low-Spec Mode Toggle + Language + Theme + Native Window Captions */}
       <div className="flex items-center h-full">
         <button
           type="button"
           onClick={onToggleLowSpec}
-          title={
-            isLowSpec
-              ? "Chế độ Máy yếu đang BẬT (tắt kính mờ, hiệu ứng, mặc định 30 FPS). Nhấn để về Cân bằng."
-              : "Bật nhanh Chế độ Máy yếu (tắt kính mờ, animation, giảm tải CPU/GPU tối đa)"
-          }
+          title={isLowSpec ? t.lowSpecOnTooltip : t.lowSpecOffTooltip}
           className={`h-7 px-2.5 mr-1 rounded-md border text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
             isLowSpec
               ? "bg-mv-emerald-soft border-mv-emerald-border text-mv-emerald-fg"
@@ -101,19 +103,25 @@ export const Titlebar: React.FC<Props> = ({
         >
           <Zap className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden sm:inline">
-            {isLowSpec ? "Máy yếu: Bật" : "Máy yếu"}
+            {isLowSpec ? t.lowSpecOn : t.lowSpecOff}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onChangeLanguage(language === "vi" ? "en" : "vi")}
+          aria-label="Toggle language"
+          title={t.switchLangTooltip}
+          className="h-7 px-2 mr-1 rounded-md border border-mv-subtle bg-mv-elevated hover:border-mv-strong text-[11px] font-mono font-semibold text-mv-fg cursor-pointer"
+        >
+          {language.toUpperCase()}
         </button>
 
         <button
           type="button"
           onClick={onToggleTheme}
           aria-label="Toggle theme"
-          title={
-            isLight
-              ? "Chuyển sang giao diện Tối (Deep Sky Slate)"
-              : "Chuyển sang giao diện Sáng (Warm Porcelain)"
-          }
+          title={isLight ? t.switchDarkTooltip : t.switchLightTooltip}
           className="h-7 w-7 mr-1.5 rounded-md flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg cursor-pointer"
         >
           {isLight ? (
@@ -129,7 +137,7 @@ export const Titlebar: React.FC<Props> = ({
           type="button"
           onClick={() => mvApi.windowMinimize()}
           className="h-full w-11 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-          title="Thu nhỏ"
+          title={t.minimize}
         >
           <Minus className="w-3.5 h-3.5" />
         </button>
@@ -138,7 +146,7 @@ export const Titlebar: React.FC<Props> = ({
           type="button"
           onClick={() => mvApi.windowToggleMaximize()}
           className="h-full w-11 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-          title="Phóng to / Khôi phục"
+          title={t.maximize}
         >
           <Square className="w-3 h-3" />
         </button>
@@ -147,11 +155,7 @@ export const Titlebar: React.FC<Props> = ({
           type="button"
           onClick={() => mvApi.windowClose()}
           className="h-full w-11 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white transition-colors cursor-pointer"
-          title={
-            minimizeToTray
-              ? "Thu gọn xuống khay hệ thống (chuột phải biểu tượng khay để thoát hẳn)"
-              : "Đóng hoàn toàn"
-          }
+          title={minimizeToTray ? t.closeToTray : t.closeFully}
         >
           <X className="w-4 h-4" />
         </button>

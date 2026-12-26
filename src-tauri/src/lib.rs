@@ -22,7 +22,7 @@ use mv_protocol::{
     derive_password_material, format_partner_id, generate_session_password, normalize_partner_id,
     normalize_password, ChatPacket, DerivedPasswordMaterial, FileRpcRequest, FileRpcResponse,
     HostPermissions, HostSystemInfo, InputEvent, LanPeerAnnouncement, QualityPreset,
-    RemoteFileEntry, SessionMode,
+    RemoteFileEntry, SessionMode, VideoCodec,
 };
 use mv_service::{
     detect_os_version_string, query_system_service_state, relaunch_as_administrator,
@@ -92,6 +92,41 @@ pub struct DirectoryListingDto {
     pub entries: Vec<RemoteFileEntry>,
 }
 
+/// Ngữ cảnh kết nối lại tạm thời lưu thuần trong RAM Rust (tự xóa trắng bộ nhớ mật khẩu khi hủy/đóng cửa sổ)
+pub struct ReconnectContext {
+    pub partner_id: String,
+    password_bytes: Vec<u8>,
+    pub mode: SessionMode,
+    pub window_origin_sid: String,
+}
+
+impl ReconnectContext {
+    fn new(partner_id: String, password: &str, mode: SessionMode, window_origin_sid: String) -> Self {
+        Self {
+            partner_id,
+            password_bytes: password.as_bytes().to_vec(),
+            mode,
+            window_origin_sid,
+        }
+    }
+
+    fn password_str(&self) -> String {
+        String::from_utf8_lossy(&self.password_bytes).into_owned()
+    }
+}
+
+impl Drop for ReconnectContext {
+    fn drop(&mut self) {
+        for b in &mut self.password_bytes {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.password_bytes.clear();
+    }
+}
+
 /// Bộ nhớ trạng thái toàn cục an toàn đa luồng của ứng dụng Tauri
 pub struct AppSharedState {
     pub os_version: String,
@@ -112,6 +147,8 @@ pub struct AppSharedState {
     pub engine_stop_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub host_sessions: Arc<RwLock<HashMap<String, Arc<ActiveHostSessionHandle>>>>,
     pub viewer_sessions: Arc<RwLock<HashMap<String, Arc<ActiveViewerSessionHandle>>>>,
+    pub reconnect_contexts: Arc<RwLock<HashMap<String, ReconnectContext>>>,
+    pub window_session_aliases: Arc<RwLock<HashMap<String, String>>>,
     pub updater: Arc<UpdaterRuntimeState>,
     pub explicit_quit: Arc<AtomicBool>,
     pub shutting_down: Arc<AtomicBool>,
@@ -153,6 +190,8 @@ impl AppSharedState {
             engine_stop_tx: Arc::new(RwLock::new(None)),
             host_sessions: Arc::new(RwLock::new(HashMap::new())),
             viewer_sessions: Arc::new(RwLock::new(HashMap::new())),
+            reconnect_contexts: Arc::new(RwLock::new(HashMap::new())),
+            window_session_aliases: Arc::new(RwLock::new(HashMap::new())),
             updater: Arc::new(UpdaterRuntimeState::new()),
             explicit_quit: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -524,15 +563,45 @@ async fn update_host_permissions(
     permissions: HostPermissions,
     state: State<'_, Arc<AppSharedState>>,
 ) -> Result<(), String> {
-    {
+    // Cập nhật quyền mặc định cho các phiên mới mà không ghi đè quyền riêng của từng phiên đang chạy
+    let enc = state.encrypted_unattended_b64.read().clone();
+    let mut cfg = state.settings.write();
+    cfg.permissions = permissions;
+    save_settings_with_secret(&cfg, &enc);
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_host_session_permissions(
+    session_id: String,
+    permissions: HostPermissions,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<IncomingHostSessionInfo, String> {
+    let handle = state
+        .host_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối đối tác không còn hoạt động".to_string())?;
+    let updated = handle.set_permissions(permissions);
+    let _ = app.emit("host:session-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn clear_audit_logs_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let updated_cfg = {
         let enc = state.encrypted_unattended_b64.read().clone();
         let mut cfg = state.settings.write();
-        cfg.permissions = permissions;
+        cfg.audit_logs.clear();
         save_settings_with_secret(&cfg, &enc);
-    }
-    for sess in state.host_sessions.read().values() {
-        sess.set_permissions(permissions);
-    }
+        cfg.clone()
+    };
+    let _ = app.emit("settings:updated", &updated_cfg);
     Ok(())
 }
 
@@ -743,6 +812,102 @@ async fn connect_to_partner_cmd(
         .viewer_sessions
         .write()
         .insert(summary.session_id.clone(), handle);
+    state.reconnect_contexts.write().insert(
+        summary.session_id.clone(),
+        ReconnectContext::new(
+            partner_id,
+            &password,
+            mode,
+            summary.session_id.clone(),
+        ),
+    );
+    state
+        .window_session_aliases
+        .write()
+        .insert(summary.session_id.clone(), summary.session_id.clone());
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn reconnect_viewer_session_cmd(
+    session_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<ViewerSessionSummary, String> {
+    let Some(node) = state.node.read().await.clone() else {
+        return Err("Nút mạng P2P chưa sẵn sàng, vui lòng thử lại sau giây lát".into());
+    };
+
+    let (partner_id, password, mode, window_origin_sid) = {
+        let map = state.reconnect_contexts.read();
+        let ctx = map
+            .get(&session_id)
+            .ok_or_else(|| "Không còn thông tin phiên để kết nối lại (hãy kết nối mới từ trang chính)".to_string())?;
+        (
+            ctx.partner_id.clone(),
+            ctx.password_str(),
+            ctx.mode,
+            ctx.window_origin_sid.clone(),
+        )
+    };
+
+    // Đảm bảo đóng sạch phiên cũ nếu còn tồn tại
+    if let Some(old_handle) = state.viewer_sessions.write().remove(&session_id) {
+        old_handle.stop_now();
+    }
+
+    let verified = node
+        .connect_to_partner(&partner_id, &password, mode)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    {
+        let enc = state.encrypted_unattended_b64.read().clone();
+        let mut cfg = state.settings.write();
+        let host_id = verified.host_info.partner_id.clone();
+        push_audit_log(
+            &mut cfg,
+            &enc,
+            "OUTGOING_CONNECTED",
+            &verified.host_info.hostname,
+            &format_partner_id(&host_id),
+            &format!(
+                "Kết nối lại 1 chạm P2P mã hóa E2EE ({})",
+                verified.session_fingerprint
+            ),
+        );
+    }
+
+    let viewer_map = state.viewer_sessions.clone();
+    let handle = spawn_verified_viewer_session(app, verified, move |closed_sid| {
+        viewer_map.write().remove(&closed_sid);
+    })
+    .await;
+
+    let summary = handle.summary.read().clone();
+    state
+        .viewer_sessions
+        .write()
+        .insert(summary.session_id.clone(), handle);
+
+    {
+        let mut ctx_map = state.reconnect_contexts.write();
+        ctx_map.remove(&session_id);
+        ctx_map.insert(
+            summary.session_id.clone(),
+            ReconnectContext::new(
+                partner_id,
+                &password,
+                mode,
+                window_origin_sid.clone(),
+            ),
+        );
+    }
+    state
+        .window_session_aliases
+        .write()
+        .insert(window_origin_sid, summary.session_id.clone());
+
     Ok(summary)
 }
 
@@ -814,6 +979,18 @@ fn viewer_set_quality(
 }
 
 #[tauri::command]
+fn viewer_set_codec(
+    session_id: String,
+    codec: VideoCodec,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if let Some(handle) = state.viewer_sessions.read().get(&session_id) {
+        handle.set_codec(codec);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn viewer_request_keyframe(
     session_id: String,
     state: State<'_, Arc<AppSharedState>>,
@@ -872,6 +1049,23 @@ fn send_session_chat(
 }
 
 #[tauri::command]
+fn send_session_typing(
+    session_id: String,
+    typing: bool,
+    as_host: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if as_host {
+        if let Some(h) = state.host_sessions.read().get(&session_id) {
+            h.send_typing(typing);
+        }
+    } else if let Some(v) = state.viewer_sessions.read().get(&session_id) {
+        v.send_typing(typing);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn host_pause_screen(
     session_id: String,
     paused: bool,
@@ -893,8 +1087,16 @@ fn disconnect_session_cmd(
         if let Some(h) = state.host_sessions.write().remove(&session_id) {
             h.disconnect();
         }
-    } else if let Some(v) = state.viewer_sessions.write().remove(&session_id) {
-        v.disconnect();
+    } else {
+        if let Some(ctx) = state.reconnect_contexts.write().remove(&session_id) {
+            state
+                .window_session_aliases
+                .write()
+                .remove(&ctx.window_origin_sid);
+        }
+        if let Some(v) = state.viewer_sessions.write().remove(&session_id) {
+            v.disconnect();
+        }
     }
     Ok(())
 }
@@ -974,6 +1176,29 @@ async fn delete_remote_entry_cmd(
 }
 
 #[tauri::command]
+async fn rename_remote_entry_cmd(
+    session_id: String,
+    old_path: String,
+    new_path: String,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    match handle
+        .file_rpc_call(FileRpcRequest::RenameEntry { old_path, new_path })
+        .await?
+    {
+        FileRpcResponse::OperationOk { .. } => Ok(()),
+        FileRpcResponse::Error { error, .. } => Err(error),
+        _ => Err("Phản hồi đổi tên không hợp lệ".into()),
+    }
+}
+
+#[tauri::command]
 async fn upload_file_to_remote_cmd(
     session_id: String,
     local_path: String,
@@ -991,6 +1216,25 @@ async fn upload_file_to_remote_cmd(
 }
 
 #[tauri::command]
+async fn upload_path_to_remote_cmd(
+    session_id: String,
+    local_path: String,
+    remote_dir: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<u32, String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    handle
+        .upload_path_recursive(app, local_path, remote_dir)
+        .await
+}
+
+#[tauri::command]
 async fn download_file_from_remote_cmd(
     session_id: String,
     remote_path: String,
@@ -1005,6 +1249,25 @@ async fn download_file_from_remote_cmd(
         .cloned()
         .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
     handle.download_file(app, remote_path, local_dir).await
+}
+
+#[tauri::command]
+async fn download_dir_from_remote_cmd(
+    session_id: String,
+    remote_dir: String,
+    local_dir: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<u32, String> {
+    let handle = state
+        .viewer_sessions
+        .read()
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Phiên kết nối không tồn tại".to_string())?;
+    handle
+        .download_dir_recursive(app, remote_dir, local_dir)
+        .await
 }
 
 #[tauri::command]
@@ -1098,6 +1361,8 @@ fn shutdown_app_runtime(state: &Arc<AppSharedState>) {
         .drain()
         .map(|(_, v)| v)
         .collect();
+    state.reconnect_contexts.write().clear();
+    state.window_session_aliases.write().clear();
 
     let had_sessions = !host_handles.is_empty() || !viewer_handles.is_empty();
     for h in &host_handles {
@@ -1195,11 +1460,18 @@ pub fn run(startup_opts: StartupOptions) {
                 }
             }
             WindowEvent::Destroyed => {
-                // Tự động ngắt sạch phiên điều khiển P2P nếu cửa sổ phiên bị đóng bằng Alt+F4 hoặc từ Taskbar
+                // Tự động ngắt sạch phiên điều khiển P2P (kể cả sau khi Kết nối lại) & xóa trắng mật khẩu RAM
                 let label = window.label().to_string();
-                if let Some(sid) = label.strip_prefix("session-") {
+                if let Some(origin_sid) = label.strip_prefix("session-") {
                     let st = window.app_handle().state::<Arc<AppSharedState>>();
-                    let removed = st.viewer_sessions.write().remove(sid);
+                    let active_sid = st
+                        .window_session_aliases
+                        .write()
+                        .remove(origin_sid)
+                        .unwrap_or_else(|| origin_sid.to_string());
+                    st.reconnect_contexts.write().remove(&active_sid);
+                    st.reconnect_contexts.write().remove(origin_sid);
+                    let removed = st.viewer_sessions.write().remove(&active_sid);
                     if let Some(handle) = removed {
                         handle.disconnect();
                     }
@@ -1296,27 +1568,35 @@ pub fn run(startup_opts: StartupOptions) {
             list_lan_devices,
             refresh_network_diagnostics,
             update_host_permissions,
+            update_host_session_permissions,
+            clear_audit_logs_cmd,
             update_app_settings,
             toggle_favorite_peer,
             remove_saved_peer,
             connect_to_partner_cmd,
+            reconnect_viewer_session_cmd,
             get_viewer_session_info,
             attach_session_streams,
             send_remote_input,
             viewer_select_monitor,
             viewer_set_quality,
+            viewer_set_codec,
             viewer_request_keyframe,
             viewer_set_audio_muted,
             viewer_set_clipboard_sync,
             send_session_chat,
+            send_session_typing,
             host_pause_screen,
             disconnect_session_cmd,
             list_local_dir_cmd,
             list_remote_dir_cmd,
             create_remote_dir_cmd,
             delete_remote_entry_cmd,
+            rename_remote_entry_cmd,
             upload_file_to_remote_cmd,
+            upload_path_to_remote_cmd,
             download_file_from_remote_cmd,
+            download_dir_from_remote_cmd,
             cancel_file_transfer_cmd,
             manage_uac_service_cmd,
             elevate_current_app_cmd,
@@ -1345,4 +1625,23 @@ pub fn run(startup_opts: StartupOptions) {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_context_stores_and_exposes_credentials_in_memory() {
+        let ctx = ReconnectContext::new(
+            "842915307".into(),
+            "k9p4x2",
+            SessionMode::RemoteControl,
+            "orig-sid".into(),
+        );
+        assert_eq!(ctx.partner_id, "842915307");
+        assert_eq!(ctx.password_str(), "k9p4x2");
+        assert_eq!(ctx.mode, SessionMode::RemoteControl);
+        assert_eq!(ctx.window_origin_sid, "orig-sid");
+    }
 }

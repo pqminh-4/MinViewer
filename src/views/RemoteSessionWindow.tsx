@@ -1,6 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { EyeOff, FolderSync, ShieldAlert, XCircle } from "lucide-react";
+import {
+  EyeOff,
+  FolderSync,
+  RefreshCw,
+  ShieldAlert,
+  XCircle,
+} from "lucide-react";
+import { APP_TEXT, normalizeAppLang, type AppLang } from "../lib/i18n";
 import { mvApi } from "../lib/tauriBridge";
 import { applyThemeDom, MV_TRANSITION_MODAL } from "../components/ui/Primitives";
 import { WebCodecsCanvas } from "../components/session/WebCodecsCanvas";
@@ -9,7 +16,7 @@ import { FileTransferDrawer } from "../components/transfer/FileTransferDrawer";
 import { ChatWidget } from "../components/chat/ChatWidget";
 import type {
   AppSettings,
-  ChatTextMessage,
+  ChatIncomingPacket,
   HostPermissions,
   MonitorDescriptor,
   PerformanceMode,
@@ -17,6 +24,7 @@ import type {
   SessionTelemetry,
   SpecialSystemAction,
   UiChatMessage,
+  VideoCodec,
   ViewerSessionSummary,
 } from "../types/protocol";
 
@@ -29,7 +37,9 @@ export const RemoteSessionWindow: React.FC<Props> = ({
   sessionId,
   initialMode,
 }) => {
+  const [activeSessionId, setActiveSessionId] = useState(sessionId);
   const [summary, setSummary] = useState<ViewerSessionSummary | null>(null);
+  const [language, setLanguage] = useState<AppLang>("vi");
   const [perfMode, setPerfMode] = useState<PerformanceMode>("balanced");
   const userOverrodeQualityRef = useRef(false);
 
@@ -42,6 +52,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     allow_system_actions: true,
   });
   const [selectedMonitor, setSelectedMonitor] = useState<number | null>(0);
+  const [codec, setCodec] = useState<VideoCodec>("DirtyTilesJpeg");
   const [quality, setQuality] = useState<QualityPreset>("Balanced");
   const [scaleMode, setScaleMode] = useState<"fit" | "original">("fit");
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -52,6 +63,8 @@ export const RemoteSessionWindow: React.FC<Props> = ({
   const [chatOpen, setChatOpen] = useState(false);
   const [unreadChat, setUnreadChat] = useState(0);
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
+  const [peerTyping, setPeerTyping] = useState(false);
+  const typingTimerRef = useRef<number | null>(null);
 
   const [fileDrawerOpen, setFileDrawerOpen] = useState(
     initialMode === "FileTransferOnly"
@@ -62,6 +75,10 @@ export const RemoteSessionWindow: React.FC<Props> = ({
   const [disconnectedReason, setDisconnectedReason] = useState<string | null>(
     null
   );
+  const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectError, setReconnectError] = useState<string | null>(null);
+
+  const t = APP_TEXT[language].session;
 
   useEffect(() => {
     void mvApi
@@ -69,17 +86,21 @@ export const RemoteSessionWindow: React.FC<Props> = ({
       .then((snap) => {
         const mode: PerformanceMode =
           snap.settings.performance_mode ?? "balanced";
+        const nextLang = normalizeAppLang(snap.settings.language);
+        setLanguage(nextLang);
+        document.documentElement.lang = nextLang;
         setPerfMode(mode);
+        setCodec(snap.settings.preferred_codec);
         applyThemeDom(snap.settings.theme === "light", "solid", mode);
         if (mode === "low_spec" && !userOverrodeQualityRef.current) {
           setQuality("Speed");
-          void mvApi.setQuality(sessionId, "Speed", 30);
+          void mvApi.setQuality(activeSessionId, "Speed", 30);
         }
       })
       .catch(() => {});
 
     void mvApi
-      .getViewerSessionInfo(sessionId)
+      .getViewerSessionInfo(activeSessionId)
       .then((info) => {
         setSummary(info);
         setMonitors(info.host_info.monitors);
@@ -94,6 +115,8 @@ export const RemoteSessionWindow: React.FC<Props> = ({
           info.mode !== "RemoteControl"
         ) {
           setViewOnly(true);
+        } else {
+          setViewOnly(false);
         }
         if (info.mode === "FileTransferOnly") {
           setFileDrawerOpen(true);
@@ -106,23 +129,56 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     const unsubs: Array<() => void> = [
       mvApi.subscribeEvent<AppSettings>("settings:updated", (cfg) => {
         const nextPerf: PerformanceMode = cfg.performance_mode ?? "balanced";
+        const nextLang = normalizeAppLang(cfg.language);
+        setLanguage(nextLang);
+        document.documentElement.lang = nextLang;
         setPerfMode(nextPerf);
         applyThemeDom(cfg.theme === "light", "solid", nextPerf);
         if (nextPerf === "low_spec" && !userOverrodeQualityRef.current) {
           setQuality("Speed");
-          void mvApi.setQuality(sessionId, "Speed", 30);
+          void mvApi.setQuality(activeSessionId, "Speed", 30);
         }
       }),
 
-      mvApi.subscribeEvent<SessionTelemetry>("viewer:telemetry", (t) => {
-        if (t.session_id === sessionId) setTelemetry(t);
+      mvApi.subscribeEvent<SessionTelemetry>("viewer:telemetry", (tel) => {
+        if (tel.session_id === activeSessionId) {
+          setTelemetry(tel);
+          if (tel.codec.includes("H.264")) {
+            setCodec("H264AnnexB");
+          } else if (tel.codec.includes("LZ4")) {
+            setCodec("DirtyTilesLz4");
+          } else if (tel.codec.includes("Tiles")) {
+            setCodec("DirtyTilesJpeg");
+          }
+        }
       }),
 
-      mvApi.subscribeEvent<{ sessionId: string; packet: ChatTextMessage }>(
-        "chat:incoming",
-        (ev) => {
-          if (ev.sessionId !== sessionId || !ev.packet?.TextMessage) return;
+      mvApi.subscribeEvent<{
+        sessionId: string;
+        fromHost?: boolean;
+        packet: ChatIncomingPacket;
+      }>("chat:incoming", (ev) => {
+        if (ev.sessionId !== activeSessionId) return;
+
+        const typingPkt = ev.packet?.TypingState;
+        if (typingPkt && ev.fromHost === true) {
+          if (typingTimerRef.current !== null) {
+            window.clearTimeout(typingTimerRef.current);
+            typingTimerRef.current = null;
+          }
+          setPeerTyping(typingPkt.is_typing);
+          if (typingPkt.is_typing) {
+            typingTimerRef.current = window.setTimeout(() => {
+              typingTimerRef.current = null;
+              setPeerTyping(false);
+            }, 4000);
+          }
+          return;
+        }
+
+          if (!ev.packet?.TextMessage) return;
           const m = ev.packet.TextMessage;
+          setPeerTyping(false);
           setMessages((prev) => [
             ...prev,
             {
@@ -145,7 +201,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         sessionId: string;
         permissions: HostPermissions;
       }>("viewer:permissions", (ev) => {
-        if (ev.sessionId !== sessionId) return;
+        if (ev.sessionId !== activeSessionId) return;
         setPermissions(ev.permissions);
         if (!ev.permissions.allow_input) {
           setViewOnly(true);
@@ -159,7 +215,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         sessionId: string;
         monitors: MonitorDescriptor[];
       }>("viewer:monitors", (ev) => {
-        if (ev.sessionId !== sessionId) return;
+        if (ev.sessionId !== activeSessionId) return;
         setMonitors(ev.monitors);
         setSelectedMonitor((cur) => {
           if (cur === null) return null;
@@ -175,7 +231,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
       mvApi.subscribeEvent<{ sessionId: string; paused: boolean }>(
         "viewer:host-paused",
         (ev) => {
-          if (ev.sessionId === sessionId) setHostPaused(ev.paused);
+          if (ev.sessionId === activeSessionId) setHostPaused(ev.paused);
         }
       ),
 
@@ -184,7 +240,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         onUac: boolean;
         capturable: boolean;
       }>("viewer:secure-desktop", (ev) => {
-        if (ev.sessionId === sessionId) {
+        if (ev.sessionId === activeSessionId) {
           setUacWarning(ev.onUac && !ev.capturable);
         }
       }),
@@ -192,7 +248,8 @@ export const RemoteSessionWindow: React.FC<Props> = ({
       mvApi.subscribeEvent<{ sessionId: string; reason: string }>(
         "viewer:disconnected",
         (ev) => {
-          if (ev.sessionId === sessionId) {
+          if (ev.sessionId === activeSessionId) {
+            setPeerTyping(false);
             setDisconnectedReason(ev.reason);
           }
         }
@@ -200,20 +257,29 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     ];
 
     return () => {
+      if (typingTimerRef.current !== null) {
+        window.clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
       unsubs.forEach((fn) => fn());
     };
-  }, [sessionId]);
+  }, [activeSessionId]);
 
   const handleSelectMonitor = (idx: number | null) => {
     setSelectedMonitor(idx);
-    void mvApi.selectMonitor(sessionId, idx);
+    void mvApi.selectMonitor(activeSessionId, idx);
+  };
+
+  const handleChangeCodec = (nextCodec: VideoCodec) => {
+    setCodec(nextCodec);
+    void mvApi.setCodec(activeSessionId, nextCodec);
   };
 
   const handleChangeQuality = (q: QualityPreset) => {
     userOverrodeQualityRef.current = true;
     setQuality(q);
     const fps = q === "Speed" ? 30 : 60;
-    void mvApi.setQuality(sessionId, q, fps);
+    void mvApi.setQuality(activeSessionId, q, fps);
   };
 
   const handleToggleFullscreen = async () => {
@@ -225,13 +291,13 @@ export const RemoteSessionWindow: React.FC<Props> = ({
   const handleToggleAudio = () => {
     const next = !audioMuted;
     setAudioMuted(next);
-    void mvApi.setAudioMuted(sessionId, next);
+    void mvApi.setAudioMuted(activeSessionId, next);
   };
 
   const handleToggleClipboard = () => {
     const next = !clipboardEnabled;
     setClipboardEnabled(next);
-    void mvApi.setClipboardSync(sessionId, next);
+    void mvApi.setClipboardSync(activeSessionId, next);
   };
 
   const handleSpecialAction = (act: SpecialSystemAction) => {
@@ -242,12 +308,12 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     ) {
       return;
     }
-    mvApi.sendRemoteInput(sessionId, { SpecialAction: act });
+    mvApi.sendRemoteInput(activeSessionId, { SpecialAction: act });
   };
 
   const handleSendChat = async (text: string) => {
     try {
-      const res = await mvApi.sendChat(sessionId, text, false);
+      const res = await mvApi.sendChat(activeSessionId, text, false);
       const m = res.TextMessage;
       setMessages((prev) => [
         ...prev,
@@ -265,8 +331,28 @@ export const RemoteSessionWindow: React.FC<Props> = ({
     }
   };
 
+  const handleReconnect = async () => {
+    setReconnecting(true);
+    setReconnectError(null);
+    try {
+      const nextSummary = await mvApi.reconnectViewerSession(activeSessionId);
+      setSummary(nextSummary);
+      setMonitors(nextSummary.host_info.monitors);
+      setPermissions(nextSummary.host_info.permissions);
+      setHostPaused(false);
+      setUacWarning(false);
+      setTelemetry(null);
+      setDisconnectedReason(null);
+      setActiveSessionId(nextSummary.session_id);
+    } catch (err) {
+      setReconnectError(String(err));
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
   const handleDisconnect = async () => {
-    await mvApi.disconnectSession(sessionId, false);
+    await mvApi.disconnectSession(activeSessionId, false);
     mvApi.windowClose();
   };
 
@@ -280,10 +366,13 @@ export const RemoteSessionWindow: React.FC<Props> = ({
           <FloatingToolbar
             hostname={summary.host_info.hostname}
             fingerprint={summary.session_fingerprint}
+            language={language}
             performanceMode={perfMode}
             monitors={monitors}
             selectedMonitor={selectedMonitor}
             onSelectMonitor={handleSelectMonitor}
+            codec={codec}
+            onChangeCodec={handleChangeCodec}
             quality={quality}
             onChangeQuality={handleChangeQuality}
             scaleMode={scaleMode}
@@ -334,8 +423,7 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             >
               <ShieldAlert className="w-4 h-4 shrink-0" />
               <span>
-                Máy đối tác đang hiển thị hộp thoại Windows UAC. Để tương tác UAC, đối tác cần bật{" "}
-                <strong>Dịch vụ UAC MinViewer</strong>.
+                {t.uacWarnPrefix} <strong>{t.uacWarnBold}</strong>.
               </span>
             </motion.div>
           )}
@@ -355,10 +443,10 @@ export const RemoteSessionWindow: React.FC<Props> = ({
                 <EyeOff className="w-6 h-6" />
               </div>
               <h3 className="text-[15px] font-semibold text-mv-fg">
-                Đối tác đang tạm che màn hình riêng tư
+                {t.hostPausedTitle}
               </h3>
               <p className="text-[12.5px] text-mv-secondary max-w-sm leading-relaxed">
-                Hình ảnh sẽ tự động hiển thị trở lại khi chủ máy tiếp tục chia sẻ. Bạn vẫn có thể trò chuyện hoặc truyền tệp tin.
+                {t.hostPausedDesc}
               </p>
             </motion.div>
           )}
@@ -366,28 +454,28 @@ export const RemoteSessionWindow: React.FC<Props> = ({
 
         {summary && summary.mode !== "FileTransferOnly" ? (
           <WebCodecsCanvas
-            sessionId={sessionId}
+            key={activeSessionId}
+            sessionId={activeSessionId}
             viewOnly={viewOnly}
             scaleMode={scaleMode}
             selectedMonitor={selectedMonitor}
             audioMuted={audioMuted}
             performanceMode={perfMode}
+            language={language}
           />
         ) : (
           <div className="flex-1 mv-window-shell flex flex-col items-center justify-center gap-3 text-mv-fg text-sm">
             <div className="w-12 h-12 rounded-xl bg-mv-emerald-soft border border-mv-emerald-border flex items-center justify-center text-mv-emerald-fg">
               <FolderSync className="w-6 h-6" />
             </div>
-            <span className="font-semibold text-[14px]">
-              Phiên kết nối đang ở chế độ Chỉ Truyền Tệp Tin
-            </span>
+            <span className="font-semibold text-[14px]">{t.fileOnlyTitle}</span>
             {!fileDrawerOpen && (
               <button
                 type="button"
                 onClick={() => setFileDrawerOpen(true)}
                 className="mt-1 px-4 py-2 rounded-lg mv-btn-primary text-[12.5px] font-medium cursor-pointer"
               >
-                Mở lại Trình Quản lý & Truyền Tệp
+                {t.reopenFileDrawer}
               </button>
             )}
           </div>
@@ -395,16 +483,22 @@ export const RemoteSessionWindow: React.FC<Props> = ({
 
         <FileTransferDrawer
           open={fileDrawerOpen}
-          sessionId={sessionId}
-          remoteHostname={summary?.host_info.hostname ?? "Đối tác"}
+          sessionId={activeSessionId}
+          remoteHostname={summary?.host_info.hostname ?? t.partnerFallback}
+          language={language}
           onClose={() => setFileDrawerOpen(false)}
         />
 
         <ChatWidget
           open={chatOpen}
-          peerName={summary?.host_info.hostname ?? "Đối tác"}
+          peerName={summary?.host_info.hostname ?? t.partnerFallback}
+          language={language}
           messages={messages}
-          onSend={(t) => void handleSendChat(t)}
+          peerTyping={peerTyping}
+          onTypingChange={(typing) =>
+            mvApi.sendChatTyping(activeSessionId, typing, false)
+          }
+          onSend={(msg) => void handleSendChat(msg)}
           onClose={() => setChatOpen(false)}
         />
 
@@ -429,18 +523,43 @@ export const RemoteSessionWindow: React.FC<Props> = ({
                   <XCircle className="w-5 h-5" />
                 </div>
                 <h3 className="text-[15px] font-semibold text-mv-fg">
-                  Phiên kết nối đã kết thúc
+                  {t.disconnectedTitle}
                 </h3>
                 <p className="text-[12.5px] text-mv-secondary mt-2 leading-relaxed">
                   {disconnectedReason}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => mvApi.windowClose()}
-                  className="mt-5 w-full py-2.5 rounded-lg mv-btn-primary text-[13px] font-semibold cursor-pointer"
-                >
-                  Đóng cửa sổ phiên
-                </button>
+
+                {reconnectError && (
+                  <div className="mt-3 px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg text-left">
+                    {reconnectError}
+                  </div>
+                )}
+
+                <div className="mt-5 flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    disabled={reconnecting}
+                    onClick={() => void handleReconnect()}
+                    className="flex-1 py-2.5 px-4 rounded-lg mv-btn-primary disabled:opacity-50 text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-4 h-4 ${
+                        reconnecting ? "animate-spin mv-spin-essential" : ""
+                      }`}
+                    />
+                    <span>
+                      {reconnecting ? t.reconnectingBtn : t.reconnectBtn}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reconnecting}
+                    onClick={() => mvApi.windowClose()}
+                    className="py-2.5 px-4 rounded-lg mv-btn-secondary disabled:opacity-50 text-[13px] font-medium cursor-pointer"
+                  >
+                    {t.closeWindowBtn}
+                  </button>
+                </div>
               </motion.div>
             </motion.div>
           )}
