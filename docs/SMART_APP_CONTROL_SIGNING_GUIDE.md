@@ -18,38 +18,48 @@ Khác với **SmartScreen** (cho phép bấm *More info → Run anyway* hoặc c
 > **Lưu ý**: Dịch vụ *Microsoft Trusted Signing* của Azure hiện chưa mở xác thực danh tính tại Việt Nam. Vì `MinViewer` sử dụng giấy phép **MIT** công khai trên GitHub, **SignPath Foundation** là kênh chuẩn xác nhất cung cấp chứng chỉ **OV RSA Cloud HSM** miễn phí tích hợp trực tiếp với GitHub Actions.
 
 ### Bước 2.1 — Kiểm tra điều kiện trước khi nộp đơn
-Đảm bảo kho `https://github.com/pqminh-4/MinViewer` ở chế độ **Public** và đã push các thay đổi mới nhất gồm:
+Đảm bảo kho `https://github.com/pqminh-4/MinViewer` ở chế độ **Public** và đáp ứng đầy đủ điều khoản tại `https://signpath.org/terms`:
 - Tệp `LICENSE` (MIT) ở thư mục gốc.
-- Workflow `.github/workflows/release.yml` biên dịch trực tiếp từ mã nguồn trên `windows-latest`.
-- Không commit sẵn bất kỳ tệp `.exe` đóng gói kín nào vào Git.
+- `README.md` và trang **GitHub Releases** (`https://github.com/pqminh-4/MinViewer/releases`) đều có mục **Code signing policy** kèm đúng câu: `Free code signing provided by SignPath.io, certificate by SignPath Foundation.` cùng **Team roles** và **Privacy policy**.
+- Tài khoản GitHub (`@pqminh-4`) đã bật **2FA / MFA** và thiết lập Branch Protection / Ruleset cho nhánh `main` (và tag `v*.*.*`).
+- Workflow `.github/workflows/release.yml` biên dịch trực tiếp từ mã nguồn trên GitHub-hosted runner `windows-latest` và không commit sẵn tệp `.exe` đóng gói kín nào vào Git.
+- Lưu ý về **Reputation**: SignPath Foundation yêu cầu bằng chứng uy tín công khai cho phần mềm `.exe` người dùng cuối (sao GitHub, bài viết/thảo luận cộng đồng, lượt tải, người dùng thực tế).
 
-### Bước 2.2 — Nộp đơn đăng ký dự án Open Source
-1. Truy cập trực tiếp biểu mẫu đăng ký: `https://signpath.org/apply` (điều khoản chi tiết tại `https://signpath.org/terms`).
-2. Điền thông tin dự án:
-   - **Project Name**: `MinViewer`
-   - **Repository URL**: `https://github.com/pqminh-4/MinViewer`
-   - **Homepage URL**: `https://github.com/pqminh-4/MinViewer`
-   - **Download URL**: `https://github.com/pqminh-4/MinViewer/releases`
-   - **Tagline**: `Open-source serverless P2P remote desktop tool for Windows built with Rust and Tauri v2.`
-   - **Description**: `MinViewer is an open-source peer-to-peer remote desktop application for Windows designed for secure remote support without central servers. It provides end-to-end encrypted screen sharing, input control, file transfer, clipboard sync, audio streaming, and a Windows service for UAC interaction.`
-   - **Build System**: `GitHub Actions`
-3. Xác nhận 2 ô điều khoản (Code of Conduct & xử lý dữ liệu cá nhân) và bấm gửi (biểu mẫu có tích hợp Google reCAPTCHA Enterprise nên cần thao tác trực tiếp trên trình duyệt). Thời gian xét duyệt thường từ **3–7 ngày làm việc**.
+### Bước 2.2 — Nộp đơn đăng ký dự án Open Source tại `https://signpath.org/apply`
+Biểu mẫu tại `https://signpath.org/apply` được bảo vệ bằng **Google reCAPTCHA** và yêu cầu xác nhận điều khoản pháp lý bằng danh tính/email của maintainer nên cần điền và bấm **Submit** trực tiếp trên trình duyệt:
+- **Project Name\***: `MinViewer`
+- **Repository URL\***: `https://github.com/pqminh-4/MinViewer`
+- **Homepage URL\***: `https://github.com/pqminh-4/MinViewer`
+- **Download URL**: `https://github.com/pqminh-4/MinViewer/releases`
+- **Privacy Policy URL**: `https://github.com/pqminh-4/MinViewer#privacy-policy`
+- **Wikipedia URL (optional)**: *(để trống)*
+- **Tagline\***: `Open-source serverless P2P remote desktop for Windows built with Rust and Tauri v2.`
+- **Category\***: Chọn mục gần nhất (ví dụ: *Networking* / *Utilities* / *System Tools* tùy danh sách trong form)
+- **Description\***: `MinViewer is an open-source peer-to-peer remote desktop application for Windows designed for secure remote support without central servers. It provides end-to-end encrypted screen sharing, input control, file transfer, clipboard synchronization, audio streaming, and an optional Windows UAC service.`
+- **Reputation\***: Liệt kê các liên kết chứng minh mức độ tin cậy & người dùng thực tế (ví dụ: GitHub Releases & lịch sử phát triển từ `v0.2.0` đến `v0.6.0`, số lượt tải, bài giới thiệu/thảo luận trên cộng đồng, kết quả quét VirusTotal sạch).
+- **Maintainer Type**: Chọn *Individual* / *Community* (tùy danh sách trong form)
+- **Build System\***: `GitHub Actions`
+- **First Name\*** / **Last Name\*** / **Email\***: Điền họ tên thật và email nhận thông báo kích hoạt SignPath của bạn
+- **Company Name**: *(để trống nếu là dự án cá nhân)*
+- **Primary Discovery Channel\***: Chọn nguồn bạn biết đến SignPath
+- Tick 2 ô bắt buộc: đồng ý **SignPath Foundation Code of Conduct** (hiểu chứng chỉ cấp dưới tên *SignPath Foundation*) và đồng ý **lưu trữ/xử lý dữ liệu cá nhân**, hoàn tất **reCAPTCHA** rồi bấm **Submit**. Thời gian xét duyệt thường từ **3–7 ngày làm việc**.
 
 ### Bước 2.3 — Cấu hình Project & 2 Artifact Configurations trên SignPath Portal
 Sau khi nhận email kích hoạt Organization trên `app.signpath.io`:
-1. Tạo Project với slug: `minviewer`.
-2. Liên kết **Trusted Build System** tới kho GitHub `pqminh-4/MinViewer` (chỉ cho phép nhánh/tag phát hành chạy từ `.github/workflows/release.yml`).
-3. Vào mục **Artifact Configurations** của project `minviewer`, tạo **2 cấu hình** với đúng tên slug bên dưới:
+1. Bật **MFA (2FA)** cho tài khoản SignPath và cài đặt **SignPath GitHub App** lên kho `pqminh-4/MinViewer`.
+2. Liên kết **Trusted Build System** = **GitHub.com** tới kho `pqminh-4/MinViewer` (chỉ cho phép chạy từ `.github/workflows/release.yml` trên tag `v*.*.*` / nhánh `main`).
+3. Tạo Project với slug: `minviewer`.
+4. Vào mục **Artifact Configurations** của project `minviewer`, tạo **2 cấu hình** với đúng tên slug bên dưới (đã cấu hình ràng buộc cả `product-name="MinViewer"` lẫn `product-version="${version}"`):
    - **Slug 1**: `inner-binaries` → Sao chép toàn bộ nội dung từ tệp `.signpath/artifact-configuration-inner.xml` dán vào.
    - **Slug 2**: `setup-installer` → Sao chép toàn bộ nội dung từ tệp `.signpath/artifact-configuration-setup.xml` dán vào.
-4. Tạo **CI User** trong SignPath và sao chép **API Token** (gán quyền *Submitter* cho cả Signing Policy `test-signing` và `release-signing`).
+5. Tạo **CI User** trong SignPath và sao chép **API Token** (gán quyền *Submitter* cho Signing Policy `test-signing` và `release-signing`; tài khoản maintainer chính giữ quyền *Approver*).
 
 ### Bước 2.4 — Khai báo Biến & Secret trên GitHub Repository
 Vào **GitHub Repository → Settings → Secrets and variables → Actions**:
 
 1. Tab **Secrets** → **New repository secret**:
    - `SIGNPATH_API_TOKEN`: `<API Token của CI User trên SignPath>`
-   - `MV_UPDATER_SIGNING_KEY`: `<Khóa bí mật Ed25519 từ .keys/updater-signing.key>`
+   - `MV_UPDATER_SIGNING_KEY`: `<Khóa bí mật Ed25519 từ .keys/updater-signing.key>` (đã có sẵn)
 2. Tab **Variables** → **New repository variable**:
    - `SIGNPATH_ORGANIZATION_ID`: `<GUID Organization ID trên SignPath>`
    - `SIGNPATH_PROJECT_SLUG`: `minviewer`
@@ -59,9 +69,9 @@ Vào **GitHub Repository → Settings → Secrets and variables → Actions**:
 
 Từ thời điểm này, mỗi khi bạn chạy:
 ```powershell
-pnpm run release:publish 0.2.2
+pnpm run release:publish 0.6.1
 ```
-GitHub Actions sẽ tự động build sạch, gửi ký **Lượt 1** (`minviewer.exe` + `mv-uninstall.exe`), nén Zlib đóng gói `Setup.exe`, gửi ký **Lượt 2** (`MinViewer_0.2.2_x64-setup.exe`), sau đó mới băm `BLAKE3 + Ed25519` vào `latest.json`, kiểm định 6 bước bằng `-StrictAuthenticode` và xuất bản lên GitHub Releases!
+GitHub Actions sẽ tự động build sạch, gửi ký **Lượt 1** (`minviewer.exe` + `mv-uninstall.exe`, chờ bạn bấm **Approve** trên `app.signpath.io` tối đa 30 phút), nén Zlib đóng gói `Setup.exe`, gửi ký **Lượt 2** (`MinViewer_0.6.1_x64-setup.exe`, chờ bấm **Approve** lần 2), sau đó mới băm `BLAKE3 + Ed25519` vào `latest.json`, kiểm định 6 bước bằng `-StrictAuthenticode` và xuất bản lên GitHub Releases kèm sẵn mục **Code signing policy**!
 
 ---
 

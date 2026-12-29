@@ -111,8 +111,10 @@ foreach ($pe in $PeTargets) {
         Add-Fail "${leaf}: Missing PE VERSIONINFO fields: $($missingFields -join ', ')"
     } elseif ($vi.ProductName -ne "MinViewer") {
         Add-Fail "${leaf}: ProductName is '$($vi.ProductName)', expected 'MinViewer' (must match .signpath/*.xml)"
+    } elseif ($vi.ProductVersion -ne $Ver) {
+        Add-Fail "${leaf}: ProductVersion is '$($vi.ProductVersion)', expected '$Ver' (must match SignPath product-version restriction)"
     } else {
-        Add-Pass "${leaf}: ProductName='$($vi.ProductName)', Company='$($vi.CompanyName)', FileVersion='$($vi.FileVersion)'"
+        Add-Pass "${leaf}: ProductName='$($vi.ProductName)', ProductVersion='$($vi.ProductVersion)', Company='$($vi.CompanyName)', FileVersion='$($vi.FileVersion)'"
     }
 }
 

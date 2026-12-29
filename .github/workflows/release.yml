@@ -142,7 +142,10 @@ jobs:
           signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
           artifact-configuration-slug: "inner-binaries"
           github-artifact-id: "${{ steps.upload_inner.outputs.artifact-id }}"
+          parameters: |
+            version: ${{ toJSON(steps.meta.outputs.version) }}
           wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: "1800"
           output-artifact-directory: "${{ runner.temp }}/signed-inner"
 
       - name: Restore signed inner binaries into target/release
@@ -186,7 +189,10 @@ jobs:
           signing-policy-slug: "${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
           artifact-configuration-slug: "setup-installer"
           github-artifact-id: "${{ steps.upload_setup.outputs.artifact-id }}"
+          parameters: |
+            version: ${{ toJSON(steps.meta.outputs.version) }}
           wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: "1800"
           output-artifact-directory: "${{ runner.temp }}/signed-setup"
 
       - name: Restore signed Setup installer into release/
@@ -234,6 +240,17 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          body: |
+            **MinViewer ${{ steps.meta.outputs.tag }}** — Open-source serverless P2P remote desktop for Windows (Rust + Tauri v2).
+
+            ### Downloads
+            - `MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe` — Personalized Windows installer (includes uninstaller & optional UAC service).
+            - `MinViewer_${{ steps.meta.outputs.version }}_x64_Portable.exe` — Standalone portable executable.
+            - `latest.json` — Ed25519 + BLAKE3 auto-update manifest.
+
+            ### Code signing policy
+            Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+            See the full [Code signing policy & Privacy policy](https://github.com/pqminh-4/MinViewer#code-signing-policy).
           files: |
             release/MinViewer_${{ steps.meta.outputs.version }}_x64-setup.exe
             release/MinViewer_${{ steps.meta.outputs.version }}_x64_Portable.exe

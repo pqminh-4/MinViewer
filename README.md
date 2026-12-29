@@ -10,6 +10,8 @@
 
 ---
 
+**MinViewer** is an open-source (MIT) serverless peer-to-peer (P2P) remote desktop application for Windows built with **Rust** and **Tauri v2**. It provides end-to-end encrypted screen sharing (`QUIC TLS 1.3` + `SPAKE2`), multi-monitor mouse/keyboard control, parallel `BLAKE3`-verified file transfers, clipboard synchronization, system audio streaming, and an optional Windows UAC service—without requiring central relay infrastructure.
+
 **MinViewer** là phần mềm điều khiển máy tính từ xa hiệu năng cao kết hợp sự đơn giản trực quan của **UltraViewer**, bộ công cụ chuyên nghiệp của **TeamViewer**, và kiến trúc lõi gốc **Rust + Tauri v2** như **RustDesk**, hoạt động **100% P2P không cần thuê hay vận hành máy chủ trung gian**.
 
 ## Kiến trúc Cốt lõi
@@ -60,9 +62,18 @@ Bộ cài hoàn chỉnh nằm tại `release\MinViewer_<version>_x64-setup.exe`,
    GitHub Actions (`.github/workflows/release.yml`) sẽ tự động kiểm thử, biên dịch sạch, ký số **Windows Authenticode 2 tầng** (qua SignPath Cloud HSM khi đã cấu hình `SIGNPATH_ORGANIZATION_ID` + `SIGNPATH_API_TOKEN`), ký `Ed25519 + BLAKE3` lên `latest.json`, kiểm định 6 tiêu chí bảo mật (`pnpm run verify:security`) và xuất bản lên GitHub Releases.
    - Xem hướng dẫn chi tiết xử lý **Windows 11 Smart App Control**, đăng ký chứng chỉ miễn phí **SignPath Foundation** và nộp mẫu **Microsoft WDSI** tại: [`docs/SMART_APP_CONTROL_SIGNING_GUIDE.md`](docs/SMART_APP_CONTROL_SIGNING_GUIDE.md).
 
+## Installation & Uninstallation
+
+- **Installer (`MinViewer_<version>_x64-setup.exe`)**: Installs MinViewer to the user-selected folder and optionally registers the `MinViewerService` UAC helper and Start-with-Windows entry only when explicitly selected by the user.
+- **Portable (`MinViewer_<version>_x64_Portable.exe`)**: Runs directly without modifying system installation folders or installing Windows services.
+- **Uninstallation**: Open **Windows Settings → Apps → Installed apps → MinViewer → Uninstall**, or run the bundled `mv-uninstall.exe` inside the installation directory to cleanly remove the application, shortcuts, startup entry, and optional Windows service.
+
 ## Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- All official Windows release binaries are built automatically from public source commits on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) and require manual approval per release before signing inside SignPath's Hardware Security Module (HSM).
+- Signing metadata restrictions enforce `ProductName="MinViewer"` and consistent `ProductVersion` across all signed executables (see [`.signpath/`](.signpath/)).
 
 ### Team roles
 - **Committers & Reviewers**: [@pqminh-4](https://github.com/pqminh-4)
@@ -71,5 +82,5 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 ### Privacy policy
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-- MinViewer does not collect analytics, telemetry, or personal user data.
+- MinViewer does not collect analytics, telemetry, crash reports, or personal user data.
 - Peer-to-peer remote desktop connections (using encrypted QUIC/iroh, optional LAN discovery, optional BitTorrent Mainline DHT BEP-44 lookup, and STUN/relay fallback) and update checks against GitHub Releases (`https://github.com/pqminh-4/MinViewer/releases`) only transmit network traffic required for user-initiated functionality and can be configured or disabled in application settings.
