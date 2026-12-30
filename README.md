@@ -84,3 +84,6 @@ This program will not transfer any information to other networked systems unless
 
 - MinViewer does not collect analytics, telemetry, crash reports, or personal user data.
 - Peer-to-peer remote desktop connections (using encrypted QUIC/iroh, optional LAN discovery, optional BitTorrent Mainline DHT BEP-44 lookup, and STUN/relay fallback) and update checks against GitHub Releases (`https://github.com/pqminh-4/MinViewer/releases`) only transmit network traffic required for user-initiated functionality and can be configured or disabled in application settings.
+
+### Security policy
+- For vulnerability reporting, supported versions, and an overview of MinViewer's cryptographic and OS-isolation controls, see [`SECURITY.md`](SECURITY.md).
