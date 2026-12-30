@@ -53,6 +53,7 @@ jobs:
         env:
           SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          REQUIRE_SIGNPATH_ON_TAG: ${{ vars.REQUIRE_SIGNPATH_ON_TAG }}
           GH_REF_TYPE: ${{ github.ref_type }}
           GH_REF_NAME: ${{ github.ref_name }}
         run: |
@@ -71,16 +72,22 @@ jobs:
           if ($HasSignPath) {
             Write-Host "SignPath Cloud HSM Authenticode signing is ENABLED (Org: $env:SIGNPATH_ORG_ID)." -ForegroundColor Green
           } else {
+            if ($env:GH_REF_TYPE -eq "tag" -and $env:REQUIRE_SIGNPATH_ON_TAG -eq "true") {
+              throw "REQUIRE_SIGNPATH_ON_TAG=true but SIGNPATH_ORGANIZATION_ID / SIGNPATH_API_TOKEN are missing!"
+            }
             Write-Warning "SignPath variables (SIGNPATH_ORGANIZATION_ID / SIGNPATH_API_TOKEN) are not set yet. Building without Authenticode HSM signature."
           }
 
-      - name: Build frontend bundles (dist & dist-installer)
+      - name: Typecheck & build frontend bundles (dist & dist-installer)
         run: |
+          pnpm run typecheck
           pnpm run build
           pnpm run build:installer-ui
 
-      - name: Run automated test suite
-        run: cargo test --workspace
+      - name: Run Clippy lint & automated test suite
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Check if signed release assets are already published
         id: check_rel

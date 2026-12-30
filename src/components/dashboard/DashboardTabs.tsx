@@ -22,6 +22,8 @@ import {
   Moon,
   Palette,
   PanelBottomClose,
+  Pencil,
+  Plus,
   Power,
   RefreshCw,
   Rocket,
@@ -68,6 +70,12 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
 }) => {
   const [filter, setFilter] = useState<"all" | "fav">("all");
   const [query, setQuery] = useState("");
+  const [peerModal, setPeerModal] = useState<{
+    mode: "add" | "edit";
+    partnerId: string;
+    alias: string;
+    error: string | null;
+  } | null>(null);
   const allPeers = snapshot?.settings.saved_peers ?? [];
   const favCount = allPeers.filter((p) => p.is_favorite).length;
   const t = APP_TEXT[language].contacts;
@@ -86,6 +94,26 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
     );
   }, [allPeers, filter, query]);
 
+  const handleSavePeerModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!peerModal) return;
+    const digits = peerModal.partnerId.replace(/\D/g, "");
+    if (digits.length !== 9) {
+      setPeerModal({ ...peerModal, error: t.errInvalidPeerId });
+      return;
+    }
+    try {
+      const updated = await mvApi.upsertSavedPeer(
+        digits,
+        peerModal.alias.trim() || formatPartnerIdDisplay(digits)
+      );
+      onUpdateSavedPeers(updated);
+      setPeerModal(null);
+    } catch (err) {
+      setPeerModal({ ...peerModal, error: String(err) });
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -96,15 +124,33 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
           <p className="text-[12.5px] text-mv-secondary mt-0.5">{t.sub}</p>
         </div>
 
-        <SegmentedControl
-          size="xs"
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { value: "all", label: t.all(allPeers.length) },
-            { value: "fav", label: t.fav(favCount) },
-          ]}
-        />
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setPeerModal({
+                mode: "add",
+                partnerId: "",
+                alias: "",
+                error: null,
+              })
+            }
+            className="px-3 py-1.5 rounded-lg mv-btn-primary text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{t.addBtn}</span>
+          </button>
+
+          <SegmentedControl
+            size="xs"
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: "all", label: t.all(allPeers.length) },
+              { value: "fav", label: t.fav(favCount) },
+            ]}
+          />
+        </div>
       </div>
 
       {allPeers.length > 0 && (
@@ -173,6 +219,21 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
+                  onClick={() =>
+                    setPeerModal({
+                      mode: "edit",
+                      partnerId: formatPartnerIdDisplay(peer.partner_id),
+                      alias: peer.alias || peer.hostname,
+                      error: null,
+                    })
+                  }
+                  className="p-1.5 rounded-lg text-mv-muted hover:text-mv-fg hover:bg-mv-hover transition-colors cursor-pointer"
+                  title={t.editAliasTooltip}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
                   onClick={async () => {
                     const updated = await mvApi.toggleFavoritePeer(
                       peer.partner_id
@@ -214,6 +275,85 @@ export const ContactsTab: React.FC<ContactsTabProps> = ({
               </div>
             </StudioCard>
           ))}
+        </div>
+      )}
+
+      {/* Modal Thêm thiết bị / Đổi tên gợi nhớ Danh bạ (P2-09) */}
+      {peerModal && (
+        <div className="fixed inset-0 z-50 mv-modal-backdrop flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSavePeerModal(e)}
+            className="w-full max-w-md rounded-xl mv-surface-floating p-5 space-y-4"
+          >
+            <h3 className="text-[14.5px] font-semibold text-mv-fg">
+              {peerModal.mode === "add" ? t.addModalTitle : t.editModalTitle}
+            </h3>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[12px] font-medium text-mv-secondary mb-1">
+                  {APP_TEXT[language].home.partnerIdLabel}
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={peerModal.mode === "edit"}
+                  value={peerModal.partnerId}
+                  onChange={(e) =>
+                    setPeerModal({
+                      ...peerModal,
+                      partnerId: formatPartnerIdDisplay(e.target.value),
+                      error: null,
+                    })
+                  }
+                  placeholder="842 915 307"
+                  className="w-full px-3 py-2 rounded-lg mv-input font-mono text-[14px] text-mv-fg disabled:opacity-60"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium text-mv-secondary mb-1">
+                  {t.aliasLabel}
+                </label>
+                <input
+                  autoFocus
+                  type="text"
+                  value={peerModal.alias}
+                  onChange={(e) =>
+                    setPeerModal({
+                      ...peerModal,
+                      alias: e.target.value,
+                      error: null,
+                    })
+                  }
+                  placeholder={t.aliasPlaceholder}
+                  className="w-full px-3 py-2 rounded-lg mv-input text-[13px] text-mv-fg"
+                />
+              </div>
+
+              {peerModal.error && (
+                <div className="px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg">
+                  {peerModal.error}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPeerModal(null)}
+                className="px-3.5 py-1.5 rounded-lg mv-btn-secondary text-[12.5px] font-medium cursor-pointer"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded-lg mv-btn-primary text-[12.5px] font-semibold cursor-pointer"
+              >
+                {t.savePeerBtn}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
@@ -273,7 +413,13 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
           </StudioBadge>
         </div>
 
-        <div className="space-y-4 pt-1">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSubmitFileTransfer();
+          }}
+          className="space-y-4 pt-1"
+        >
           <div>
             <label
               htmlFor="ft-id-input"
@@ -336,32 +482,31 @@ export const QuickTransferTab: React.FC<QuickTransferTabProps> = ({
               </button>
             </div>
           </div>
-        </div>
 
-        {connectError && (
-          <div className="px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg">
-            {connectError}
-          </div>
-        )}
-
-        <button
-          type="button"
-          disabled={connecting}
-          onClick={onSubmitFileTransfer}
-          className="w-full py-2.5 rounded-lg mv-btn-primary disabled:opacity-50 text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
-        >
-          {connecting ? (
-            <>
-              <RefreshCw className="w-4 h-4 animate-spin mv-spin-essential" />
-              <span>{t.connectingBtn}</span>
-            </>
-          ) : (
-            <>
-              <span>{t.openBtn}</span>
-              <ArrowRight className="w-4 h-4" />
-            </>
+          {connectError && (
+            <div className="px-3 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg">
+              {connectError}
+            </div>
           )}
-        </button>
+
+          <button
+            type="submit"
+            disabled={connecting}
+            className="w-full py-2.5 rounded-lg mv-btn-primary disabled:opacity-50 text-[13px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            {connecting ? (
+              <>
+                <RefreshCw className="w-4 h-4 animate-spin mv-spin-essential" />
+                <span>{t.connectingBtn}</span>
+              </>
+            ) : (
+              <>
+                <span>{t.openBtn}</span>
+                <ArrowRight className="w-4 h-4" />
+              </>
+            )}
+          </button>
+        </form>
 
         <div className="pt-3 border-t border-mv-subtle flex items-center justify-between text-[11.5px] text-mv-muted">
           <span className="flex items-center gap-1.5">
@@ -443,7 +588,8 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    // Trì hoãn thu hồi Blob URL để WebView2 tải xuống xong không bị hủy ngẫu nhiên (P2-10)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
   const handleConfirmClear = async () => {
@@ -553,6 +699,8 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
             {filteredLogs.map((log) => {
               const incoming = log.event_type.startsWith("INCOMING");
               const isUpdate = log.event_type === "SOFTWARE_UPDATE";
+              const isAuthFail = log.event_type === "AUTH_FAILED";
+              const isEnded = log.event_type === "SESSION_ENDED";
               return (
                 <div
                   key={log.id}
@@ -561,10 +709,22 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                   <div className="col-span-2">
                     <StudioBadge
                       tone={
-                        isUpdate ? "emerald" : incoming ? "amber" : "accent"
+                        isAuthFail
+                          ? "danger"
+                          : isEnded
+                          ? "neutral"
+                          : isUpdate
+                          ? "emerald"
+                          : incoming
+                          ? "amber"
+                          : "accent"
                       }
                     >
-                      {isUpdate
+                      {isAuthFail
+                        ? t.badgeAuthFailed
+                        : isEnded
+                        ? t.badgeEnded
+                        : isUpdate
                         ? t.badgeUpdate
                         : incoming
                         ? t.badgeIncoming
@@ -780,20 +940,33 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </div>
             </div>
 
-            {hw?.low_spec_reason && perfMode !== "low_spec" && (
-              <div className="px-3.5 py-2.5 rounded-lg bg-mv-amber-soft border border-mv-amber-border text-[12px] text-mv-amber-fg flex items-center justify-between gap-3">
-                <span>{hw.low_spec_reason}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSaveSettings({ performance_mode: "low_spec" })
-                  }
-                  className="px-2.5 py-1 rounded-md mv-btn-primary text-[11.5px] font-medium shrink-0 cursor-pointer"
-                >
-                  {t.applyNow}
-                </button>
-              </div>
-            )}
+            {(hw?.low_spec_reason || (hw?.low_spec_reason_codes?.length ?? 0) > 0) &&
+              perfMode !== "low_spec" && (
+                <div className="px-3.5 py-2.5 rounded-lg bg-mv-amber-soft border border-mv-amber-border text-[12px] text-mv-amber-fg flex items-center justify-between gap-3">
+                  <span>
+                    {hw?.low_spec_reason_codes &&
+                    hw.low_spec_reason_codes.length > 0
+                      ? `${t.lowSpecCodes.prefix} ${hw.low_spec_reason_codes
+                          .map(
+                            (c) =>
+                              t.lowSpecCodes[
+                                c as keyof typeof t.lowSpecCodes
+                              ] ?? c
+                          )
+                          .join(" • ")}.`
+                      : hw?.low_spec_reason}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSaveSettings({ performance_mode: "low_spec" })
+                    }
+                    className="px-2.5 py-1 rounded-md mv-btn-primary text-[11.5px] font-medium shrink-0 cursor-pointer"
+                  >
+                    {t.applyNow}
+                  </button>
+                </div>
+              )}
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {(["full", "balanced", "low_spec"] as PerformanceMode[]).map(
@@ -1051,10 +1224,16 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               </div>
             </div>
 
-            {autostartBlockedReason && (
+            {(autostartBlockedReason || snapshot.autostart_blocked_reason_code) && (
               <div className="px-3.5 py-2.5 rounded-lg bg-mv-amber-soft border border-mv-amber-border text-mv-amber-fg text-[12px] flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{autostartBlockedReason}</span>
+                <span>
+                  {snapshot.autostart_blocked_reason_code
+                    ? t.autostartBlockedCodes[
+                        snapshot.autostart_blocked_reason_code as keyof typeof t.autostartBlockedCodes
+                      ] ?? autostartBlockedReason
+                    : autostartBlockedReason}
+                </span>
               </div>
             )}
 
@@ -1307,6 +1486,92 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               {unattendedStatusMsg}
             </div>
           )}
+
+          {/* Ghi chú minh bạch về phạm vi Pre-login Unattended (P1-12) */}
+          <div className="px-3.5 py-2.5 rounded-lg mv-surface-recessed text-[11.5px] text-mv-secondary leading-relaxed">
+            {t.unattendedPreloginNote}
+          </div>
+
+          {/* Kiểm soát Truy cập, Hộp thoại Chấp thuận 30s & Danh sách chặn Partner ID (P1-12) */}
+          <div className="pt-3 border-t border-mv-subtle space-y-3">
+            <h3 className="text-[13.5px] font-semibold text-mv-fg">
+              {t.accessControlHeading}
+            </h3>
+
+            <div className="divide-y divide-mv-subtle rounded-xl mv-surface-recessed">
+              <div className="p-3.5 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-[13px] font-medium text-mv-fg">
+                    {t.acceptIncomingTitle}
+                  </div>
+                  <div className="text-[12px] text-mv-secondary mt-0.5">
+                    {t.acceptIncomingDesc}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={snapshot.settings.accept_incoming_connections ?? true}
+                  label={t.acceptIncomingTitle}
+                  onChange={(checked) =>
+                    onSaveSettings({ accept_incoming_connections: checked })
+                  }
+                />
+              </div>
+
+              <div className="p-3.5 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-[13px] font-medium text-mv-fg">
+                    {t.requireApprovalTitle}
+                  </div>
+                  <div className="text-[12px] text-mv-secondary mt-0.5">
+                    {t.requireApprovalDesc}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={snapshot.settings.require_interactive_approval ?? false}
+                  label={t.requireApprovalTitle}
+                  onChange={(checked) =>
+                    onSaveSettings({ require_interactive_approval: checked })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl mv-surface-recessed space-y-2">
+              <div className="text-[12px] font-semibold text-mv-secondary">
+                {t.blockedIdsHeading} (
+                {(snapshot.settings.blocked_partner_ids ?? []).length})
+              </div>
+              {(snapshot.settings.blocked_partner_ids ?? []).length === 0 ? (
+                <div className="text-[12px] text-mv-muted">
+                  {t.blockedIdsEmpty}
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {(snapshot.settings.blocked_partner_ids ?? []).map((bid) => (
+                    <div
+                      key={bid}
+                      className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-mv-panel border border-mv-subtle text-[12px] font-mono text-mv-fg"
+                    >
+                      <span>{formatPartnerIdDisplay(bid)}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSaveSettings({
+                            blocked_partner_ids: (
+                              snapshot.settings.blocked_partner_ids ?? []
+                            ).filter((x) => x !== bid),
+                          })
+                        }
+                        className="text-[11px] font-sans font-medium text-mv-danger-fg hover:underline cursor-pointer"
+                      >
+                        {t.unblockBtn}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </StudioCard>
       )}
 
@@ -1337,7 +1602,7 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="p-3.5 rounded-xl mv-surface-recessed flex items-center justify-between gap-3">
               <div>
                 <div className="text-[12.5px] font-semibold text-mv-fg">
@@ -1372,25 +1637,59 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               />
             </div>
 
-            <div className="p-3.5 rounded-xl mv-surface-recessed flex flex-col justify-between gap-1.5">
-              <label className="text-[11.5px] font-medium text-mv-secondary">
-                {t.preferredCodecLabel}
-              </label>
-              <select
-                value={snapshot.settings.preferred_codec}
-                onChange={(e) =>
-                  onSaveSettings({
-                    preferred_codec:
-                      e.target.value as AppSettings["preferred_codec"],
-                  })
+            <div className="p-3.5 rounded-xl mv-surface-recessed flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[12.5px] font-semibold text-mv-fg">
+                  {t.dhtTitle}
+                </div>
+                <div className="text-[11.5px] text-mv-secondary mt-0.5">
+                  {t.dhtSub}
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={snapshot.settings.enable_dht_discovery ?? true}
+                onChange={(checked) =>
+                  onSaveSettings({ enable_dht_discovery: checked })
                 }
-                className="w-full px-2.5 py-1.5 rounded-lg mv-input text-[12px] font-medium text-mv-fg"
-              >
-                <option value="DirtyTilesJpeg">{t.codecJpegOpt}</option>
-                <option value="DirtyTilesLz4">{t.codecLz4Opt}</option>
-                <option value="H264AnnexB">{t.codecH264Opt}</option>
-              </select>
+              />
             </div>
+
+            <div className="p-3.5 rounded-xl mv-surface-recessed flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[12.5px] font-semibold text-mv-fg">
+                  {t.stunTitle}
+                </div>
+                <div className="text-[11.5px] text-mv-secondary mt-0.5">
+                  {t.stunSub}
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={snapshot.settings.enable_stun_probe ?? true}
+                onChange={(checked) =>
+                  onSaveSettings({ enable_stun_probe: checked })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl mv-surface-recessed flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <label className="text-[12.5px] font-medium text-mv-fg">
+              {t.preferredCodecLabel}
+            </label>
+            <select
+              value={snapshot.settings.preferred_codec}
+              onChange={(e) =>
+                onSaveSettings({
+                  preferred_codec:
+                    e.target.value as AppSettings["preferred_codec"],
+                })
+              }
+              className="w-full sm:w-80 px-2.5 py-1.5 rounded-lg mv-input text-[12px] font-medium text-mv-fg"
+            >
+              <option value="DirtyTilesJpeg">{t.codecJpegOpt}</option>
+              <option value="DirtyTilesLz4">{t.codecLz4Opt}</option>
+              <option value="H264AnnexB">{t.codecH264Opt}</option>
+            </select>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12.5px]">
@@ -1398,9 +1697,14 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
               <div className="text-[11px] font-medium text-mv-muted">
                 {t.natTypeLabel}
               </div>
-              <div className="font-mono font-semibold mt-1 text-mv-emerald-fg flex items-center gap-1.5">
+              <div className="font-semibold mt-1 text-mv-emerald-fg flex items-center gap-1.5">
                 <StatusDot color="emerald" size="xs" />
-                <span>{snapshot.diagnostics?.topology ?? t.checkingLabel}</span>
+                <span>
+                  {snapshot.diagnostics?.topology
+                    ? t.natTopologyLabels[snapshot.diagnostics.topology] ??
+                      snapshot.diagnostics.topology
+                    : t.checkingLabel}
+                </span>
               </div>
             </div>
 

@@ -5,7 +5,8 @@ pub mod nat_probe;
 
 pub use dht_slot::MainlineDhtDirectory;
 pub use endpoint::{
-    NodeConfig, P2pNode, VerifiedHostSession, VerifiedViewerSession,
+    IncomingApprovalRequest, IncomingAuthFailure, NodeConfig, P2pNode, VerifiedHostSession,
+    VerifiedViewerSession,
 };
 pub use lan_mdns::LanDiscoveryService;
 pub use nat_probe::{probe_network_diagnostics, NatTopology, NetworkDiagnostics};

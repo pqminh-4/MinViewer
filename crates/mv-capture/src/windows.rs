@@ -125,9 +125,9 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorDescriptor> {
             index,
             id_name: id_name.clone(),
             friendly_name: if raw_friendly.is_empty() {
-                format!("Màn hình {}", index + 1)
+                format!("Display {}", index + 1)
             } else {
-                format!("Màn hình {} ({})", index + 1, raw_friendly)
+                format!("Display {} ({})", index + 1, raw_friendly)
             },
             width: devmode.dmPelsWidth,
             height: devmode.dmPelsHeight,
@@ -154,7 +154,7 @@ pub fn enumerate_windows_monitors() -> Vec<MonitorDescriptor> {
         list.push(MonitorDescriptor {
             index: 0,
             id_name: "\\\\.\\DISPLAY1".into(),
-            friendly_name: "Màn hình chính".into(),
+            friendly_name: "Primary Display".into(),
             width: vw,
             height: vh,
             virtual_x: vx,

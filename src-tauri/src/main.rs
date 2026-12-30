@@ -71,6 +71,11 @@ fn main() {
         }
     }
 
+    // 5.5 Chờ tiến trình cũ thoát hẳn nếu được khởi chạy lại sau tự nâng cấp Portable (`--wait-pid <pid>`)
+    if let Some(pid) = parse_wait_pid_arg(&args) {
+        wait_for_previous_process_exit(pid, 8_000);
+    }
+
     // 6. Dọn dẹp tệp sao lưu `.old` (sau khi bản Portable tự nâng cấp) và bộ cài tạm cũ
     mv_updater::cleanup_updater_artifacts_on_startup();
 
@@ -111,3 +116,28 @@ fn ensure_writable_webview2_data_dir() {
         }
     }
 }
+
+fn parse_wait_pid_arg(args: &[String]) -> Option<u32> {
+    args.iter()
+        .position(|a| a == "--wait-pid")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|&pid| pid > 0 && pid != std::process::id())
+}
+
+#[cfg(windows)]
+fn wait_for_previous_process_exit(pid: u32, timeout_ms: u32) {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_previous_process_exit(_pid: u32, _timeout_ms: u32) {}

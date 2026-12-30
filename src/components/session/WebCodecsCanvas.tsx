@@ -3,7 +3,12 @@ import { APP_TEXT, type AppLang } from "../../lib/i18n";
 import { mvApi } from "../../lib/tauriBridge";
 import { mapDomCodeToWinScancode } from "../../lib/scancodes";
 import { RemoteAudioPlayer } from "../../lib/audioPlayer";
-import type { InputEvent, MouseBtn, PerformanceMode } from "../../types/protocol";
+import type {
+  InputEvent,
+  MouseBtn,
+  PerformanceMode,
+  VideoCodec,
+} from "../../types/protocol";
 
 interface CursorBitmapEntry {
   bitmap: ImageBitmap;
@@ -19,9 +24,11 @@ interface Props {
   scaleMode: "fit" | "original";
   selectedMonitor: number | null;
   audioMuted: boolean;
+  audioVolume?: number;
   performanceMode?: PerformanceMode;
   language?: AppLang;
   onResolutionChange?: (w: number, h: number) => void;
+  onCodecFallback?: (fallback: VideoCodec) => void;
 }
 
 /**
@@ -68,9 +75,11 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   scaleMode,
   selectedMonitor,
   audioMuted,
+  audioVolume = 0.9,
   performanceMode = "balanced",
   language = "vi",
   onResolutionChange,
+  onCodecFallback,
 }) => {
   const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cursorCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -80,9 +89,15 @@ export const WebCodecsCanvas: React.FC<Props> = ({
     w: 1920,
     h: 1080,
   });
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({
+    w: 1280,
+    h: 720,
+  });
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
 
   const audioPlayerRef = useRef<RemoteAudioPlayer | null>(null);
+  const onCodecFallbackRef = useRef(onCodecFallback);
+  onCodecFallbackRef.current = onCodecFallback;
   const cursorShapesRef = useRef<Map<string, CursorBitmapEntry>>(new Map());
   const cursorPosRef = useRef<{
     x: number;
@@ -113,15 +128,62 @@ export const WebCodecsCanvas: React.FC<Props> = ({
   }, [audioMuted]);
 
   useEffect(() => {
+    audioPlayerRef.current?.setVolume(audioVolume);
+  }, [audioVolume]);
+
+  // Theo dõi chính xác kích thước vùng chứa cho chế độ `fit` (không méo tỷ lệ trên màn Ultrawide/dọc — P2-02)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setContainerSize({ w: rect.width, h: rect.height });
+      }
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
     const audioPlayer = new RemoteAudioPlayer();
     audioPlayer.setMuted(audioMuted);
+    audioPlayer.setVolume(audioVolume);
     audioPlayerRef.current = audioPlayer;
 
     let h264Decoder: VideoDecoder | null = null;
     let configuredCodec = "";
     let configuredDims = "";
     let awaitingKeyframe = true;
+    let h264ErrorCount = 0;
+    let h264FallbackTriggered = false;
+    let pendingTileJobs = 0;
     let disposed = false;
+
+    const closeH264Decoder = () => {
+      if (h264Decoder) {
+        try {
+          if (h264Decoder.state !== "closed") {
+            h264Decoder.close();
+          }
+        } catch {
+          // ignore
+        }
+        h264Decoder = null;
+        configuredCodec = "";
+        configuredDims = "";
+      }
+    };
+
+    const triggerH264Fallback = () => {
+      if (h264FallbackTriggered || disposed) return;
+      h264FallbackTriggered = true;
+      closeH264Decoder();
+      void mvApi.setCodec(sessionId, "DirtyTilesJpeg");
+      onCodecFallbackRef.current?.("DirtyTilesJpeg");
+    };
 
     // Hàng đợi tuần tự đảm bảo các khung DirtyTilesJpeg luôn vẽ đúng thứ tự `seq`
     let tileRenderChain: Promise<void> = Promise.resolve();
@@ -200,6 +262,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
 
       if (codecId === 0x01) {
         ensureCanvasDimensions(frameW, frameH);
+        if (!("VideoDecoder" in window)) {
+          triggerH264Fallback();
+          return;
+        }
         if ("VideoDecoder" in window) {
           const nalSlice = bytes.subarray(12);
           const dimKey = `${frameW}x${frameH}`;
@@ -225,6 +291,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
                     videoFrame.close();
                     return;
                   }
+                  h264ErrorCount = 0;
                   const vc = videoCanvasRef.current;
                   const ctx = vc?.getContext("2d", { alpha: false });
                   if (ctx && vc) {
@@ -238,7 +305,12 @@ export const WebCodecsCanvas: React.FC<Props> = ({
                 error: () => {
                   awaitingKeyframe = true;
                   configuredCodec = "";
-                  void mvApi.requestKeyframe(sessionId);
+                  h264ErrorCount += 1;
+                  if (h264ErrorCount >= 2) {
+                    triggerH264Fallback();
+                  } else {
+                    void mvApi.requestKeyframe(sessionId);
+                  }
                 },
               });
             }
@@ -263,6 +335,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
                 awaitingKeyframe = false;
               } catch {
                 awaitingKeyframe = true;
+                h264ErrorCount += 1;
+                if (h264ErrorCount >= 2) {
+                  triggerH264Fallback();
+                }
                 return;
               }
             }
@@ -283,11 +359,22 @@ export const WebCodecsCanvas: React.FC<Props> = ({
               awaitingKeyframe = false;
             } catch {
               awaitingKeyframe = true;
-              void mvApi.requestKeyframe(sessionId);
+              h264ErrorCount += 1;
+              if (h264ErrorCount >= 2) {
+                triggerH264Fallback();
+              } else {
+                void mvApi.requestKeyframe(sessionId);
+              }
             }
           }
         }
       } else if (codecId === 0x02) {
+        // Giải phóng H.264 VideoDecoder ngay khi đã chuyển sang Tiles (P1-09)
+        closeH264Decoder();
+        // Giới hạn tối đa 2 khung delta chờ giải mã để chống tích tụ độ trễ & RAM ImageBitmap trên máy yếu (P1-09)
+        if (!isKeyframe && pendingTileJobs >= 2) {
+          return;
+        }
         let offset = 12;
         const jobs: Array<Promise<{ x: number; y: number; bmp: ImageBitmap } | null>> = [];
 
@@ -312,6 +399,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
         }
 
         if (jobs.length > 0) {
+          pendingTileJobs += 1;
           const decodeAll = Promise.all(jobs);
           tileRenderChain = tileRenderChain
             .then(async () => {
@@ -341,9 +429,16 @@ export const WebCodecsCanvas: React.FC<Props> = ({
                 setHasFirstFrame(true);
               }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              pendingTileJobs = Math.max(0, pendingTileJobs - 1);
+            });
         }
       } else if (codecId === 0x03) {
+        closeH264Decoder();
+        if (!isKeyframe && pendingTileJobs >= 2) {
+          return;
+        }
         // Opcode 0x03: DirtyTilesLz4 đã được giải nén sẵn sang RGBA8 nguyên gốc ở Rust
         let offset = 12;
         const rgbaTiles: Array<{ x: number; y: number; imageData: ImageData }> = [];
@@ -373,6 +468,7 @@ export const WebCodecsCanvas: React.FC<Props> = ({
         }
 
         if (rgbaTiles.length > 0) {
+          pendingTileJobs += 1;
           tileRenderChain = tileRenderChain
             .then(() => {
               if (disposed) return;
@@ -385,7 +481,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
               }
               setHasFirstFrame(true);
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              pendingTileJobs = Math.max(0, pendingTileJobs - 1);
+            });
         }
       }
     };
@@ -663,6 +762,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
     });
   };
 
+  const ar = frameSize.w / Math.max(1, frameSize.h);
+  const fitW = Math.max(1, Math.floor(Math.min(containerSize.w, containerSize.h * ar)));
+  const fitH = Math.max(1, Math.floor(fitW / ar));
+
   return (
     <div
       ref={containerRef}
@@ -675,8 +778,10 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       onKeyUp={handleKeyUp}
       onCompositionEnd={handleCompositionEnd}
       onContextMenu={(e) => e.preventDefault()}
-      className={`relative flex-1 w-full h-full bg-slate-950 outline-none flex items-center justify-center ${
-        scaleMode === "original" ? "overflow-auto" : "overflow-hidden"
+      className={`relative flex-1 w-full h-full bg-slate-950 outline-none flex ${
+        scaleMode === "original"
+          ? "overflow-auto"
+          : "items-center justify-center overflow-hidden"
       } ${viewOnly ? "cursor-default" : "cursor-none"}`}
     >
       {!hasFirstFrame && (
@@ -689,14 +794,12 @@ export const WebCodecsCanvas: React.FC<Props> = ({
       )}
 
       <div
-        className="relative"
+        className="relative shrink-0 m-auto"
         style={
           scaleMode === "fit"
             ? {
-                aspectRatio: `${frameSize.w} / ${frameSize.h}`,
-                maxWidth: "100%",
-                maxHeight: "100%",
-                width: "100%",
+                width: `${fitW}px`,
+                height: `${fitH}px`,
               }
             : {
                 width: `${frameSize.w}px`,

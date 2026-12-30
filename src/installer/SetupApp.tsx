@@ -354,7 +354,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
               type="button"
               onClick={() => installerBridge.minimizeWindow()}
               className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-              title="Minimize"
+              title={t.minimizeTitle}
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
@@ -364,7 +364,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
               disabled={installing}
               onClick={() => installerBridge.closeWindow()}
               className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white disabled:opacity-35 transition-colors cursor-pointer"
-              title="Close"
+              title={t.closeTitle}
             >
               <X className="w-4 h-4" />
             </button>
@@ -748,7 +748,7 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                     <label className="block text-[12px] font-medium text-mv-secondary">
                       {t.codecLabel}
                     </label>
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       {(
                         [
                           {
@@ -756,6 +756,12 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                             title: t.codecTilesTitle,
                             tag: t.codecTilesTag,
                             desc: t.codecTilesDesc,
+                          },
+                          {
+                            id: "DirtyTilesLz4" as const,
+                            title: t.codecLz4Title,
+                            tag: t.codecLz4Tag,
+                            desc: t.codecLz4Desc,
                           },
                           {
                             id: "H264AnnexB" as const,
@@ -1134,8 +1140,10 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                         <div className="col-span-2 flex flex-wrap gap-1.5 pt-1">
                           <StudioBadge tone="accent" mono>
                             {preferredCodec === "DirtyTilesJpeg"
-                              ? "4:4:4 Crisp Tiles"
-                              : "H.264 Low-Latency"}
+                              ? t.codecTilesTitle
+                              : preferredCodec === "DirtyTilesLz4"
+                              ? t.codecLz4Title
+                              : t.codecH264Title}
                           </StudioBadge>
                           <StudioBadge
                             tone={
@@ -1146,18 +1154,20 @@ export const SetupApp: React.FC<Props> = ({ boot }) => {
                             mono
                           >
                             {performanceMode === "low_spec"
-                              ? "Low-Spec Mode"
+                              ? t.summaryBadges.lowSpec
                               : performanceMode === "full"
-                              ? "Full Visuals"
-                              : "Balanced Mode"}
+                              ? t.summaryBadges.fullVisuals
+                              : t.summaryBadges.balanced}
                           </StudioBadge>
                           {completedSummary.serviceInstalled && (
                             <StudioBadge tone="emerald" mono>
-                              MinViewerService Active
+                              {t.summaryBadges.serviceActive}
                             </StudioBadge>
                           )}
                           {completedSummary.firewallConfigured && (
-                            <StudioBadge mono>Firewall Ready</StudioBadge>
+                            <StudioBadge mono>
+                              {t.summaryBadges.firewallReady}
+                            </StudioBadge>
                           )}
                         </div>
                       </StudioCard>

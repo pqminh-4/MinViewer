@@ -25,38 +25,90 @@ const MENU_QUIT_ID: &str = "tray_quit_app";
 pub struct TrayController {
     tray: TrayIcon<Wry>,
     header_item: MenuItem<Wry>,
+    open_item: MenuItem<Wry>,
+    copy_item: MenuItem<Wry>,
     chk_autostart: CheckMenuItem<Wry>,
     chk_min_to_tray: CheckMenuItem<Wry>,
+    quit_item: MenuItem<Wry>,
+}
+
+struct TrayLabels {
+    connecting_header: &'static str,
+    open_window: &'static str,
+    copy_creds: &'static str,
+    launch_startup: &'static str,
+    min_to_tray: &'static str,
+    quit_app: &'static str,
+    starting_tooltip: &'static str,
+}
+
+fn tray_labels_for_lang(lang: &str) -> TrayLabels {
+    if lang.eq_ignore_ascii_case("en") {
+        TrayLabels {
+            connecting_header: "MinViewer • Connecting P2P...",
+            open_window: "Open MinViewer",
+            copy_creds: "Copy ID & Password",
+            launch_startup: "Launch at Windows startup",
+            min_to_tray: "Close button minimizes to tray",
+            quit_app: "Quit MinViewer completely",
+            starting_tooltip: "MinViewer — Starting P2P network...",
+        }
+    } else {
+        TrayLabels {
+            connecting_header: "MinViewer • Đang kết nối P2P...",
+            open_window: "Mở cửa sổ MinViewer",
+            copy_creds: "Sao chép ID & Mật khẩu",
+            launch_startup: "Khởi động cùng Windows",
+            min_to_tray: "Đóng cửa sổ sẽ ẩn xuống khay",
+            quit_app: "Thoát hoàn toàn MinViewer",
+            starting_tooltip: "MinViewer — Đang khởi động mạng P2P...",
+        }
+    }
 }
 
 impl TrayController {
-    /// Đồng bộ văn bản trạng thái, tooltip và dấu tick trên menu khay từ `AppSharedState`
+    /// Đồng bộ văn bản trạng thái, ngôn ngữ VI/EN, tooltip và dấu tick trên menu khay từ `AppSharedState`
     pub fn sync_from_state(&self, state: &Arc<AppSharedState>) {
         let partner_id = state.cached_partner_id.read().clone();
         let active_hosts = state.host_sessions.read().len();
-        let (launch_at_startup, minimize_to_tray) = {
+        let (launch_at_startup, minimize_to_tray, lang) = {
             let s = state.settings.read();
-            (s.launch_at_startup, s.minimize_to_tray)
+            (s.launch_at_startup, s.minimize_to_tray, s.language.clone())
         };
+        let is_en = lang.eq_ignore_ascii_case("en");
+        let labels = tray_labels_for_lang(&lang);
         let autostart_blocked = state.autostart_blocked_reason.read().is_some();
 
         let header_text = match &partner_id {
             Some(pid) if !pid.is_empty() => format!("MinViewer • ID: {}", format_partner_id(pid)),
-            _ => "MinViewer • Đang kết nối P2P...".to_string(),
+            _ => labels.connecting_header.to_string(),
         };
 
         let tooltip = if active_hosts > 0 {
-            format!("MinViewer — Đang có {active_hosts} phiên điều khiển đến")
+            if is_en {
+                format!("MinViewer — {active_hosts} active incoming session(s)")
+            } else {
+                format!("MinViewer — Đang có {active_hosts} phiên điều khiển đến")
+            }
         } else if let Some(pid) = &partner_id {
-            format!("MinViewer — Sẵn sàng (ID: {})", format_partner_id(pid))
+            if is_en {
+                format!("MinViewer — Ready (ID: {})", format_partner_id(pid))
+            } else {
+                format!("MinViewer — Sẵn sàng (ID: {})", format_partner_id(pid))
+            }
         } else {
-            "MinViewer — Đang khởi động mạng P2P...".to_string()
+            labels.starting_tooltip.to_string()
         };
 
         let _ = self.header_item.set_text(header_text);
+        let _ = self.open_item.set_text(labels.open_window);
+        let _ = self.copy_item.set_text(labels.copy_creds);
+        let _ = self.chk_autostart.set_text(labels.launch_startup);
         let _ = self.chk_autostart.set_checked(launch_at_startup);
         let _ = self.chk_autostart.set_enabled(!autostart_blocked);
+        let _ = self.chk_min_to_tray.set_text(labels.min_to_tray);
         let _ = self.chk_min_to_tray.set_checked(minimize_to_tray);
+        let _ = self.quit_item.set_text(labels.quit_app);
         let _ = self.tray.set_tooltip(Some(tooltip));
     }
 }
@@ -67,6 +119,7 @@ pub fn restore_main_window(app: &AppHandle, state: &Arc<AppSharedState>) {
     let auto_status = autostart::query_autostart_status();
     *state.autostart_disabled_by_os.write() = auto_status.disabled_by_os;
     *state.autostart_blocked_reason.write() = auto_status.blocked_reason.clone();
+    *state.autostart_blocked_reason_code.write() = auto_status.blocked_reason_code.clone();
     {
         let mut cfg = state.settings.write();
         if cfg.launch_at_startup != auto_status.enabled {
@@ -83,11 +136,16 @@ pub fn restore_main_window(app: &AppHandle, state: &Arc<AppSharedState>) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
-        let (theme, material) = {
+        let (theme, material, perf_mode) = {
             let s = state.settings.read();
-            (s.theme.clone(), s.backdrop_material.clone())
+            (
+                s.theme.clone(),
+                s.backdrop_material.clone(),
+                s.performance_mode.clone(),
+            )
         };
-        let applied = window_effects::apply_native_backdrop(&win, &theme, &material);
+        let effective_mat = window_effects::resolve_effective_backdrop(&perf_mode, &material);
+        let applied = window_effects::apply_native_backdrop(&win, &theme, effective_mat);
         *state.active_backdrop.write() = applied.clone();
         let _ = app.emit("window:backdrop-changed", &applied);
         let _ = win.set_focus();
@@ -115,7 +173,7 @@ pub fn request_explicit_quit(app: &AppHandle, state: &Arc<AppSharedState>) {
 }
 
 #[cfg(windows)]
-fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+pub(crate) fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE},
         System::{
@@ -153,36 +211,37 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
+pub(crate) fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
     Err("Sao chép Clipboard từ khay hệ thống chỉ hỗ trợ trên Windows".into())
 }
 
 /// Khởi tạo biểu tượng khay hệ thống Concept A cùng menu chuột phải động trong `setup()`
 pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<TrayController> {
-    let (launch_at_startup, minimize_to_tray) = {
+    let (launch_at_startup, minimize_to_tray, lang) = {
         let s = state.settings.read();
-        (s.launch_at_startup, s.minimize_to_tray)
+        (s.launch_at_startup, s.minimize_to_tray, s.language.clone())
     };
+    let labels = tray_labels_for_lang(&lang);
     let autostart_blocked = state.autostart_blocked_reason.read().is_some();
 
     let header_item = MenuItem::with_id(
         app,
         MENU_HEADER_ID,
-        "MinViewer • Đang kết nối P2P...",
+        labels.connecting_header,
         false,
         None::<&str>,
     )?;
     let open_item = MenuItem::with_id(
         app,
         MENU_OPEN_ID,
-        "Mở cửa sổ MinViewer",
+        labels.open_window,
         true,
         None::<&str>,
     )?;
     let copy_item = MenuItem::with_id(
         app,
         MENU_COPY_CREDS_ID,
-        "Sao chép ID & Mật khẩu",
+        labels.copy_creds,
         true,
         None::<&str>,
     )?;
@@ -190,7 +249,7 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
     let chk_autostart = CheckMenuItem::with_id(
         app,
         MENU_AUTOSTART_ID,
-        "Khởi động cùng Windows",
+        labels.launch_startup,
         !autostart_blocked,
         launch_at_startup,
         None::<&str>,
@@ -198,7 +257,7 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
     let chk_min_to_tray = CheckMenuItem::with_id(
         app,
         MENU_MIN_TO_TRAY_ID,
-        "Đóng cửa sổ sẽ ẩn xuống khay",
+        labels.min_to_tray,
         true,
         minimize_to_tray,
         None::<&str>,
@@ -207,7 +266,7 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
     let quit_item = MenuItem::with_id(
         app,
         MENU_QUIT_ID,
-        "Thoát hoàn toàn MinViewer",
+        labels.quit_app,
         true,
         None::<&str>,
     )?;
@@ -238,7 +297,7 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
 
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("MinViewer — Đang khởi động mạng P2P...")
+        .tooltip(labels.starting_tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
@@ -254,7 +313,14 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
                         .clone()
                         .unwrap_or_else(|| "---------".into());
                     let pw = st_menu.session_password.read().clone();
-                    let payload = format!("ID MinViewer: {} | Mật khẩu: {}", format_partner_id(&pid), pw);
+                    let is_en = st_menu.settings.read().language.eq_ignore_ascii_case("en");
+                    let payload = if is_en {
+                        format!("MinViewer ID: {} | Password: {}", format_partner_id(&pid), pw)
+                    } else {
+                        format!("ID MinViewer: {} | Mật khẩu: {}", format_partner_id(&pid), pw)
+                    };
+                    // Đánh dấu nội bộ trước khi ghi Clipboard để Clipboard Sync tuyệt đối không gửi mật khẩu đi (P0-02)
+                    mv_transfer::mark_internal_clipboard_text(&payload);
                     if let Err(e) = copy_text_to_clipboard(&payload) {
                         warn!("Sao chép thông tin kết nối từ khay hệ thống thất bại: {e}");
                     }
@@ -265,6 +331,7 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
                         Ok(status) => {
                             *st_menu.autostart_disabled_by_os.write() = status.disabled_by_os;
                             *st_menu.autostart_blocked_reason.write() = status.blocked_reason.clone();
+                            *st_menu.autostart_blocked_reason_code.write() = status.blocked_reason_code.clone();
                             let updated_cfg = {
                                 let enc = st_menu.encrypted_unattended_b64.read().clone();
                                 let mut cfg = st_menu.settings.write();
@@ -316,8 +383,11 @@ pub fn setup_tray(app: &App<Wry>, state: Arc<AppSharedState>) -> tauri::Result<T
     let controller = TrayController {
         tray,
         header_item,
+        open_item,
+        copy_item,
         chk_autostart,
         chk_min_to_tray,
+        quit_item,
     };
     controller.sync_from_state(&state);
     Ok(controller)

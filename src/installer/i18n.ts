@@ -4,6 +4,8 @@ export const INSTALLER_TEXT = {
   vi: {
     setupBadge: "Bộ cài Cá nhân hóa",
     maintenanceBadge: "Quản lý & Gỡ cài đặt",
+    minimizeTitle: "Thu nhỏ",
+    closeTitle: "Đóng",
     workflowHeader: "Quy Trình Thiết Lập",
     stepTag: (n: number) => `BƯỚC ${n}`,
     steps: [
@@ -74,9 +76,19 @@ export const INSTALLER_TEXT = {
     codecTilesTitle: "4:4:4 Crisp Tiles",
     codecTilesTag: "0% CPU tĩnh",
     codecTilesDesc: "Chữ văn bản & mã nguồn siêu nét, 0 Kbps khi màn hình đứng yên.",
+    codecLz4Title: "LZ4 Lossless Tiles",
+    codecLz4Tag: "Siêu tốc LAN",
+    codecLz4Desc: "Nguyên gốc không nén mất mát, độ trễ gần bằng 0 cho mạng LAN/cáp quang.",
     codecH264Title: "H.264 Low-Latency",
     codecH264Tag: "ABR 60fps",
     codecH264Desc: "Chuyển động mượt mà cho đa phương tiện kèm điều tiết băng thông tự động.",
+    summaryBadges: {
+      lowSpec: "Chế độ Máy yếu",
+      fullVisuals: "Hiệu ứng Đầy đủ",
+      balanced: "Chế độ Cân bằng",
+      serviceActive: "Dịch vụ UAC Sẵn sàng",
+      firewallReady: "Đã mở Firewall",
+    },
     step3Heading: "Tích hợp Hệ thống & Quyền Quản trị UAC",
     step3Sub:
       "Kiểm tra phạm vi lưu trữ và các thành phần tích hợp sâu với Windows.",
@@ -163,6 +175,8 @@ export const INSTALLER_TEXT = {
   en: {
     setupBadge: "Personalized Setup",
     maintenanceBadge: "Maintenance & Uninstall",
+    minimizeTitle: "Minimize",
+    closeTitle: "Close",
     workflowHeader: "Setup Workflow",
     stepTag: (n: number) => `STEP ${n}`,
     steps: [
@@ -233,9 +247,19 @@ export const INSTALLER_TEXT = {
     codecTilesTitle: "4:4:4 Crisp Tiles",
     codecTilesTag: "0% Idle CPU",
     codecTilesDesc: "Razor-sharp text & code rendering, 0 Kbps bandwidth when screen is idle.",
+    codecLz4Title: "LZ4 Lossless Tiles",
+    codecLz4Tag: "Ultra LAN",
+    codecLz4Desc: "Lossless RGBA dirty tiles with near-zero latency for LAN & fiber links.",
     codecH264Title: "H.264 Low-Latency",
     codecH264Tag: "ABR 60fps",
     codecH264Desc: "Smooth high-motion video playback with adaptive bitrate control.",
+    summaryBadges: {
+      lowSpec: "Low-Spec Mode",
+      fullVisuals: "Full Visuals",
+      balanced: "Balanced Mode",
+      serviceActive: "MinViewerService Ready",
+      firewallReady: "Firewall Ready",
+    },
     step3Heading: "System Integration & UAC Privileges",
     step3Sub:
       "Configure installation scope, target directory, and deep Windows security hooks.",

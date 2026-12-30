@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MinViewer",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "identifier": "com.minviewer.remotedesktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -16,8 +16,8 @@
         "title": "MinViewer — Điều khiển Từ xa P2P",
         "width": 1080,
         "height": 710,
-        "minWidth": 920,
-        "minHeight": 620,
+        "minWidth": 780,
+        "minHeight": 500,
         "decorations": false,
         "transparent": true,
         "shadow": true,
@@ -31,10 +31,8 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": [
-      "nsis"
-    ],
+    "active": false,
+    "targets": [],
     "publisher": "MinViewer P2P",
     "copyright": "Copyright © 2026 MinViewer Contributors. Released under the MIT License.",
     "category": "Utility",
@@ -45,19 +43,6 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ],
-    "windows": {
-      "webviewInstallMode": {
-        "type": "downloadBootstrapper"
-      },
-      "nsis": {
-        "installMode": "both",
-        "languages": [
-          "Vietnamese",
-          "English"
-        ],
-        "displayLanguageSelector": true
-      }
-    }
+    ]
   }
 }

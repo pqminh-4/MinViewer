@@ -57,9 +57,9 @@ Bộ cài hoàn chỉnh nằm tại `release\MinViewer_<version>_x64-setup.exe`,
    - Tệp khóa công khai `crates\mv-updater\updater_pubkey.txt`: commit cùng mã nguồn để ứng dụng đối chiếu chữ ký.
 2. **Nâng phiên bản đồng bộ & phát hành (CI-First + SignPath Cloud HSM)**:
    ```powershell
-   pnpm run release:publish 0.3.0
+   pnpm run release:publish 0.6.1
    ```
-   GitHub Actions (`.github/workflows/release.yml`) sẽ tự động kiểm thử, biên dịch sạch, ký số **Windows Authenticode 2 tầng** (qua SignPath Cloud HSM khi đã cấu hình `SIGNPATH_ORGANIZATION_ID` + `SIGNPATH_API_TOKEN`), ký `Ed25519 + BLAKE3` lên `latest.json`, kiểm định 6 tiêu chí bảo mật (`pnpm run verify:security`) và xuất bản lên GitHub Releases.
+   GitHub Actions (`.github/workflows/release.yml`) sẽ tự động kiểm tra kiểu (`typecheck`), lint (`clippy -D warnings`), kiểm thử, biên dịch sạch, ký số **Windows Authenticode 2 tầng** (qua SignPath Cloud HSM khi đã cấu hình `SIGNPATH_ORGANIZATION_ID` + `SIGNPATH_API_TOKEN`; có thể đặt biến `REQUIRE_SIGNPATH_ON_TAG=true` để chặn cứng tag chưa ký), ký `Ed25519 + BLAKE3` lên `latest.json`, kiểm định bảo mật (`pnpm run verify:security`) và xuất bản lên GitHub Releases.
    - Xem hướng dẫn chi tiết xử lý **Windows 11 Smart App Control**, đăng ký chứng chỉ miễn phí **SignPath Foundation** và nộp mẫu **Microsoft WDSI** tại: [`docs/SMART_APP_CONTROL_SIGNING_GUIDE.md`](docs/SMART_APP_CONTROL_SIGNING_GUIDE.md).
 
 ## Installation & Uninstallation

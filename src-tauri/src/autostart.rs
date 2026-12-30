@@ -11,6 +11,7 @@ pub struct AutostartStatus {
     pub enabled: bool,
     pub disabled_by_os: bool,
     pub blocked_reason: Option<String>,
+    pub blocked_reason_code: Option<String>,
 }
 
 fn normalize_win_path(p: &Path) -> String {
@@ -247,6 +248,7 @@ pub fn query_autostart_status() -> AutostartStatus {
             enabled: false,
             disabled_by_os: false,
             blocked_reason: Some("Không xác định được đường dẫn tệp thực thi MinViewer.".into()),
+            blocked_reason_code: Some("unknown_exe".into()),
         };
     };
 
@@ -258,6 +260,7 @@ pub fn query_autostart_status() -> AutostartStatus {
                 "Đang chạy từ thư mục tạm (%TEMP%) — hãy cài đặt MinViewer hoặc chuyển bản Portable sang thư mục cố định để bật tự khởi động."
                     .into(),
             ),
+            blocked_reason_code: Some("temp_dir".into()),
         };
     }
 
@@ -274,6 +277,7 @@ pub fn query_autostart_status() -> AutostartStatus {
                 enabled: false,
                 disabled_by_os: false,
                 blocked_reason: None,
+                blocked_reason_code: None,
             };
         }
 
@@ -285,6 +289,7 @@ pub fn query_autostart_status() -> AutostartStatus {
             enabled: !disabled_by_os,
             disabled_by_os,
             blocked_reason: None,
+            blocked_reason_code: None,
         }
     }
 
@@ -294,6 +299,7 @@ pub fn query_autostart_status() -> AutostartStatus {
             enabled: false,
             disabled_by_os: false,
             blocked_reason: Some("Tính năng khởi động cùng Windows chỉ hỗ trợ trên Windows.".into()),
+            blocked_reason_code: Some("unsupported_os".into()),
         }
     }
 }

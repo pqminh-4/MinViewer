@@ -53,6 +53,7 @@ import type {
   AppSettings,
   ChatIncomingPacket,
   HostPermissions,
+  IncomingConsentPromptDto,
   IncomingHostSessionInfo,
   LanPeerAnnouncement,
   NodeStatusSnapshot,
@@ -101,6 +102,10 @@ export const HomeDashboard: React.FC = () => {
   const [copiedField, setCopiedField] = useState<"id" | "pw" | "both" | null>(
     null
   );
+  const [copyToastError, setCopyToastError] = useState<string | null>(null);
+  const [pendingConsent, setPendingConsent] =
+    useState<IncomingConsentPromptDto | null>(null);
+  const [consentCountdown, setConsentCountdown] = useState<number>(30);
   const [lowSpecHintDismissed, setLowSpecHintDismissed] = useState(false);
 
   // Partner connect form
@@ -297,6 +302,16 @@ export const HomeDashboard: React.FC = () => {
           });
         }
       ),
+      mvApi.subscribeEvent<IncomingConsentPromptDto>(
+        "host:consent-request",
+        (req) => {
+          setPendingConsent(req);
+          setConsentCountdown(req.timeout_secs || 30);
+        }
+      ),
+      mvApi.subscribeEvent<string>("host:consent-resolved", (reqId) => {
+        setPendingConsent((cur) => (cur?.request_id === reqId ? null : cur));
+      }),
     ];
 
     return () => {
@@ -307,10 +322,18 @@ export const HomeDashboard: React.FC = () => {
     };
   }, [reloadSnapshot]);
 
-  // Smart Visibility-Aware Polling: pauses completely when hidden in tray/minimized
+  // Đếm ngược 30 giây cho Hộp thoại Chấp thuận kết nối đến (P1-12)
   useEffect(() => {
-    const intervalMs =
-      perfMode === "low_spec" ? 12000 : perfMode === "balanced" ? 6000 : 5000;
+    if (!pendingConsent) return;
+    const timer = window.setInterval(() => {
+      setConsentCountdown((c) => Math.max(0, c - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [pendingConsent]);
+
+  // Smart Visibility-Aware Polling: giảm mạnh tần suất xuống 30s (vì mọi thay đổi quan trọng đã có push-event) & dừng hẳn khi ẩn khay (P0-04)
+  useEffect(() => {
+    const intervalMs = 30000;
     let timerId: number | null = null;
 
     const startPolling = () => {
@@ -344,7 +367,7 @@ export const HomeDashboard: React.FC = () => {
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [perfMode, reloadSnapshot]);
+  }, [reloadSnapshot]);
 
   // Synchronize root DOM theme, language, backdrop, and performance attributes atomically
   useEffect(() => {
@@ -364,9 +387,22 @@ export const HomeDashboard: React.FC = () => {
   ]);
 
   const copyText = async (text: string, tag: "id" | "pw" | "both") => {
-    await navigator.clipboard.writeText(text);
-    setCopiedField(tag);
-    window.setTimeout(() => setCopiedField(null), 1800);
+    setCopyToastError(null);
+    try {
+      // Đánh dấu nội bộ qua Rust để Clipboard Sync tuyệt đối không gửi mật khẩu sang máy đối tác (P0-02, P2-10)
+      await mvApi.copySensitiveText(text);
+      setCopiedField(tag);
+      window.setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedField(tag);
+        window.setTimeout(() => setCopiedField(null), 1800);
+      } catch {
+        setCopyToastError(APP_TEXT[lang].fileDrawer.copyErrorToast);
+        window.setTimeout(() => setCopyToastError(null), 4000);
+      }
+    }
   };
 
   const handleRegeneratePassword = async () => {
@@ -541,13 +577,14 @@ export const HomeDashboard: React.FC = () => {
 
   const handleManageService = async (install: boolean) => {
     setServiceBusy(true);
+    setSettingsErrorMsg(null);
     try {
       const nextState = await mvApi.manageUacService(install);
       setSnapshot((prev) =>
         prev ? { ...prev, service_state: nextState } : prev
       );
     } catch (err) {
-      window.alert(String(err));
+      setSettingsErrorMsg(String(err));
     } finally {
       setServiceBusy(false);
     }
@@ -858,8 +895,18 @@ export const HomeDashboard: React.FC = () => {
                   <div className="flex items-center gap-2.5 text-mv-amber-fg min-w-0">
                     <Zap className="w-4 h-4 shrink-0" />
                     <span className="truncate">
-                      {snapshot?.hardware_profile?.low_spec_reason ??
-                        h.lowSpecHintFallback}
+                      {snapshot?.hardware_profile?.low_spec_reason_codes &&
+                      snapshot.hardware_profile.low_spec_reason_codes.length > 0
+                        ? `${APP_TEXT[lang].settings.lowSpecCodes.prefix} ${snapshot.hardware_profile.low_spec_reason_codes
+                            .map(
+                              (c) =>
+                                APP_TEXT[lang].settings.lowSpecCodes[
+                                  c as keyof typeof APP_TEXT.vi.settings.lowSpecCodes
+                                ] ?? c
+                            )
+                            .join(" • ")}.`
+                        : snapshot?.hardware_profile?.low_spec_reason ??
+                          h.lowSpecHintFallback}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1514,6 +1561,109 @@ export const HomeDashboard: React.FC = () => {
           onCancelDownload={() => void mvApi.cancelUpdateDownload()}
           onSkipVersion={(ver) => void handleSkipUpdateVersion(ver)}
         />
+
+        {/* Toast báo lỗi Clipboard nếu hệ thống khóa (P2-10) */}
+        {copyToastError && (
+          <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-mv-danger-soft border border-mv-danger-border text-[12px] text-mv-danger-fg shadow-lg">
+            {copyToastError}
+          </div>
+        )}
+
+        {/* Hộp thoại Chấp thuận Kết nối Đến 30 giây (P1-12) */}
+        {pendingConsent && (
+          <div className="fixed inset-0 z-50 mv-modal-backdrop flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-xl mv-surface-floating p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-mv-amber-soft border border-mv-amber-border flex items-center justify-center shrink-0 text-mv-amber-fg">
+                  <Shield className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-[14.5px] font-semibold text-mv-fg">
+                    {APP_TEXT[lang].consent.title}
+                  </h3>
+                  <p className="text-[12px] text-mv-secondary mt-0.5 leading-relaxed">
+                    {APP_TEXT[lang].consent.subtitle}
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl mv-surface-recessed space-y-2 text-[12.5px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-mv-muted">
+                    {APP_TEXT[lang].consent.fromLabel}
+                  </span>
+                  <span className="font-semibold text-mv-fg truncate">
+                    {pendingConsent.viewer_name} (
+                    <span className="font-mono text-mv-accent-fg">
+                      {pendingConsent.formatted_viewer_id}
+                    </span>
+                    )
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-mv-muted">
+                    {APP_TEXT[lang].consent.modeLabel}
+                  </span>
+                  <StudioBadge tone="accent" mono>
+                    {pendingConsent.mode}
+                  </StudioBadge>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-mv-muted">
+                    {APP_TEXT[lang].consent.fingerprintLabel}
+                  </span>
+                  <span className="font-mono text-[11.5px] text-mv-emerald-fg">
+                    {pendingConsent.session_fingerprint}
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11.5px] font-mono text-mv-amber-fg text-center">
+                {APP_TEXT[lang].consent.countdown(consentCountdown)}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const req = pendingConsent;
+                    setPendingConsent(null);
+                    void mvApi.respondIncomingConsent(
+                      req.request_id,
+                      false,
+                      req.viewer_partner_id
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-mv-danger-soft hover:bg-mv-danger hover:text-white border border-mv-danger-border text-mv-danger-fg text-[12px] font-medium transition-colors cursor-pointer"
+                >
+                  {APP_TEXT[lang].consent.rejectAndBlockBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const req = pendingConsent;
+                    setPendingConsent(null);
+                    void mvApi.respondIncomingConsent(req.request_id, false);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg mv-btn-secondary text-[12.5px] font-medium cursor-pointer"
+                >
+                  {APP_TEXT[lang].consent.rejectBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const req = pendingConsent;
+                    setPendingConsent(null);
+                    void mvApi.respondIncomingConsent(req.request_id, true);
+                  }}
+                  className="px-4 py-1.5 rounded-lg mv-btn-primary text-[12.5px] font-semibold cursor-pointer"
+                >
+                  {APP_TEXT[lang].consent.acceptBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </MotionConfig>
   );

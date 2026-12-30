@@ -46,12 +46,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
-    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch, Semaphore};
 use tracing::{info, warn};
 
 /// Tùy chọn khởi chạy phiên GUI truyền từ `main.rs`
@@ -81,8 +81,21 @@ pub struct NodeStatusSnapshot {
     pub hardware_profile: HardwareProfile,
     pub autostart_disabled_by_os: bool,
     pub autostart_blocked_reason: Option<String>,
+    pub autostart_blocked_reason_code: Option<String>,
     pub active_host_sessions: Vec<IncomingHostSessionInfo>,
     pub active_viewer_sessions_count: usize,
+}
+
+/// Thông điệp yêu cầu chủ máy Chấp thuận/Từ chối phiên điều khiển đến (30 giây)
+#[derive(Debug, Clone, Serialize)]
+pub struct IncomingConsentPromptDto {
+    pub request_id: String,
+    pub viewer_name: String,
+    pub viewer_partner_id: String,
+    pub formatted_viewer_id: String,
+    pub mode: SessionMode,
+    pub session_fingerprint: String,
+    pub timeout_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +150,8 @@ pub struct AppSharedState {
     pub cached_partner_id: Arc<RwLock<Option<String>>>,
     pub autostart_disabled_by_os: Arc<RwLock<bool>>,
     pub autostart_blocked_reason: Arc<RwLock<Option<String>>>,
+    pub autostart_blocked_reason_code: Arc<RwLock<Option<String>>>,
+    pub cached_service_state: Arc<RwLock<(SystemServiceState, Instant)>>,
     pub encrypted_unattended_b64: Arc<RwLock<String>>,
     pub session_password: Arc<RwLock<String>>,
     pub session_material: Arc<RwLock<Option<DerivedPasswordMaterial>>>,
@@ -147,6 +162,7 @@ pub struct AppSharedState {
     pub engine_stop_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub host_sessions: Arc<RwLock<HashMap<String, Arc<ActiveHostSessionHandle>>>>,
     pub viewer_sessions: Arc<RwLock<HashMap<String, Arc<ActiveViewerSessionHandle>>>>,
+    pub pending_approvals: Arc<RwLock<HashMap<String, oneshot::Sender<bool>>>>,
     pub reconnect_contexts: Arc<RwLock<HashMap<String, ReconnectContext>>>,
     pub window_session_aliases: Arc<RwLock<HashMap<String, String>>>,
     pub updater: Arc<UpdaterRuntimeState>,
@@ -180,6 +196,11 @@ impl AppSharedState {
             cached_partner_id: Arc::new(RwLock::new(None)),
             autostart_disabled_by_os: Arc::new(RwLock::new(auto_status.disabled_by_os)),
             autostart_blocked_reason: Arc::new(RwLock::new(auto_status.blocked_reason)),
+            autostart_blocked_reason_code: Arc::new(RwLock::new(auto_status.blocked_reason_code)),
+            cached_service_state: Arc::new(RwLock::new((
+                query_system_service_state(),
+                Instant::now(),
+            ))),
             encrypted_unattended_b64: Arc::new(RwLock::new(enc_b64)),
             session_password: Arc::new(RwLock::new(generate_session_password())),
             session_material: Arc::new(RwLock::new(None)),
@@ -190,6 +211,7 @@ impl AppSharedState {
             engine_stop_tx: Arc::new(RwLock::new(None)),
             host_sessions: Arc::new(RwLock::new(HashMap::new())),
             viewer_sessions: Arc::new(RwLock::new(HashMap::new())),
+            pending_approvals: Arc::new(RwLock::new(HashMap::new())),
             reconnect_contexts: Arc::new(RwLock::new(HashMap::new())),
             window_session_aliases: Arc::new(RwLock::new(HashMap::new())),
             updater: Arc::new(UpdaterRuntimeState::new()),
@@ -207,6 +229,19 @@ impl AppSharedState {
         } else {
             None
         }
+    }
+
+    fn get_cached_service_state(&self, force_refresh: bool) -> SystemServiceState {
+        const SERVICE_CACHE_TTL: Duration = Duration::from_secs(30);
+        if !force_refresh {
+            let guard = self.cached_service_state.read();
+            if guard.1.elapsed() < SERVICE_CACHE_TTL {
+                return guard.0;
+            }
+        }
+        let fresh = query_system_service_state();
+        *self.cached_service_state.write() = (fresh, Instant::now());
+        fresh
     }
 }
 
@@ -239,6 +274,8 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
         os_name: state.os_version.clone(),
         enable_fallback_relay: cfg_snapshot.enable_fallback_relay,
         enable_lan_discovery: cfg_snapshot.enable_lan_discovery,
+        enable_dht_discovery: cfg_snapshot.enable_dht_discovery,
+        enable_stun_probe: cfg_snapshot.enable_stun_probe,
         custom_dht_bootstrap: None,
     };
 
@@ -270,125 +307,285 @@ pub(crate) async fn start_or_restart_p2p_engine(app: AppHandle, state: Arc<AppSh
     sync_tray_state(&state);
     let _ = app.emit("node:ready", &partner_id);
 
-    // 1. Chẩn đoán NAT & Xuất bản khe mã hóa lên Mainline DHT định kỳ (cập nhật lại mạng mỗi chu kỳ)
+    // 1. Chẩn đoán NAT & Xuất bản khe mã hóa lên Mainline DHT với backoff tự động khi khởi động mất mạng (P1-01, P1-14)
     {
         let node_pub = node.clone();
         let state_pub = state.clone();
         let app_pub = app.clone();
         let mut stop_pub = stop_rx.clone();
         tokio::spawn(async move {
-            let mut republish_ticker = tokio::time::interval(Duration::from_secs(20 * 60));
+            const RETRY_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
+            let mut fail_streak: usize = 0;
             loop {
-                tokio::select! {
-                    _ = republish_ticker.tick() => {
-                        let diag = node_pub.diagnose_network().await;
-                        *state_pub.diagnostics.write() = Some(diag.clone());
-                        let _ = app_pub.emit("node:diagnostics", &diag);
+                let diag = node_pub.diagnose_network().await;
+                *state_pub.diagnostics.write() = Some(diag.clone());
+                let _ = app_pub.emit("node:diagnostics", &diag);
 
-                        let Some(sess_mat) = state_pub.session_material.read().clone() else {
-                            continue;
-                        };
-                        let unatt_mat = state_pub.active_unattended_material();
-                        match node_pub
-                            .publish_host_materials(&sess_mat, unatt_mat.as_ref())
-                            .await
-                        {
-                            Ok(()) => {
-                                *state_pub.dht_published.write() = true;
-                                let _ = app_pub.emit("node:dht-status", true);
-                            }
-                            Err(e) => {
-                                warn!("Chưa xuất bản xong khe DHT: {e}");
-                            }
+                let dht_enabled = state_pub.settings.read().enable_dht_discovery;
+                let sess_mat_opt = state_pub.session_material.read().clone();
+                let next_wait = if !dht_enabled {
+                    *state_pub.dht_published.write() = false;
+                    let _ = app_pub.emit("node:dht-status", false);
+                    Duration::from_secs(20 * 60)
+                } else if let Some(sess_mat) = sess_mat_opt {
+                    let unatt_mat = state_pub.active_unattended_material();
+                    match node_pub
+                        .publish_host_materials(&sess_mat, unatt_mat.as_ref())
+                        .await
+                    {
+                        Ok(()) => {
+                            fail_streak = 0;
+                            *state_pub.dht_published.write() = true;
+                            let _ = app_pub.emit("node:dht-status", true);
+                            Duration::from_secs(20 * 60)
+                        }
+                        Err(e) => {
+                            warn!("Chưa xuất bản xong khe DHT (sẽ tự thử lại theo backoff): {e}");
+                            let secs = RETRY_BACKOFF_SECS
+                                .get(fail_streak)
+                                .copied()
+                                .unwrap_or(60);
+                            fail_streak = fail_streak.saturating_add(1);
+                            Duration::from_secs(secs)
                         }
                     }
+                } else {
+                    Duration::from_secs(5)
+                };
+
+                tokio::select! {
+                    _ = tokio::time::sleep(next_wait) => {}
                     _ = stop_pub.changed() => break,
                 }
             }
         });
     }
 
-    // 2. Vòng lặp lắng nghe các phiên kết nối đến (Host Accept Loop)
+    // 2. Vòng lặp lắng nghe kết nối đến ĐỒNG THỜI & đọc trạng thái FRESH (vá P0-01 + hỗ trợ P1-12)
     {
         let node_acc = node;
         let state_acc = state;
         let app_acc = app;
         let mut stop_acc = stop_rx;
+        let handshake_sem = Arc::new(Semaphore::new(16));
         tokio::spawn(async move {
             loop {
-                let mut valid_materials = Vec::with_capacity(2);
-                if let Some(sm) = state_acc.session_material.read().clone() {
-                    valid_materials.push(sm);
-                }
-                if let Some(um) = state_acc.active_unattended_material() {
-                    valid_materials.push(um);
-                }
-
-                let (hostname, perms, codec) = {
-                    let s = state_acc.settings.read();
-                    (s.device_name.clone(), s.permissions, s.preferred_codec)
-                };
-
-                let username = std::env::var("USERNAME")
-                    .or_else(|_| std::env::var("USER"))
-                    .unwrap_or_else(|_| "User".into());
-
-                let host_info = HostSystemInfo {
-                    partner_id: node_acc.partner_id().to_string(),
-                    hostname,
-                    username,
-                    os_version: state_acc.os_version.clone(),
-                    monitors: list_system_monitors(),
-                    permissions: perms,
-                    is_elevated_admin: is_process_elevated(),
-                    is_uac_service_running: query_system_service_state()
-                        == SystemServiceState::Running,
-                };
-
-                let accept_res = tokio::select! {
-                    res = node_acc.accept_incoming_session_with_materials(&valid_materials, host_info) => res,
+                let incoming = tokio::select! {
+                    inc = node_acc.accept_incoming() => match inc {
+                        Some(i) => i,
+                        None => break,
+                    },
                     _ = stop_acc.changed() => break,
                 };
 
-                match accept_res {
-                    Ok(Some(verified)) => {
-                        {
-                            let enc = state_acc.encrypted_unattended_b64.read().clone();
-                            let mut cfg = state_acc.settings.write();
+                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                    warn!("Đạt giới hạn 16 bắt tay đồng thời — bỏ qua kết nối đến dư thừa");
+                    incoming.ignore();
+                    continue;
+                };
+
+                let node_h = node_acc.clone();
+                let state_h = state_acc.clone();
+                let app_h = app_acc.clone();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+
+                    let (
+                        accept_incoming_allowed,
+                        require_approval,
+                        blocked_ids,
+                        hostname,
+                        perms,
+                        codec,
+                    ) = {
+                        let s = state_h.settings.read();
+                        (
+                            s.accept_incoming_connections,
+                            s.require_interactive_approval,
+                            s.blocked_partner_ids.clone(),
+                            s.device_name.clone(),
+                            s.permissions,
+                            s.preferred_codec,
+                        )
+                    };
+
+                    if !accept_incoming_allowed {
+                        incoming.ignore();
+                        return;
+                    }
+
+                    let mut valid_materials = Vec::with_capacity(2);
+                    if let Some(sm) = state_h.session_material.read().clone() {
+                        valid_materials.push(sm);
+                    }
+                    if let Some(um) = state_h.active_unattended_material() {
+                        valid_materials.push(um);
+                    }
+
+                    let username = std::env::var("USERNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "User".into());
+
+                    let host_info = HostSystemInfo {
+                        partner_id: node_h.partner_id().to_string(),
+                        hostname,
+                        username,
+                        os_version: state_h.os_version.clone(),
+                        monitors: list_system_monitors(),
+                        permissions: perms,
+                        is_elevated_admin: is_process_elevated(),
+                        is_uac_service_running: state_h.get_cached_service_state(false)
+                            == SystemServiceState::Running,
+                    };
+
+                    let state_for_hook = state_h.clone();
+                    let app_for_hook = app_h.clone();
+                    let auth_res = node_h
+                        .authenticate_incoming_with_approval(
+                            incoming,
+                            &valid_materials,
+                            host_info,
+                            move |req| async move {
+                                // 1. Kiểm tra danh sách Partner ID bị chặn
+                                if blocked_ids.iter().any(|id| {
+                                    normalize_partner_id(id)
+                                        .map(|n| n == req.viewer_partner_id)
+                                        .unwrap_or(false)
+                                }) {
+                                    return Err(
+                                        "Thiết bị này đang nằm trong danh sách chặn của chủ máy"
+                                            .into(),
+                                    );
+                                }
+
+                                // 2. Hộp thoại Chấp thuận 30s (mật khẩu Unattended tự động bỏ qua)
+                                if require_approval && !req.used_unattended_slot {
+                                    let request_id = uuid::Uuid::new_v4().to_string();
+                                    let (tx, rx) = oneshot::channel::<bool>();
+                                    state_for_hook
+                                        .pending_approvals
+                                        .write()
+                                        .insert(request_id.clone(), tx);
+
+                                    // Đánh thức cửa sổ chính nếu đang ẩn dưới khay để chủ máy thấy hộp thoại
+                                    if let Some(win) = app_for_hook.get_webview_window("main") {
+                                        if !win.is_visible().unwrap_or(true) {
+                                            tray::restore_main_window(&app_for_hook, &state_for_hook);
+                                        }
+                                    }
+
+                                    let _ = app_for_hook.emit(
+                                        "host:consent-request",
+                                        IncomingConsentPromptDto {
+                                            request_id: request_id.clone(),
+                                            viewer_name: req.viewer_name.clone(),
+                                            viewer_partner_id: req.viewer_partner_id.clone(),
+                                            formatted_viewer_id: format_partner_id(
+                                                &req.viewer_partner_id,
+                                            ),
+                                            mode: req.mode,
+                                            session_fingerprint: req.session_fingerprint.clone(),
+                                            timeout_secs: 30,
+                                        },
+                                    );
+
+                                    let decision =
+                                        tokio::time::timeout(Duration::from_secs(30), rx).await;
+                                    state_for_hook.pending_approvals.write().remove(&request_id);
+                                    let _ = app_for_hook
+                                        .emit("host:consent-resolved", &request_id);
+
+                                    match decision {
+                                        Ok(Ok(true)) => Ok(()),
+                                        Ok(Ok(false)) => {
+                                            Err("Chủ máy đã từ chối yêu cầu kết nối".into())
+                                        }
+                                        _ => Err(
+                                            "Chủ máy không xác nhận yêu cầu kết nối trong 30 giây"
+                                                .into(),
+                                        ),
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await;
+
+                    match auth_res {
+                        Ok(verified) => {
+                            let peer_name_log = verified.viewer_name.clone();
+                            let peer_id_fmt = format_partner_id(&verified.viewer_partner_id);
+                            let fp_log = verified.session_fingerprint.clone();
+                            {
+                                let enc = state_h.encrypted_unattended_b64.read().clone();
+                                let mut cfg = state_h.settings.write();
+                                push_audit_log(
+                                    &mut cfg,
+                                    &enc,
+                                    "INCOMING_CONNECTED",
+                                    &peer_name_log,
+                                    &peer_id_fmt,
+                                    &format!("Phiên đến đã xác thực E2EE ({fp_log})"),
+                                );
+                                let _ = app_h.emit("settings:updated", cfg.clone());
+                            }
+
+                            let map_remove = state_h.host_sessions.clone();
+                            let state_for_end = state_h.clone();
+                            let app_for_end = app_h.clone();
+                            let handle = spawn_verified_host_session(
+                                app_h.clone(),
+                                verified,
+                                perms,
+                                codec,
+                                move |closed_id| {
+                                    map_remove.write().remove(&closed_id);
+                                    {
+                                        let enc =
+                                            state_for_end.encrypted_unattended_b64.read().clone();
+                                        let mut cfg = state_for_end.settings.write();
+                                        push_audit_log(
+                                            &mut cfg,
+                                            &enc,
+                                            "SESSION_ENDED",
+                                            &peer_name_log,
+                                            &peer_id_fmt,
+                                            &format!("Phiên điều khiển đến đã kết thúc ({fp_log})"),
+                                        );
+                                        let _ = app_for_end.emit("settings:updated", cfg.clone());
+                                    }
+                                    sync_tray_state(&state_for_end);
+                                },
+                            );
+                            let sid = handle.info.read().session_id.clone();
+                            state_h.host_sessions.write().insert(sid, handle);
+                            sync_tray_state(&state_h);
+                        }
+                        Err(failure) => {
+                            warn!("Từ chối kết nối đến không hợp lệ: {}", failure.error);
+                            let peer_name = failure
+                                .viewer_name
+                                .unwrap_or_else(|| "Unknown".into());
+                            let peer_id = failure
+                                .viewer_partner_id
+                                .map(|id| format_partner_id(&id))
+                                .unwrap_or_else(|| "---------".into());
+                            let enc = state_h.encrypted_unattended_b64.read().clone();
+                            let mut cfg = state_h.settings.write();
                             push_audit_log(
                                 &mut cfg,
                                 &enc,
-                                "INCOMING_CONNECTED",
-                                &verified.viewer_name,
-                                &format_partner_id(&verified.viewer_partner_id),
-                                &format!(
-                                    "Phiên đến đã xác thực E2EE ({})",
-                                    verified.session_fingerprint
-                                ),
+                                "AUTH_FAILED",
+                                &peer_name,
+                                &peer_id,
+                                &failure.error.to_string(),
                             );
+                            let _ = app_h.emit("settings:updated", cfg.clone());
                         }
-
-                        let map_remove = state_acc.host_sessions.clone();
-                        let state_for_end = state_acc.clone();
-                        let handle = spawn_verified_host_session(
-                            app_acc.clone(),
-                            verified,
-                            perms,
-                            codec,
-                            move |closed_id| {
-                                map_remove.write().remove(&closed_id);
-                                sync_tray_state(&state_for_end);
-                            },
-                        );
-                        let sid = handle.info.read().session_id.clone();
-                        state_acc.host_sessions.write().insert(sid, handle);
-                        sync_tray_state(&state_acc);
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        warn!("Từ chối kết nối đến không hợp lệ: {e}");
-                    }
-                }
+                });
             }
         });
     }
@@ -447,16 +644,53 @@ async fn get_node_snapshot(
         endpoint_id_hex,
         dht_published: *state.dht_published.read(),
         is_elevated_admin: is_process_elevated(),
-        service_state: query_system_service_state(),
+        service_state: state.get_cached_service_state(false),
         diagnostics: state.diagnostics.read().clone(),
         settings: state.settings.read().clone(),
         active_backdrop: state.active_backdrop.read().clone(),
         hardware_profile: state.hardware_profile.clone(),
         autostart_disabled_by_os: *state.autostart_disabled_by_os.read(),
         autostart_blocked_reason: state.autostart_blocked_reason.read().clone(),
+        autostart_blocked_reason_code: state.autostart_blocked_reason_code.read().clone(),
         active_host_sessions,
         active_viewer_sessions_count,
     })
+}
+
+/// Sao chép văn bản nhạy cảm (mật khẩu / chuỗi mời) vào Clipboard OS đồng thời đánh dấu nội bộ
+/// để `ClipboardBridge` tuyệt đối không đồng bộ mật khẩu sang máy đối tác (P0-02).
+#[tauri::command]
+fn copy_sensitive_text_cmd(text: String) -> Result<(), String> {
+    mv_transfer::mark_internal_clipboard_text(&text);
+    tray::copy_text_to_clipboard(&text)
+}
+
+/// Phản hồi hộp thoại Chấp thuận / Từ chối kết nối đến trên máy Chủ (P1-12)
+#[tauri::command]
+fn respond_incoming_consent_cmd(
+    request_id: String,
+    allow: bool,
+    block_partner_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<(), String> {
+    if !allow {
+        if let Some(raw_block_id) = block_partner_id {
+            if let Ok(norm) = normalize_partner_id(&raw_block_id) {
+                let enc = state.encrypted_unattended_b64.read().clone();
+                let mut cfg = state.settings.write();
+                if !cfg.blocked_partner_ids.iter().any(|x| x == &norm) {
+                    cfg.blocked_partner_ids.push(norm);
+                    save_settings_with_secret(&cfg, &enc);
+                    let _ = app.emit("settings:updated", cfg.clone());
+                }
+            }
+        }
+    }
+    if let Some(tx) = state.pending_approvals.write().remove(&request_id) {
+        let _ = tx.send(allow);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -548,6 +782,7 @@ async fn list_lan_devices(
 
 #[tauri::command]
 async fn refresh_network_diagnostics(
+    app: AppHandle,
     state: State<'_, Arc<AppSharedState>>,
 ) -> Result<NetworkDiagnostics, String> {
     let Some(node) = state.node.read().await.clone() else {
@@ -555,6 +790,10 @@ async fn refresh_network_diagnostics(
     };
     let diag = node.diagnose_network().await;
     *state.diagnostics.write() = Some(diag.clone());
+    // Nếu DHT đang bật, thử xuất bản lại ngay để phục hồi nhanh sau khi mạng khôi phục (P1-01)
+    if state.settings.read().enable_dht_discovery {
+        trigger_dht_republish(app, state.inner().clone()).await;
+    }
     Ok(diag)
 }
 
@@ -633,10 +872,11 @@ async fn update_app_settings(
         )?;
         *state.autostart_disabled_by_os.write() = status.disabled_by_os;
         *state.autostart_blocked_reason.write() = status.blocked_reason;
+        *state.autostart_blocked_reason_code.write() = status.blocked_reason_code;
         new_settings.launch_at_startup = status.enabled;
     }
 
-    let (restart_net, hostname_changed, republish_dht, appearance_changed) = {
+    let (restart_net, hostname_changed, republish_dht, appearance_changed, merged_cfg) = {
         let enc = state.encrypted_unattended_b64.read().clone();
         let has_pw = !enc.is_empty();
         new_settings.has_unattended_password = has_pw;
@@ -646,31 +886,42 @@ async fn update_app_settings(
 
         let mut cfg = state.settings.write();
         let restart_net = cfg.enable_fallback_relay != new_settings.enable_fallback_relay
-            || cfg.enable_lan_discovery != new_settings.enable_lan_discovery;
+            || cfg.enable_lan_discovery != new_settings.enable_lan_discovery
+            || cfg.enable_dht_discovery != new_settings.enable_dht_discovery
+            || cfg.enable_stun_probe != new_settings.enable_stun_probe;
         let hostname_changed = cfg.device_name != new_settings.device_name;
         let unattended_toggled = cfg.unattended_enabled != new_settings.unattended_enabled;
         let appearance_changed = cfg.theme != new_settings.theme
             || cfg.backdrop_material != new_settings.backdrop_material
             || cfg.performance_mode != new_settings.performance_mode;
+
+        // Bảo toàn các tập dữ liệu do Backend quản lý để không bao giờ bị ghi đè mất khi có race condition (P1-05)
+        let preserved_peers = cfg.saved_peers.clone();
+        let preserved_logs = cfg.audit_logs.clone();
+        let preserved_skipped = cfg.skipped_update_version.clone();
         *cfg = new_settings.clone();
+        cfg.saved_peers = preserved_peers;
+        cfg.audit_logs = preserved_logs;
+        cfg.skipped_update_version = preserved_skipped;
         save_settings_with_secret(&cfg, &enc);
         (
             restart_net,
             hostname_changed,
             hostname_changed || unattended_toggled,
             appearance_changed,
+            cfg.clone(),
         )
     };
 
     if appearance_changed {
         if let Some(main_win) = app.get_webview_window("main") {
             let effective_mat = window_effects::resolve_effective_backdrop(
-                &new_settings.performance_mode,
-                &new_settings.backdrop_material,
+                &merged_cfg.performance_mode,
+                &merged_cfg.backdrop_material,
             );
             let applied = window_effects::apply_native_backdrop(
                 &main_win,
-                &new_settings.theme,
+                &merged_cfg.theme,
                 effective_mat,
             );
             *state.active_backdrop.write() = applied.clone();
@@ -679,7 +930,7 @@ async fn update_app_settings(
     }
 
     sync_tray_state(state.inner());
-    let _ = app.emit("settings:updated", &new_settings);
+    let _ = app.emit("settings:updated", &merged_cfg);
 
     if restart_net {
         let st = state.inner().clone();
@@ -690,15 +941,60 @@ async fn update_app_settings(
     } else {
         if hostname_changed {
             if let Some(node) = state.node.read().await.clone() {
-                node.set_hostname(new_settings.device_name);
+                node.set_hostname(merged_cfg.device_name);
             }
         }
-        if republish_dht {
+        if republish_dht && merged_cfg.enable_dht_discovery {
             trigger_dht_republish(app, state.inner().clone()).await;
         }
     }
 
     Ok(())
+}
+
+/// Thêm mới thiết bị hoặc đổi tên gợi nhớ (Alias) trong Danh bạ mà không đảo nhầm trạng thái Yêu thích (P2-09)
+#[tauri::command]
+async fn upsert_saved_peer_cmd(
+    partner_id: String,
+    alias: String,
+    is_favorite: Option<bool>,
+    app: AppHandle,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<Vec<SavedPeerEntry>, String> {
+    let norm = normalize_partner_id(&partner_id).map_err(|e| e.to_string())?;
+    let cleaned_alias = alias.trim().chars().take(64).collect::<String>();
+    let enc = state.encrypted_unattended_b64.read().clone();
+    let updated_cfg = {
+        let mut cfg = state.settings.write();
+        if let Some(existing) = cfg.saved_peers.iter_mut().find(|p| p.partner_id == norm) {
+            if !cleaned_alias.is_empty() {
+                existing.alias = cleaned_alias;
+            }
+            if let Some(fav) = is_favorite {
+                existing.is_favorite = fav;
+            }
+        } else {
+            cfg.saved_peers.insert(
+                0,
+                SavedPeerEntry {
+                    partner_id: norm.clone(),
+                    alias: if cleaned_alias.is_empty() {
+                        format_partner_id(&norm)
+                    } else {
+                        cleaned_alias
+                    },
+                    hostname: format_partner_id(&norm),
+                    os_name: "Windows".into(),
+                    is_favorite: is_favorite.unwrap_or(false),
+                    last_connected_unix_ms: 0,
+                },
+            );
+        }
+        save_settings_with_secret(&cfg, &enc);
+        cfg.clone()
+    };
+    let _ = app.emit("settings:updated", &updated_cfg);
+    Ok(updated_cfg.saved_peers)
 }
 
 #[tauri::command]
@@ -929,6 +1225,7 @@ fn attach_session_streams(
     session_id: String,
     video_channel: Channel<InvokeResponseBody>,
     audio_channel: Channel<InvokeResponseBody>,
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<AppSharedState>>,
 ) -> Result<(), String> {
@@ -936,6 +1233,7 @@ fn attach_session_streams(
     let handle = map
         .get(&session_id)
         .ok_or_else(|| "Không tìm thấy phiên điều khiển".to_string())?;
+    handle.set_window_label(window.label().to_string());
     handle.attach_video_channel(video_channel, &app);
     handle.attach_audio_channel(audio_channel);
     Ok(())
@@ -1283,8 +1581,11 @@ fn cancel_file_transfer_cmd(
 }
 
 #[tauri::command]
-async fn manage_uac_service_cmd(install: bool) -> Result<SystemServiceState, String> {
-    tokio::task::spawn_blocking(move || {
+async fn manage_uac_service_cmd(
+    install: bool,
+    state: State<'_, Arc<AppSharedState>>,
+) -> Result<SystemServiceState, String> {
+    let fresh = tokio::task::spawn_blocking(move || {
         if is_process_elevated() {
             if install {
                 mv_service::install_and_start_service()?;
@@ -1299,10 +1600,12 @@ async fn manage_uac_service_cmd(install: bool) -> Result<SystemServiceState, Str
             };
             relaunch_as_administrator_and_wait(&[flag])?;
         }
-        Ok(query_system_service_state())
+        Ok::<SystemServiceState, String>(query_system_service_state())
     })
     .await
-    .map_err(|e| format!("Lỗi tác vụ quản lý dịch vụ: {e}"))?
+    .map_err(|e| format!("Lỗi tác vụ quản lý dịch vụ: {e}"))??;
+    *state.cached_service_state.write() = (fresh, Instant::now());
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -1504,10 +1807,22 @@ pub fn run(startup_opts: StartupOptions) {
                 }
             }
 
-            // 3. Áp dụng kính mờ DWM bản địa trước khi hiển thị (Zero-Flash khi khởi động ẩn cùng Windows)
+            // 3. Áp dụng kính mờ DWM bản địa trước khi hiển thị & kẹp kích thước HiDPI 150%-200% (P1-13)
             let start_hidden = st.startup_opts.start_minimized
                 || (st.startup_opts.autostart && st.settings.read().start_minimized_to_tray);
             if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(Some(mon)) = main_win.current_monitor() {
+                    let scale = mon.scale_factor().max(1.0);
+                    let work = mon.work_area();
+                    let avail_w = (work.size.width as f64 / scale).floor();
+                    let avail_h = (work.size.height as f64 / scale).floor();
+                    let clamped_w = (1080.0_f64).min((avail_w * 0.92).max(780.0));
+                    let clamped_h = (710.0_f64).min((avail_h * 0.92).max(500.0));
+                    if clamped_w < 1080.0 || clamped_h < 710.0 {
+                        let _ = main_win.set_size(tauri::LogicalSize::new(clamped_w, clamped_h));
+                        let _ = main_win.center();
+                    }
+                }
                 let (theme, material, perf_mode) = {
                     let s = st.settings.read();
                     (
@@ -1539,9 +1854,11 @@ pub fn run(startup_opts: StartupOptions) {
                     if st_svc.shutting_down.load(Ordering::SeqCst) {
                         return;
                     }
-                    if query_system_service_state() == SystemServiceState::Stopped {
+                    if st_svc.get_cached_service_state(true) == SystemServiceState::Stopped {
                         match mv_service::start_service_if_installed() {
                             Ok(true) => {
+                                *st_svc.cached_service_state.write() =
+                                    (SystemServiceState::Running, Instant::now());
                                 info!("Đã tự động khởi chạy MinViewerService (On-Demand) cho phiên hiện tại");
                                 let _ = handle_svc.emit("service:state-changed", ());
                             }
@@ -1563,6 +1880,8 @@ pub fn run(startup_opts: StartupOptions) {
         })
         .invoke_handler(tauri::generate_handler![
             get_node_snapshot,
+            copy_sensitive_text_cmd,
+            respond_incoming_consent_cmd,
             regenerate_password,
             set_unattended_password_cmd,
             list_lan_devices,
@@ -1572,6 +1891,7 @@ pub fn run(startup_opts: StartupOptions) {
             clear_audit_logs_cmd,
             update_app_settings,
             toggle_favorite_peer,
+            upsert_saved_peer_cmd,
             remove_saved_peer,
             connect_to_partner_cmd,
             reconnect_viewer_session_cmd,

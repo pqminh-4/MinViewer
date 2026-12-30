@@ -136,7 +136,7 @@ export const UninstallApp: React.FC<Props> = ({ boot }) => {
             type="button"
             onClick={() => installerBridge.minimizeWindow()}
             className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-hover hover:text-mv-fg transition-colors cursor-pointer"
-            title="Minimize"
+            title={t.minimizeTitle}
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
@@ -146,7 +146,7 @@ export const UninstallApp: React.FC<Props> = ({ boot }) => {
             disabled={working !== null}
             onClick={() => installerBridge.closeWindow()}
             className="h-full w-10 flex items-center justify-center text-mv-secondary hover:bg-mv-danger hover:text-white disabled:opacity-35 transition-colors cursor-pointer"
-            title="Close"
+            title={t.closeTitle}
           >
             <X className="w-4 h-4" />
           </button>

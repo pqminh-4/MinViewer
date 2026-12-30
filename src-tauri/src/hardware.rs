@@ -8,6 +8,7 @@ pub struct HardwareProfile {
     pub windows_transparency_enabled: bool,
     pub recommended_mode: String,
     pub low_spec_reason: Option<String>,
+    pub low_spec_reason_codes: Vec<String>,
 }
 
 /// Đề xuất mức hiệu năng tối ưu dựa trên nhân CPU, RAM vật lý và tùy chọn Transparency của Windows
@@ -16,24 +17,39 @@ pub fn evaluate_hardware_recommendation(
     total_ram_mb: u64,
     windows_transparency_enabled: bool,
 ) -> (String, Option<String>) {
+    let (mode, reason, _) =
+        evaluate_hardware_recommendation_detailed(cpu_cores, total_ram_mb, windows_transparency_enabled);
+    (mode, reason)
+}
+
+pub fn evaluate_hardware_recommendation_detailed(
+    cpu_cores: usize,
+    total_ram_mb: u64,
+    windows_transparency_enabled: bool,
+) -> (String, Option<String>, Vec<String>) {
     let mut reasons: Vec<String> = Vec::new();
+    let mut codes: Vec<String> = Vec::new();
     if total_ram_mb > 0 && total_ram_mb <= 4096 {
         reasons.push(format!("RAM hệ thống {:.1} GB (≤ 4 GB)", total_ram_mb as f64 / 1024.0));
+        codes.push("low_ram".into());
     }
     if cpu_cores > 0 && cpu_cores <= 2 {
         reasons.push(format!("CPU {cpu_cores} luồng xử lý"));
+        codes.push("low_cpu".into());
     }
     if !windows_transparency_enabled {
         reasons.push("Windows đang tắt Hiệu ứng Trong suốt (Transparency Effects)".into());
+        codes.push("transparency_off".into());
     }
 
     if !reasons.is_empty() {
         (
             "low_spec".into(),
             Some(format!("Đề xuất Chế độ máy yếu do: {}.", reasons.join(" • "))),
+            codes,
         )
     } else {
-        ("balanced".into(), None)
+        ("balanced".into(), None, codes)
     }
 }
 
@@ -121,8 +137,12 @@ pub fn detect_hardware_profile() -> HardwareProfile {
         .unwrap_or(4);
     let total_ram_mb = read_total_ram_mb();
     let windows_transparency_enabled = read_windows_transparency_enabled();
-    let (recommended_mode, low_spec_reason) =
-        evaluate_hardware_recommendation(cpu_cores, total_ram_mb, windows_transparency_enabled);
+    let (recommended_mode, low_spec_reason, low_spec_reason_codes) =
+        evaluate_hardware_recommendation_detailed(
+            cpu_cores,
+            total_ram_mb,
+            windows_transparency_enabled,
+        );
 
     HardwareProfile {
         cpu_cores,
@@ -130,6 +150,7 @@ pub fn detect_hardware_profile() -> HardwareProfile {
         windows_transparency_enabled,
         recommended_mode,
         low_spec_reason,
+        low_spec_reason_codes,
     }
 }
 

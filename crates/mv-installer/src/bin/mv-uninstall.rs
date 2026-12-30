@@ -125,10 +125,9 @@ fn schedule_self_cleanup_if_in_temp() {
 }
 
 fn main() {
-    cleanup_stale_installer_temp_artifacts();
     let args: Vec<String> = std::env::args().collect();
 
-    // 1. Tiến trình con nâng quyền Administrator chạy ngầm (nhận spec Base64 trực tiếp từ CLI)
+    // 1. Tiến trình con nâng quyền Administrator chạy ngầm (tuyệt đối KHÔNG dọn %TEMP% của user thường trước nhánh này — P2-12)
     if let Some(pos) = args.iter().position(|a| a == "--elevated-spec-b64") {
         if let Some(encoded) = args.get(pos + 1) {
             match run_elevated_worker_from_b64(encoded, None) {
@@ -142,6 +141,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    cleanup_stale_installer_temp_artifacts();
     let origin_dir = relaunch_from_temp_if_needed(&args);
 
     // 2. Chế độ gỡ cài đặt im lặng (`--silent` hoặc `/S`)

@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+# Optional pure-Rust JPEG decode helper kept for future native (non-WebView) client targets
 native-render = ["dep:zune-jpeg"]
 
 [dependencies]

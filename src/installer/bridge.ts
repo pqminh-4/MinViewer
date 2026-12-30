@@ -3,7 +3,10 @@ import type { PerformanceMode } from "../types/protocol";
 
 export type SetupPresetMode = "personal" | "office247" | "portable";
 export type InstallScope = "currentUser" | "perMachine";
-export type PreferredCodecChoice = "DirtyTilesJpeg" | "H264AnnexB";
+export type PreferredCodecChoice =
+  | "DirtyTilesJpeg"
+  | "DirtyTilesLz4"
+  | "H264AnnexB";
 
 export interface BootEnvironmentInfo {
   appMode: "setup" | "uninstall";
@@ -122,7 +125,7 @@ export function getBootInfo(): BootEnvironmentInfo {
   const modeParam = params.get("mode") === "uninstall" ? "uninstall" : "setup";
   return {
     appMode: modeParam,
-    version: "0.6.0",
+    version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.6.1",
     defaultDeviceName: "DESKTOP-MINVIEWER",
     osVersion: "Windows 11 (24H2)",
     osLang: "vi",

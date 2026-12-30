@@ -61,7 +61,7 @@ export const Titlebar: React.FC<Props> = ({
             MinViewer
           </span>
           <span className="font-mono text-[11px] text-mv-muted">
-            v{appVersion || "0.6.0"}
+            v{appVersion || (typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.6.1")}
           </span>
         </div>
 

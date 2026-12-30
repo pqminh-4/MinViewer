@@ -10,6 +10,7 @@ export interface HardwareProfile {
   windows_transparency_enabled: boolean;
   recommended_mode: PerformanceMode;
   low_spec_reason: string | null;
+  low_spec_reason_codes?: string[];
 }
 
 export type NatTopology =
@@ -86,6 +87,11 @@ export interface AppSettings {
   device_name: string;
   enable_fallback_relay: boolean;
   enable_lan_discovery: boolean;
+  enable_dht_discovery?: boolean;
+  enable_stun_probe?: boolean;
+  accept_incoming_connections?: boolean;
+  require_interactive_approval?: boolean;
+  blocked_partner_ids?: string[];
   unattended_enabled: boolean;
   has_unattended_password: boolean;
   permissions: HostPermissions;
@@ -131,8 +137,19 @@ export interface NodeStatusSnapshot {
   hardware_profile?: HardwareProfile;
   autostart_disabled_by_os?: boolean;
   autostart_blocked_reason?: string | null;
+  autostart_blocked_reason_code?: string | null;
   active_host_sessions: IncomingHostSessionInfo[];
   active_viewer_sessions_count: number;
+}
+
+export interface IncomingConsentPromptDto {
+  request_id: string;
+  viewer_name: string;
+  viewer_partner_id: string;
+  formatted_viewer_id: string;
+  mode: SessionMode;
+  session_fingerprint: string;
+  timeout_secs: number;
 }
 
 export interface UpdateAvailableInfo {

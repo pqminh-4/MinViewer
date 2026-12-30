@@ -40,6 +40,10 @@ pub enum ElevatedTaskSpec {
     },
     Uninstall {
         install_dir: String,
+        #[serde(default)]
+        remove_machine_data: bool,
+        #[serde(default)]
+        deferred_temp_paths: Vec<String>,
     },
 }
 
@@ -288,7 +292,11 @@ pub fn execute_privileged_spec(
             Ok(())
         }
 
-        ElevatedTaskSpec::Uninstall { install_dir } => {
+        ElevatedTaskSpec::Uninstall {
+            install_dir,
+            remove_machine_data,
+            deferred_temp_paths,
+        } => {
             let dir = validate_managed_install_dir(Path::new(install_dir))?;
             let looks_like_install = is_registered_or_default_install_dir(&dir)
                 || dir.join("minviewer.exe").is_file()
@@ -316,6 +324,42 @@ pub fn execute_privileged_spec(
                 }
                 if let Some(sm) = start_menu_shortcut_path_for_scope(true) {
                     let _ = fs::remove_file(sm);
+                }
+                // Xóa dữ liệu máy (%PROGRAMDATA%\MinViewer) khi người dùng chọn xóa dữ liệu (P2-11)
+                if *remove_machine_data {
+                    if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+                        let pd_dir = std::path::PathBuf::from(progdata).join("MinViewer");
+                        if pd_dir.is_dir() && !is_reparse_point(&pd_dir) {
+                            let _ = fs::remove_dir_all(&pd_dir);
+                        }
+                    }
+                }
+                // Đăng ký MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) ngay trong ngữ cảnh Admin cho Maint-*.exe & WV2 cache (P2-11)
+                let temp_norm = std::env::temp_dir()
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                for raw_p in deferred_temp_paths.iter().take(4) {
+                    let cand = Path::new(raw_p);
+                    if !cand.exists() || is_reparse_point(cand) {
+                        continue;
+                    }
+                    let cand_norm = cand
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .to_ascii_lowercase();
+                    let name = cand
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    let allowed_name = (name.starts_with("MinViewer-Maint-")
+                        && name.ends_with(".exe"))
+                        || name == "MinViewer-Installer-WV2"
+                        || cand_norm.contains("\\minviewer-installer-wv2\\");
+                    if cand_norm.starts_with(&format!("{temp_norm}\\")) && allowed_name {
+                        crate::system_ops::register_deferred_temp_delete(cand);
+                    }
                 }
             }
 
@@ -437,6 +481,8 @@ mod tests {
     fn uninstall_spec_rejects_system_and_non_minviewer_directories() {
         let win_spec = ElevatedTaskSpec::Uninstall {
             install_dir: r"C:\Windows\System32".into(),
+            remove_machine_data: false,
+            deferred_temp_paths: vec![],
         };
         assert!(execute_privileged_spec(&win_spec, None).is_err());
 
@@ -450,6 +496,8 @@ mod tests {
 
         let other_spec = ElevatedTaskSpec::Uninstall {
             install_dir: temp_other.to_string_lossy().to_string(),
+            remove_machine_data: false,
+            deferred_temp_paths: vec![],
         };
         assert!(execute_privileged_spec(&other_spec, None).is_err());
         assert!(temp_other.join("important.txt").is_file());

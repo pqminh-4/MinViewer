@@ -58,7 +58,16 @@ export const RemoteSessionWindow: React.FC<Props> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [viewOnly, setViewOnly] = useState(initialMode === "ViewOnly");
   const [audioMuted, setAudioMuted] = useState(false);
+  const [audioVolume, setAudioVolume] = useState(0.9);
   const [clipboardEnabled, setClipboardEnabled] = useState(true);
+  const [codecFallbackNotice, setCodecFallbackNotice] = useState<string | null>(
+    null
+  );
+
+  const audioMutedRef = useRef(audioMuted);
+  const clipboardEnabledRef = useRef(clipboardEnabled);
+  audioMutedRef.current = audioMuted;
+  clipboardEnabledRef.current = clipboardEnabled;
 
   const [chatOpen, setChatOpen] = useState(false);
   const [unreadChat, setUnreadChat] = useState(0);
@@ -90,7 +99,6 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         setLanguage(nextLang);
         document.documentElement.lang = nextLang;
         setPerfMode(mode);
-        setCodec(snap.settings.preferred_codec);
         applyThemeDom(snap.settings.theme === "light", "solid", mode);
         if (mode === "low_spec" && !userOverrodeQualityRef.current) {
           setQuality("Speed");
@@ -98,6 +106,10 @@ export const RemoteSessionWindow: React.FC<Props> = ({
         }
       })
       .catch(() => {});
+
+    // Đồng bộ lại trạng thái Audio/Clipboard hiện tại của cửa sổ sang phiên Rust (tránh lệch sau Kết nối lại 1 chạm — P1-07)
+    void mvApi.setAudioMuted(activeSessionId, audioMutedRef.current);
+    void mvApi.setClipboardSync(activeSessionId, clipboardEnabledRef.current);
 
     void mvApi
       .getViewerSessionInfo(activeSessionId)
@@ -143,12 +155,14 @@ export const RemoteSessionWindow: React.FC<Props> = ({
       mvApi.subscribeEvent<SessionTelemetry>("viewer:telemetry", (tel) => {
         if (tel.session_id === activeSessionId) {
           setTelemetry(tel);
-          if (tel.codec.includes("H.264")) {
-            setCodec("H264AnnexB");
-          } else if (tel.codec.includes("LZ4")) {
-            setCodec("DirtyTilesLz4");
-          } else if (tel.codec.includes("Tiles")) {
-            setCodec("DirtyTilesJpeg");
+          if (tel.codec) {
+            if (tel.codec.includes("H.264")) {
+              setCodec("H264AnnexB");
+            } else if (tel.codec.includes("LZ4")) {
+              setCodec("DirtyTilesLz4");
+            } else if (tel.codec.includes("Tiles")) {
+              setCodec("DirtyTilesJpeg");
+            }
           }
         }
       }),
@@ -392,6 +406,8 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             }}
             audioMuted={audioMuted}
             onToggleAudio={handleToggleAudio}
+            audioVolume={audioVolume}
+            onChangeAudioVolume={setAudioVolume}
             clipboardEnabled={clipboardEnabled}
             onToggleClipboard={handleToggleClipboard}
             fileDrawerOpen={fileDrawerOpen}
@@ -407,9 +423,33 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             }}
             onSpecialAction={handleSpecialAction}
             telemetry={telemetry}
+            onMinimizeWindow={() => mvApi.windowMinimize()}
+            onMaximizeWindow={() => mvApi.windowToggleMaximize()}
             onDisconnect={() => void handleDisconnect()}
           />
         )}
+
+        <AnimatePresence>
+          {codecFallbackNotice && (
+            <motion.div
+              key="codec-fallback"
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={MV_TRANSITION_MODAL}
+              className="fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl mv-toolbar-canvas border-mv-amber-border flex items-center gap-2.5 text-[12px] text-mv-amber-fg"
+            >
+              <span>{codecFallbackNotice}</span>
+              <button
+                type="button"
+                onClick={() => setCodecFallbackNotice(null)}
+                className="text-slate-300 hover:text-white cursor-pointer"
+              >
+                ×
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <AnimatePresence>
           {uacWarning && (
@@ -452,7 +492,35 @@ export const RemoteSessionWindow: React.FC<Props> = ({
           )}
         </AnimatePresence>
 
-        {summary && summary.mode !== "FileTransferOnly" ? (
+        {!summary ? (
+          <div className="flex-1 mv-window-shell flex flex-col">
+            <div
+              data-tauri-drag-region
+              className="h-10 px-3 flex items-center justify-end gap-1.5 border-b border-mv-subtle bg-mv-rail shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => mvApi.windowMinimize()}
+                className="px-2.5 py-1 rounded-md text-mv-secondary hover:bg-mv-hover hover:text-mv-fg text-[12px] cursor-pointer"
+              >
+                —
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDisconnect()}
+                className="px-2.5 py-1 rounded-md text-mv-secondary hover:bg-mv-danger hover:text-white text-[12px] cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+            <div className="flex-1 flex flex-col items-center justify-center gap-3 text-mv-fg">
+              <div className="w-8 h-8 rounded-full border-2 border-mv-strong border-t-mv-accent animate-spin mv-spin-essential" />
+              <span className="text-[13px] text-mv-secondary font-medium">
+                {t.loadingSession}
+              </span>
+            </div>
+          </div>
+        ) : summary.mode !== "FileTransferOnly" ? (
           <WebCodecsCanvas
             key={activeSessionId}
             sessionId={activeSessionId}
@@ -460,8 +528,14 @@ export const RemoteSessionWindow: React.FC<Props> = ({
             scaleMode={scaleMode}
             selectedMonitor={selectedMonitor}
             audioMuted={audioMuted}
+            audioVolume={audioVolume}
             performanceMode={perfMode}
             language={language}
+            onCodecFallback={(fb) => {
+              setCodec(fb);
+              setCodecFallbackNotice(t.h264FallbackToast);
+              window.setTimeout(() => setCodecFallbackNotice(null), 7000);
+            }}
           />
         ) : (
           <div className="flex-1 mv-window-shell flex flex-col items-center justify-center gap-3 text-mv-fg text-sm">

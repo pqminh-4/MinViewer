@@ -11,7 +11,7 @@ use mv_protocol::{
     StreamKind, VideoCodec,
 };
 use mv_service::{AgentIpcRequest, AgentIpcResponse, BlockingAgentClient, ElevatedAgentClient};
-use mv_transfer::{ClipboardBridge, FileTransferServer};
+use mv_transfer::{ClipboardBridge, FileTransferServer, SharedTransferLimits};
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -298,6 +298,34 @@ pub fn spawn_verified_host_session(
                     let mut uac_agent = BlockingAgentClient::new();
                     let mut last_secure_state = false;
                     let mut last_monitor_check = Instant::now();
+                    let mut force_emit_once = true;
+                    let mut last_sent_cursor: Option<(f32, f32, bool, u64, Instant)> = None;
+
+                    let mut maybe_send_cursor = |x_norm: f32, y_norm: f32, visible: bool, shape_hash: u64| {
+                        let now = Instant::now();
+                        let should_send = match last_sent_cursor {
+                            None => true,
+                            Some((lx, ly, lv, lh, lt)) => {
+                                (x_norm - lx).abs() > 1e-4
+                                    || (y_norm - ly).abs() > 1e-4
+                                    || visible != lv
+                                    || shape_hash != lh
+                                    || now.duration_since(lt) >= Duration::from_secs(2)
+                            }
+                        };
+                        if should_send {
+                            last_sent_cursor = Some((x_norm, y_norm, visible, shape_hash, now));
+                            let dgram = RealtimeDatagram::CursorPosition {
+                                x_norm,
+                                y_norm,
+                                visible,
+                                shape_hash,
+                            };
+                            if let Ok(raw) = postcard::to_allocvec(&dgram) {
+                                let _ = conn_dgram.send_datagram(Bytes::from(raw));
+                            }
+                        }
+                    };
 
                     while !*stop_vid.borrow() {
                         let tick_start = Instant::now();
@@ -309,10 +337,13 @@ pub fn spawn_verified_host_session(
                             if fresh != capturer.monitors() {
                                 if let Ok(updated) = capturer.refresh_monitors() {
                                     let _ = monitors_tx.send(updated.clone());
+                                    let _ = uac_agent.request(&AgentIpcRequest::RefreshMonitors);
                                     let _ = ctrl_out_vid.send(ControlMessage::MonitorsChanged {
                                         monitors: updated,
                                     });
+                                    capturer.invalidate_frame_cache();
                                     encoder.request_keyframe();
+                                    force_emit_once = true;
                                 }
                             }
                         }
@@ -322,18 +353,30 @@ pub fn spawn_verified_host_session(
                                 CaptureCtrlCmd::SelectMonitor(m) => {
                                     let _ = capturer.select_monitor(m);
                                     let _ = uac_agent.request(&AgentIpcRequest::SelectMonitor(m));
+                                    capturer.invalidate_frame_cache();
                                     encoder.request_keyframe();
+                                    force_emit_once = true;
                                 }
                                 CaptureCtrlCmd::SetQuality { preset, target_fps } => {
                                     encoder.set_quality(preset, target_fps);
+                                    capturer.invalidate_frame_cache();
+                                    encoder.request_keyframe();
+                                    force_emit_once = true;
                                 }
                                 CaptureCtrlCmd::SetCodec(codec) => {
                                     encoder.set_preferred_codec(codec);
+                                    capturer.invalidate_frame_cache();
+                                    encoder.request_keyframe();
+                                    force_emit_once = true;
                                 }
                                 CaptureCtrlCmd::ReportRtt(rtt_ms) => {
                                     let _ = encoder.report_network_rtt(rtt_ms);
                                 }
-                                CaptureCtrlCmd::ForceKeyframe => encoder.request_keyframe(),
+                                CaptureCtrlCmd::ForceKeyframe => {
+                                    capturer.invalidate_frame_cache();
+                                    encoder.request_keyframe();
+                                    force_emit_once = true;
+                                }
                             }
                         }
 
@@ -393,16 +436,13 @@ pub fn spawn_verified_host_session(
                                     if let Some(shape) = cursor_new_shape {
                                         let _ = ctrl_out_vid.send(ControlMessage::CursorShape(shape));
                                     }
-                                    let dgram = RealtimeDatagram::CursorPosition {
-                                        x_norm: cursor_x_norm,
-                                        y_norm: cursor_y_norm,
-                                        visible: cursor_visible,
-                                        shape_hash: cursor_shape_hash,
-                                    };
-                                    if let Ok(raw) = postcard::to_allocvec(&dgram) {
-                                        let _ = conn_dgram.send_datagram(Bytes::from(raw));
-                                    }
-                                    if has_changes && !bgra.is_empty() {
+                                    maybe_send_cursor(
+                                        cursor_x_norm,
+                                        cursor_y_norm,
+                                        cursor_visible,
+                                        cursor_shape_hash,
+                                    );
+                                    if (has_changes || force_emit_once) && !bgra.is_empty() {
                                         let now_us = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
                                             .unwrap_or_default()
@@ -417,6 +457,7 @@ pub fn spawn_verified_host_session(
                                         ) {
                                             if let Ok(framed) = encode_framed(&pkt) {
                                                 let _ = frame_tx.try_send(framed);
+                                                force_emit_once = false;
                                             }
                                         }
                                     }
@@ -427,20 +468,17 @@ pub fn spawn_verified_host_session(
                                 if let Some(shape) = cur.new_shape {
                                     let _ = ctrl_out_vid.send(ControlMessage::CursorShape(shape));
                                 }
-                                let dgram = RealtimeDatagram::CursorPosition {
-                                    x_norm: cur.x_norm,
-                                    y_norm: cur.y_norm,
-                                    visible: cur.visible,
-                                    shape_hash: cur.shape_hash,
-                                };
-                                if let Ok(raw) = postcard::to_allocvec(&dgram) {
-                                    let _ = conn_dgram.send_datagram(Bytes::from(raw));
-                                }
+                                maybe_send_cursor(
+                                    cur.x_norm,
+                                    cur.y_norm,
+                                    cur.visible,
+                                    cur.shape_hash,
+                                );
                             }
 
                             if frame_tx.capacity() > 0 {
                                 if let Ok(frame) = capturer.capture_next_frame() {
-                                    if frame.has_changes {
+                                    if frame.has_changes || force_emit_once {
                                         if let Ok(Some(pkt)) = encoder.encode_bgra_frame(
                                             frame.bgra,
                                             frame.width,
@@ -451,6 +489,7 @@ pub fn spawn_verified_host_session(
                                         ) {
                                             if let Ok(framed) = encode_framed(&pkt) {
                                                 let _ = frame_tx.try_send(framed);
+                                                force_emit_once = false;
                                             }
                                         }
                                     }
@@ -565,15 +604,17 @@ pub fn spawn_verified_host_session(
             let sid_bi = sid_streams.clone();
             let shared_cb_in = shared_cb.clone();
 
+            let transfer_limits = SharedTransferLimits::new();
             let bi_loop = tokio::spawn(async move {
                 while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
                     let Ok(kind_b) = recv.read_u8().await else {
                         continue;
                     };
                     let perms_c = perms_bi.clone();
+                    let limits_c = transfer_limits.clone();
                     if let Some(StreamKind::FileTransfer) = StreamKind::from_byte(kind_b) {
                         tokio::spawn(async move {
-                            let mut ft_server = FileTransferServer::new();
+                            let mut ft_server = FileTransferServer::with_shared_limits(limits_c);
                             while let Ok(req) = read_framed(&mut recv).await {
                                 let allow = perms_c.read().allow_file_transfer;
                                 let resp = ft_server.handle_request(req, allow).await;
@@ -607,6 +648,7 @@ pub fn spawn_verified_host_session(
                                 let initial_mons = mon_rx.borrow_and_update().clone();
                                 let mut injector = create_platform_injector(initial_mons);
                                 let mut agent_client = ElevatedAgentClient::try_connect().await;
+                                let mut last_agent_retry = Instant::now();
 
                                 while let Ok(ev) = read_framed::<_, InputEvent>(&mut recv).await {
                                     if mon_rx.has_changed().unwrap_or(false) {
@@ -625,7 +667,10 @@ pub fn spawn_verified_host_session(
                                     }
 
                                     let mut handled_by_agent = false;
-                                    if agent_client.is_none() {
+                                    if agent_client.is_none()
+                                        && last_agent_retry.elapsed() >= Duration::from_secs(2)
+                                    {
+                                        last_agent_retry = Instant::now();
                                         agent_client = ElevatedAgentClient::try_connect().await;
                                     }
                                     if let Some(ref mut client) = agent_client {

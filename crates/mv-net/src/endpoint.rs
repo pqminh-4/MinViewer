@@ -1,7 +1,7 @@
 use crate::{
     dht_slot::MainlineDhtDirectory,
     lan_mdns::LanDiscoveryService,
-    nat_probe::{detect_local_ips, probe_network_diagnostics, NetworkDiagnostics},
+    nat_probe::{detect_local_ips, probe_network_diagnostics, NatTopology, NetworkDiagnostics},
     NetError,
 };
 use iroh::{
@@ -26,9 +26,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(38);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RATE_LIMITER_ENTRIES: usize = 4096;
 const MAX_BEP44_DIRECT_ADDRS: usize = 10;
+const GLOBAL_AUTH_FAILURE_LIMIT: u32 = 15;
+const GLOBAL_AUTH_LOCKOUT_SECS: u64 = 60;
 
 fn sanitize_peer_label(raw: &str, max_chars: usize, fallback: &str) -> String {
     let cleaned: String = raw
@@ -57,6 +60,10 @@ pub struct NodeConfig {
     pub enable_fallback_relay: bool,
     /// Bật dịch vụ phát hiện máy tự động trong mạng LAN
     pub enable_lan_discovery: bool,
+    /// Bật phân giải & xuất bản địa chỉ ẩn danh trên mạng BitTorrent Mainline DHT (BEP-44)
+    pub enable_dht_discovery: bool,
+    /// Bật thăm dò chẩn đoán NAT qua máy chủ Public STUN
+    pub enable_stun_probe: bool,
     /// Cấu hình bootstrap DHT tùy chỉnh (None = dùng Mainline DHT toàn cầu thực tế)
     pub custom_dht_bootstrap: Option<Vec<String>>,
 }
@@ -71,8 +78,34 @@ impl Default for NodeConfig {
             os_name: "Windows".into(),
             enable_fallback_relay: true,
             enable_lan_discovery: true,
+            enable_dht_discovery: true,
+            enable_stun_probe: true,
             custom_dht_bootstrap: None,
         }
+    }
+}
+
+/// Thông tin yêu cầu Chấp thuận phiên đến sau khi đã vượt qua SPAKE2
+#[derive(Debug, Clone)]
+pub struct IncomingApprovalRequest {
+    pub viewer_name: String,
+    pub viewer_partner_id: String,
+    pub mode: SessionMode,
+    pub session_fingerprint: String,
+    pub used_unattended_slot: bool,
+}
+
+/// Chi tiết lỗi xác thực phiên đến kèm danh tính đối tác (nếu đã đọc được từ Hello/TLS) để ghi Audit Log
+#[derive(Debug)]
+pub struct IncomingAuthFailure {
+    pub viewer_name: Option<String>,
+    pub viewer_partner_id: Option<String>,
+    pub error: NetError,
+}
+
+impl std::fmt::Display for IncomingAuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
     }
 }
 
@@ -112,9 +145,11 @@ pub struct P2pNode {
     hostname: Arc<RwLock<String>>,
     os_name: String,
     relay_enabled: bool,
+    stun_probe_enabled: bool,
     lan: Option<LanDiscoveryService>,
     dht: Option<MainlineDhtDirectory>,
     rate_limiter: Arc<Mutex<HashMap<String, AuthAttemptState>>>,
+    global_auth_throttle: Arc<Mutex<AuthAttemptState>>,
 }
 
 impl P2pNode {
@@ -158,27 +193,33 @@ impl P2pNode {
             None
         };
 
-        let dht = match &config.custom_dht_bootstrap {
-            Some(boot) => match MainlineDhtDirectory::with_bootstrap(boot) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    warn!("Không thể khởi tạo Mainline DHT tùy chỉnh: {e}");
-                    None
-                }
-            },
-            None => match MainlineDhtDirectory::connect_global() {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    warn!("Không thể khởi tạo Mainline DHT toàn cầu: {e}");
-                    None
-                }
-            },
+        let dht = if config.enable_dht_discovery {
+            match &config.custom_dht_bootstrap {
+                Some(boot) => match MainlineDhtDirectory::with_bootstrap(boot) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        warn!("Không thể khởi tạo Mainline DHT tùy chỉnh: {e}");
+                        None
+                    }
+                },
+                None => match MainlineDhtDirectory::connect_global() {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        warn!("Không thể khởi tạo Mainline DHT toàn cầu: {e}");
+                        None
+                    }
+                },
+            }
+        } else {
+            None
         };
 
         info!(
             partner_id = %partner_id,
             endpoint_id = %endpoint.id(),
             relay_coordination = config.enable_fallback_relay,
+            dht_discovery = config.enable_dht_discovery,
+            stun_probe = config.enable_stun_probe,
             "Khởi chạy thành công nút mạng MinViewer P2P"
         );
 
@@ -188,9 +229,15 @@ impl P2pNode {
             hostname: Arc::new(RwLock::new(config.hostname)),
             os_name: config.os_name,
             relay_enabled: config.enable_fallback_relay,
+            stun_probe_enabled: config.enable_stun_probe,
             lan,
             dht,
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            global_auth_throttle: Arc::new(Mutex::new(AuthAttemptState {
+                failures: 0,
+                window_started: Instant::now(),
+                blocked_until: None,
+            })),
         })
     }
 
@@ -309,8 +356,20 @@ impl P2pNode {
             .unwrap_or_default()
     }
 
-    /// Thực hiện chẩn đoán loại NAT hiện tại
+    /// Thực hiện chẩn đoán loại NAT hiện tại (tôn trọng tùy chọn tắt STUN)
     pub async fn diagnose_network(&self) -> NetworkDiagnostics {
+        if !self.stun_probe_enabled {
+            let (local_ipv4s, global_ipv6) = tokio::task::spawn_blocking(detect_local_ips)
+                .await
+                .unwrap_or_default();
+            return NetworkDiagnostics {
+                topology: NatTopology::LanOnlyOrOffline,
+                public_ipv4: None,
+                global_ipv6,
+                local_ipv4s,
+                stun_rtt_ms: None,
+            };
+        }
         probe_network_diagnostics().await
     }
 
@@ -536,16 +595,14 @@ impl P2pNode {
         mode: SessionMode,
     ) -> Result<VerifiedViewerSession, NetError> {
         let conn_timeout = conn.clone();
-        match tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            self.perform_viewer_handshake_inner(conn, norm_target_id, norm_pw, mode),
-        )
-        .await
+        match self
+            .perform_viewer_handshake_inner(conn, norm_target_id, norm_pw, mode)
+            .await
         {
-            Ok(res) => res,
-            Err(_) => {
-                conn_timeout.close(408u32.into(), b"handshake-timeout");
-                Err(NetError::Quic("Bắt tay xác thực SPAKE2 quá thời gian chờ".into()))
+            Ok(res) => Ok(res),
+            Err(e) => {
+                conn_timeout.close(408u32.into(), b"handshake-failed");
+                Err(e)
             }
         }
     }
@@ -576,66 +633,81 @@ impl P2pNode {
         .await
         .map_err(|e| NetError::Quic(format!("Lỗi luồng dẫn xuất SPAKE2: {e}")))??;
 
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetError::Quic(format!("Mở luồng Control thất bại: {e}")))?;
+        let (send, mut recv, fingerprint) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Quic(format!("Mở luồng Control thất bại: {e}")))?;
 
-        send.write_u8(StreamKind::Control as u8)
-            .await
-            .map_err(|e| NetError::Quic(e.to_string()))?;
+            send.write_u8(StreamKind::Control as u8)
+                .await
+                .map_err(|e| NetError::Quic(e.to_string()))?;
 
-        let hello = HandshakePacket::ViewerHello {
-            viewer_name: self.hostname(),
-            viewer_partner_id: self.partner_id.clone(),
-            requested_mode: mode,
-            spake_msg_a: msg_a,
-        };
-        write_framed(&mut send, &hello).await?;
+            let hello = HandshakePacket::ViewerHello {
+                viewer_name: self.hostname(),
+                viewer_partner_id: self.partner_id.clone(),
+                requested_mode: mode,
+                spake_msg_a: msg_a,
+            };
+            write_framed(&mut send, &hello).await?;
 
-        let challenge: HandshakePacket =
-            read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE).await?;
-        let HandshakePacket::HostChallenge { slots } = challenge else {
-            conn.close(400u32.into(), b"invalid-challenge");
-            return Err(NetError::AuthRejected(
-                "Phản hồi xác thực từ đối tác không đúng định dạng".into(),
-            ));
-        };
-        if slots.is_empty() || slots.len() > 4 {
-            conn.close(400u32.into(), b"invalid-challenge-slots");
-            return Err(NetError::AuthRejected(
-                "Số lượng khe thách thức SPAKE2 không hợp lệ".into(),
-            ));
-        }
+            let challenge: HandshakePacket =
+                read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE).await?;
+            let HandshakePacket::HostChallenge { slots } = challenge else {
+                conn.close(400u32.into(), b"invalid-challenge");
+                return Err(NetError::AuthRejected(
+                    "Phản hồi xác thực từ đối tác không đúng định dạng".into(),
+                ));
+            };
+            if slots.is_empty() || slots.len() > 4 {
+                conn.close(400u32.into(), b"invalid-challenge-slots");
+                return Err(NetError::AuthRejected(
+                    "Số lượng khe thách thức SPAKE2 không hợp lệ".into(),
+                ));
+            }
 
-        let mut matched: Option<(u8, [u8; 32], String)> = None;
-        for (idx, slot) in slots.iter().enumerate() {
-            if let Ok((expected_host_mac, viewer_mac, fp)) = spake.finish(&slot.spake_msg_b) {
-                if constant_time_eq_32(&expected_host_mac, &slot.host_confirm_mac) {
-                    matched = Some((idx as u8, viewer_mac, fp));
-                    break;
+            let mut matched: Option<(u8, [u8; 32], String)> = None;
+            for (idx, slot) in slots.iter().enumerate() {
+                if let Ok((expected_host_mac, viewer_mac, fp)) = spake.finish(&slot.spake_msg_b) {
+                    if constant_time_eq_32(&expected_host_mac, &slot.host_confirm_mac) {
+                        matched = Some((idx as u8, viewer_mac, fp));
+                        break;
+                    }
                 }
             }
-        }
 
-        let Some((slot_index, viewer_confirm_mac, fingerprint)) = matched else {
-            conn.close(401u32.into(), b"bad-password");
-            return Err(NetError::AuthRejected(
-                "Sai mật khẩu kết nối hoặc đối tác đã đổi mật khẩu phiên mới".into(),
-            ));
-        };
+            let Some((slot_index, viewer_confirm_mac, fingerprint)) = matched else {
+                conn.close(401u32.into(), b"bad-password");
+                return Err(NetError::AuthRejected(
+                    "Sai mật khẩu kết nối hoặc đối tác đã đổi mật khẩu phiên mới".into(),
+                ));
+            };
 
-        write_framed(
-            &mut send,
-            &HandshakePacket::ViewerConfirm {
-                slot_index,
-                viewer_confirm_mac,
-            },
+            write_framed(
+                &mut send,
+                &HandshakePacket::ViewerConfirm {
+                    slot_index,
+                    viewer_confirm_mac,
+                },
+            )
+            .await?;
+
+            Ok::<_, NetError>((send, recv, fingerprint))
+        })
+        .await
+        .map_err(|_| NetError::Quic("Bắt tay xác thực SPAKE2 quá thời gian chờ".into()))??;
+
+        // Cho phép chờ tối đa 38s để chủ máy duyệt Hộp thoại Chấp thuận kết nối (30s) nếu đang bật
+        let outcome: HandshakePacket = tokio::time::timeout(
+            APPROVAL_WAIT_TIMEOUT,
+            read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE),
         )
-        .await?;
-
-        let outcome: HandshakePacket =
-            read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE).await?;
+        .await
+        .map_err(|_| {
+            NetError::AuthRejected(
+                "Chủ máy không phản hồi yêu cầu xác nhận kết nối trong thời gian quy định".into(),
+            )
+        })??;
         match outcome {
             HandshakePacket::AuthOutcome {
                 accepted: true,
@@ -739,12 +811,46 @@ impl P2pNode {
         }
     }
 
+    fn check_global_rate_limit(&self) -> bool {
+        let now = Instant::now();
+        let st = self
+            .global_auth_throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(until) = st.blocked_until {
+            if now < until {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_global_auth_failure(&self) {
+        let now = Instant::now();
+        let mut st = self
+            .global_auth_throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(st.window_started) > Duration::from_secs(60) {
+            st.failures = 0;
+            st.window_started = now;
+            st.blocked_until = None;
+        }
+        st.failures += 1;
+        if st.failures >= GLOBAL_AUTH_FAILURE_LIMIT {
+            st.blocked_until = Some(now + Duration::from_secs(GLOBAL_AUTH_LOCKOUT_SECS));
+        }
+    }
+
     fn record_auth_keys(&self, ip_key: Option<&str>, ep_key: Option<&str>, success: bool) {
         if let Some(k) = ip_key {
             self.record_auth_result(k, success);
         }
         if let Some(k) = ep_key {
             self.record_auth_result(k, success);
+        }
+        if !success {
+            self.record_global_auth_failure();
         }
     }
 
@@ -753,70 +859,174 @@ impl P2pNode {
         self.endpoint.accept().await
     }
 
-    /// Xác thực một kết nối QUIC đến với timeout 12s, giới hạn frame pre-auth 64 KiB và chống brute-force theo IP + EndpointId
+    /// Xác thực một kết nối QUIC đến với timeout 12s, giới hạn frame pre-auth 64 KiB và chống brute-force theo IP + EndpointId + Toàn cục
     pub async fn authenticate_incoming(
         &self,
         incoming: iroh::endpoint::Incoming,
         valid_materials: &[DerivedPasswordMaterial],
         host_info: HostSystemInfo,
     ) -> Result<VerifiedHostSession, NetError> {
+        self.authenticate_incoming_with_approval(
+            incoming,
+            valid_materials,
+            host_info,
+            |_| async { Ok(()) },
+        )
+        .await
+        .map_err(|f| f.error)
+    }
+
+    /// Xác thực SPAKE2 đầy đủ rồi gọi `approval_hook` (hỗ trợ Danh sách chặn & Hộp thoại Chấp thuận 30s)
+    pub async fn authenticate_incoming_with_approval<F, Fut>(
+        &self,
+        incoming: iroh::endpoint::Incoming,
+        valid_materials: &[DerivedPasswordMaterial],
+        host_info: HostSystemInfo,
+        approval_hook: F,
+    ) -> Result<VerifiedHostSession, IncomingAuthFailure>
+    where
+        F: FnOnce(IncomingApprovalRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        if !self.check_global_rate_limit() {
+            incoming.ignore();
+            return Err(IncomingAuthFailure {
+                viewer_name: None,
+                viewer_partner_id: None,
+                error: NetError::AuthRejected(
+                    "Tạm khóa nhận kết nối 60 giây do phát hiện quá nhiều lượt thử sai mật khẩu liên tiếp"
+                        .into(),
+                ),
+            });
+        }
+
         let dbg_addr = format!("{:?}", incoming.remote_addr());
         let ip_key = Self::extract_direct_ip_rate_key(&dbg_addr);
         if let Some(ref k) = ip_key {
             if !self.check_rate_limit(k) {
                 incoming.ignore();
-                return Err(NetError::AuthRejected(
-                    "Tạm khóa kết nối từ nguồn nhập sai mật khẩu quá 5 lần liên tiếp".into(),
-                ));
+                return Err(IncomingAuthFailure {
+                    viewer_name: None,
+                    viewer_partner_id: None,
+                    error: NetError::AuthRejected(
+                        "Tạm khóa kết nối từ nguồn nhập sai mật khẩu quá 5 lần liên tiếp".into(),
+                    ),
+                });
             }
         }
 
-        tokio::time::timeout(
+        let pre_approved = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            self.authenticate_incoming_inner(incoming, ip_key, valid_materials, host_info),
+            self.authenticate_incoming_spake_only(incoming, ip_key, valid_materials),
         )
         .await
-        .map_err(|_| NetError::Quic("Bắt tay xác thực kết nối đến quá thời gian chờ".into()))?
+        .map_err(|_| IncomingAuthFailure {
+            viewer_name: None,
+            viewer_partner_id: None,
+            error: NetError::Quic("Bắt tay xác thực kết nối đến quá thời gian chờ".into()),
+        })??;
+
+        let (conn, mut send, recv, req) = pre_approved;
+
+        if let Err(reject_reason) = approval_hook(req.clone()).await {
+            let _ = write_framed(
+                &mut send,
+                &HandshakePacket::AuthOutcome {
+                    accepted: false,
+                    reason: Some(reject_reason.clone()),
+                    session_fingerprint: String::new(),
+                    host_info: None,
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            conn.close(403u32.into(), b"host-rejected");
+            return Err(IncomingAuthFailure {
+                viewer_name: Some(req.viewer_name),
+                viewer_partner_id: Some(req.viewer_partner_id),
+                error: NetError::AuthRejected(reject_reason),
+            });
+        }
+
+        write_framed(
+            &mut send,
+            &HandshakePacket::AuthOutcome {
+                accepted: true,
+                reason: None,
+                session_fingerprint: req.session_fingerprint.clone(),
+                host_info: Some(host_info),
+            },
+        )
+        .await
+        .map_err(|e| IncomingAuthFailure {
+            viewer_name: Some(req.viewer_name.clone()),
+            viewer_partner_id: Some(req.viewer_partner_id.clone()),
+            error: NetError::Protocol(e),
+        })?;
+
+        Ok(VerifiedHostSession {
+            connection: conn,
+            control_send: send,
+            control_recv: recv,
+            viewer_name: req.viewer_name,
+            viewer_partner_id: req.viewer_partner_id,
+            session_fingerprint: req.session_fingerprint,
+            mode: req.mode,
+        })
     }
 
-    async fn authenticate_incoming_inner(
+    async fn authenticate_incoming_spake_only(
         &self,
         incoming: iroh::endpoint::Incoming,
         ip_key: Option<String>,
         valid_materials: &[DerivedPasswordMaterial],
-        host_info: HostSystemInfo,
-    ) -> Result<VerifiedHostSession, NetError> {
-        let accepting = incoming
-            .accept()
-            .map_err(|e| NetError::Quic(e.to_string()))?;
-        let conn = accepting
-            .await
-            .map_err(|e| NetError::Quic(e.to_string()))?;
+    ) -> Result<(Connection, SendStream, RecvStream, IncomingApprovalRequest), IncomingAuthFailure>
+    {
+        let accepting = incoming.accept().map_err(|e| IncomingAuthFailure {
+            viewer_name: None,
+            viewer_partner_id: None,
+            error: NetError::Quic(e.to_string()),
+        })?;
+        let conn = accepting.await.map_err(|e| IncomingAuthFailure {
+            viewer_name: None,
+            viewer_partner_id: None,
+            error: NetError::Quic(e.to_string()),
+        })?;
 
         let viewer_ep = *conn.remote_id().as_bytes();
+        let verified_viewer_id = derive_partner_id(&viewer_ep);
         let ep_key = format!("ep:{}", hex::encode(viewer_ep));
         if !self.check_rate_limit(&ep_key) {
             conn.close(429u32.into(), b"rate-limited");
-            return Err(NetError::AuthRejected(
-                "Tạm khóa thiết bị nhập sai mật khẩu quá 5 lần liên tiếp".into(),
-            ));
+            return Err(IncomingAuthFailure {
+                viewer_name: None,
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected(
+                    "Tạm khóa thiết bị nhập sai mật khẩu quá 5 lần liên tiếp".into(),
+                ),
+            });
         }
 
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| NetError::Quic(format!("Nhận luồng Control thất bại: {e}")))?;
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| IncomingAuthFailure {
+            viewer_name: None,
+            viewer_partner_id: Some(verified_viewer_id.clone()),
+            error: NetError::Quic(format!("Nhận luồng Control thất bại: {e}")),
+        })?;
 
-        let kind_byte = recv
-            .read_u8()
-            .await
-            .map_err(|e| NetError::Quic(e.to_string()))?;
+        let kind_byte = recv.read_u8().await.map_err(|e| IncomingAuthFailure {
+            viewer_name: None,
+            viewer_partner_id: Some(verified_viewer_id.clone()),
+            error: NetError::Quic(e.to_string()),
+        })?;
         if StreamKind::from_byte(kind_byte) != Some(StreamKind::Control) {
             self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
             conn.close(400u32.into(), b"expected-control-stream");
-            return Err(NetError::AuthRejected(
-                "Luồng đầu tiên không phải Control".into(),
-            ));
+            return Err(IncomingAuthFailure {
+                viewer_name: None,
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected("Luồng đầu tiên không phải Control".into()),
+            });
         }
 
         let hello: HandshakePacket = match read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE)
@@ -826,7 +1036,11 @@ impl P2pNode {
             Err(e) => {
                 self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
                 conn.close(400u32.into(), b"invalid-hello-frame");
-                return Err(NetError::Protocol(e));
+                return Err(IncomingAuthFailure {
+                    viewer_name: None,
+                    viewer_partner_id: Some(verified_viewer_id),
+                    error: NetError::Protocol(e),
+                });
             }
         };
         let HandshakePacket::ViewerHello {
@@ -838,30 +1052,39 @@ impl P2pNode {
         else {
             self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
             conn.close(400u32.into(), b"invalid-hello");
-            return Err(NetError::AuthRejected("Thiếu gói ViewerHello".into()));
+            return Err(IncomingAuthFailure {
+                viewer_name: None,
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected("Thiếu gói ViewerHello".into()),
+            });
         };
 
         let viewer_name = sanitize_peer_label(&viewer_name, 64, "MinViewer");
         let host_ep = *self.endpoint.id().as_bytes();
 
         // Đảm bảo Partner ID đối tác khai báo hợp lệ và khớp tuyệt đối với khóa TLS 1.3 thật
-        let verified_viewer_id = derive_partner_id(&viewer_ep);
         match normalize_partner_id(&viewer_partner_id) {
             Ok(claimed_norm) if claimed_norm == verified_viewer_id => {}
             _ => {
                 self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
                 conn.close(403u32.into(), b"spoofed-viewer-id");
-                return Err(NetError::AuthRejected(
-                    "Từ chối đối tác khai báo sai Partner ID".into(),
-                ));
+                return Err(IncomingAuthFailure {
+                    viewer_name: Some(viewer_name),
+                    viewer_partner_id: Some(verified_viewer_id),
+                    error: NetError::AuthRejected(
+                        "Từ chối đối tác khai báo sai Partner ID".into(),
+                    ),
+                });
             }
         }
 
         if valid_materials.is_empty() {
             conn.close(403u32.into(), b"no-active-password");
-            return Err(NetError::AuthRejected(
-                "Máy chủ hiện chưa mở mật khẩu kết nối".into(),
-            ));
+            return Err(IncomingAuthFailure {
+                viewer_name: Some(viewer_name),
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected("Máy chủ hiện chưa mở mật khẩu kết nối".into()),
+            });
         }
 
         let mut challenge_slots: Vec<SpakeChallengeSlot> = Vec::with_capacity(2);
@@ -873,15 +1096,22 @@ impl P2pNode {
                 &mat.spake_scalar_bytes,
                 viewer_ep,
                 host_ep,
-            )?;
+            )
+            .map_err(|e| IncomingAuthFailure {
+                viewer_name: Some(viewer_name.clone()),
+                viewer_partner_id: Some(verified_viewer_id.clone()),
+                error: NetError::Protocol(e),
+            })?;
             let (host_confirm_mac, expected_viewer_mac, fp) = match spake.finish(&spake_msg_a) {
                 Ok(res) => res,
                 Err(_) => {
                     self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
                     conn.close(400u32.into(), b"invalid-spake-point");
-                    return Err(NetError::AuthRejected(
-                        "Điểm mật mã SPAKE2 không hợp lệ".into(),
-                    ));
+                    return Err(IncomingAuthFailure {
+                        viewer_name: Some(viewer_name),
+                        viewer_partner_id: Some(verified_viewer_id),
+                        error: NetError::AuthRejected("Điểm mật mã SPAKE2 không hợp lệ".into()),
+                    });
                 }
             };
             challenge_slots.push(SpakeChallengeSlot {
@@ -907,7 +1137,12 @@ impl P2pNode {
                 slots: challenge_slots,
             },
         )
-        .await?;
+        .await
+        .map_err(|e| IncomingAuthFailure {
+            viewer_name: Some(viewer_name.clone()),
+            viewer_partner_id: Some(verified_viewer_id.clone()),
+            error: NetError::Protocol(e),
+        })?;
 
         let confirm_res: Result<HandshakePacket, _> =
             read_framed_limited(&mut recv, MAX_PREAUTH_FRAME_SIZE).await;
@@ -919,9 +1154,11 @@ impl P2pNode {
             self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), false);
             conn.close(401u32.into(), b"auth-failed");
             warn!(viewer = %viewer_name, "Đối tác nhập sai mật khẩu, đã đóng kết nối");
-            return Err(NetError::AuthRejected(
-                "Đối tác xác thực mật khẩu thất bại".into(),
-            ));
+            return Err(IncomingAuthFailure {
+                viewer_name: Some(viewer_name),
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected("Đối tác xác thực mật khẩu thất bại".into()),
+            });
         };
 
         let verified_slot = expected_verifiers
@@ -941,35 +1178,30 @@ impl P2pNode {
                 },
             )
             .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
             conn.close(401u32.into(), b"invalid-mac");
-            return Err(NetError::AuthRejected(
-                "Mã xác nhận SPAKE2 không khớp".into(),
-            ));
+            return Err(IncomingAuthFailure {
+                viewer_name: Some(viewer_name),
+                viewer_partner_id: Some(verified_viewer_id),
+                error: NetError::AuthRejected("Mã xác nhận SPAKE2 không khớp".into()),
+            });
         };
 
         self.record_auth_keys(ip_key.as_deref(), Some(&ep_key), true);
-        let fingerprint = fingerprint.clone();
 
-        write_framed(
-            &mut send,
-            &HandshakePacket::AuthOutcome {
-                accepted: true,
-                reason: None,
+        Ok((
+            conn,
+            send,
+            recv,
+            IncomingApprovalRequest {
+                viewer_name,
+                viewer_partner_id: verified_viewer_id,
+                mode: requested_mode,
                 session_fingerprint: fingerprint.clone(),
-                host_info: Some(host_info),
+                used_unattended_slot: slot_index == 1,
             },
-        )
-        .await?;
-
-        Ok(VerifiedHostSession {
-            connection: conn,
-            control_send: send,
-            control_recv: recv,
-            viewer_name,
-            viewer_partner_id: verified_viewer_id,
-            session_fingerprint: fingerprint,
-            mode: requested_mode,
-        })
+        ))
     }
 
     /// Chờ nhận và xác thực một kết nối điều khiển đến phía Máy chủ (Host) từ bộ khóa đã dẫn xuất
@@ -1031,6 +1263,8 @@ mod tests {
             os_name: "Windows 11".into(),
             enable_fallback_relay: false,
             enable_lan_discovery: false,
+            enable_dht_discovery: true,
+            enable_stun_probe: false,
             custom_dht_bootstrap: Some(testnet.bootstrap.clone()),
         })
         .await
@@ -1042,6 +1276,8 @@ mod tests {
             os_name: "Windows 11".into(),
             enable_fallback_relay: false,
             enable_lan_discovery: false,
+            enable_dht_discovery: true,
+            enable_stun_probe: false,
             custom_dht_bootstrap: Some(testnet.bootstrap.clone()),
         })
         .await
@@ -1125,5 +1361,95 @@ mod tests {
             P2pNode::extract_direct_ip_rate_key("Relay(https://relay.example/)"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn global_rate_limiter_blocks_relay_endpoint_rotation_and_disabled_dht_stun_works() {
+        let node = P2pNode::bind(NodeConfig {
+            identity_key_path: None,
+            hostname: "ISOLATED-LAN".into(),
+            os_name: "Windows 11".into(),
+            enable_fallback_relay: false,
+            enable_lan_discovery: false,
+            enable_dht_discovery: false,
+            enable_stun_probe: false,
+            custom_dht_bootstrap: None,
+        })
+        .await
+        .expect("bind isolated node");
+
+        // Khi tắt STUN & DHT, diagnose_network không gọi Internet và trả LanOnlyOrOffline
+        let diag = node.diagnose_network().await;
+        assert_eq!(diag.topology, NatTopology::LanOnlyOrOffline);
+        assert!(diag.public_ipv4.is_none());
+        assert!(diag.stun_rtt_ms.is_none());
+
+        // Xoay 15 EndpointId giả lập tấn công brute-force qua Relay -> chạm ngưỡng khóa toàn cục
+        assert!(node.check_global_rate_limit());
+        for idx in 0..GLOBAL_AUTH_FAILURE_LIMIT {
+            let fake_ep = format!("ep:rotated-{idx:04}");
+            node.record_auth_keys(None, Some(&fake_ep), false);
+        }
+        assert!(!node.check_global_rate_limit());
+
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn approval_hook_rejection_blocks_connection_cleanly() {
+        let host_node = P2pNode::bind(NodeConfig {
+            enable_fallback_relay: false,
+            enable_lan_discovery: false,
+            enable_dht_discovery: false,
+            enable_stun_probe: false,
+            ..Default::default()
+        })
+        .await
+        .expect("bind host");
+        let viewer_node = P2pNode::bind(NodeConfig {
+            enable_fallback_relay: false,
+            enable_lan_discovery: false,
+            enable_dht_discovery: false,
+            enable_stun_probe: false,
+            ..Default::default()
+        })
+        .await
+        .expect("bind viewer");
+
+        let host_id = host_node.partner_id().to_string();
+        let host_ep = host_node.endpoint.addr();
+        let pw = "k8m2x9";
+        let mat = derive_password_material(&host_id, pw).unwrap();
+        let info = HostSystemInfo {
+            partner_id: host_id.clone(),
+            hostname: "HOST-CONSENT".into(),
+            username: "User".into(),
+            os_version: "Windows 11".into(),
+            monitors: vec![],
+            permissions: HostPermissions::default(),
+            is_elevated_admin: false,
+            is_uac_service_running: false,
+        };
+
+        let h = host_node.clone();
+        let host_task = tokio::spawn(async move {
+            let inc = h.accept_incoming().await.expect("incoming");
+            h.authenticate_incoming_with_approval(inc, &[mat], info, |req| async move {
+                assert!(!req.used_unattended_slot);
+                Err("Chủ máy đã từ chối yêu cầu kết nối".into())
+            })
+            .await
+        });
+
+        let v_res = viewer_node
+            .connect_direct_addr(host_ep, &host_id, pw, SessionMode::RemoteControl)
+            .await;
+        assert!(matches!(v_res, Err(NetError::AuthRejected(msg)) if msg.contains("từ chối")));
+
+        let h_res = host_task.await.expect("join");
+        assert!(h_res.is_err());
+
+        viewer_node.close().await;
+        host_node.close().await;
     }
 }

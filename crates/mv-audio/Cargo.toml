@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+# Optional feature placeholder retained for future native (non-WebView) playback clients
 native-render = []
 
 [dependencies]

@@ -8,9 +8,7 @@ use mv_protocol::{
     QualityPreset, RealtimeDatagram, RemoteFileEntry, SessionMode, StreamKind, VideoCodec,
     VideoFramePacket, FILE_CHUNK_SIZE,
 };
-use mv_transfer::{
-    compute_file_blake3, compute_file_prefix_blake3, sanitize_single_filename, ClipboardBridge,
-};
+use mv_transfer::{atomic_replace_file, sanitize_single_filename, ClipboardBridge};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
@@ -81,9 +79,25 @@ impl FileStreamPair {
     }
 }
 
+/// Phát sự kiện riêng tới đúng cửa sổ WebView của phiên điều khiển (tránh broadcast 60Hz sang cửa sổ Dashboard `main`) (P1-11)
+fn emit_to_session<S: Serialize + Clone>(
+    app: &AppHandle,
+    target_label: &Arc<RwLock<String>>,
+    event: &str,
+    payload: S,
+) {
+    let lbl = target_label.read().clone();
+    if !lbl.is_empty() {
+        let _ = app.emit_to(&lbl, event, payload);
+    } else {
+        let _ = app.emit(event, payload);
+    }
+}
+
 /// Bộ điều khiển trọn vẹn một phiên kết nối từ máy Điều khiển (Viewer) tới một máy Đối tác
 pub struct ActiveViewerSessionHandle {
     pub summary: RwLock<ViewerSessionSummary>,
+    target_window_label: Arc<RwLock<String>>,
     connection: iroh::endpoint::Connection,
     video_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>>,
     audio_sink: Arc<RwLock<Option<Channel<InvokeResponseBody>>>>,
@@ -97,11 +111,19 @@ pub struct ActiveViewerSessionHandle {
 }
 
 impl ActiveViewerSessionHandle {
+    pub fn set_window_label(&self, label: String) {
+        if !label.is_empty() {
+            *self.target_window_label.write() = label;
+        }
+    }
+
     pub fn attach_video_channel(&self, ch: Channel<InvokeResponseBody>, app: &AppHandle) {
         *self.video_sink.write() = Some(ch);
         let sid = self.summary.read().session_id.clone();
         for shape in self.last_cursor_shapes.read().iter() {
-            let _ = app.emit(
+            emit_to_session(
+                app,
+                &self.target_window_label,
                 "viewer:cursor-shape",
                 serde_json::json!({
                     "sessionId": sid,
@@ -261,10 +283,7 @@ impl ActiveViewerSessionHandle {
             id: transfer_id.clone(),
         };
 
-        let expected_blake3 = compute_file_blake3(&src_path)
-            .await
-            .map_err(|e| format!("Không thể băm BLAKE3 tệp nguồn: {e}"))?;
-
+        // Gọi InitUpload trước (kiểm tra quyền Host & offset resume) rồi băm BLAKE3 tăng dần ngay trong luồng gửi (P1-15)
         let mut stream = self.open_file_stream().await?;
         let init_resp = stream
             .call(&FileRpcRequest::InitUpload {
@@ -286,32 +305,76 @@ impl ActiveViewerSessionHandle {
             _ => return Err("Phản hồi InitUpload không hợp lệ".into()),
         };
 
-        // Đối chiếu mã băm BLAKE3 của phần `.mvpart` trên máy đối tác trước khi nối tiếp!
-        if offset > 0 {
-            let valid_partial = match (
-                remote_partial_hash,
-                compute_file_prefix_blake3(&src_path, offset).await,
-            ) {
-                (Some(rem_h), Ok(loc_h)) => rem_h == loc_h,
-                _ => false,
-            };
-            if !valid_partial {
-                offset = 0;
-            }
-        }
-
         let mut file = fs::File::open(&src_path)
             .await
             .map_err(|e| format!("Mở tệp nguồn thất bại: {e}"))?;
+
+        let mut full_hasher = blake3::Hasher::new();
+        let mut chunk_buf = vec![0u8; FILE_CHUNK_SIZE];
+
+        // Nếu máy chủ có tệp `.mvpart` dang dở: vừa đọc kiểm chứng prefix BLAKE3 (có thể Hủy bất cứ lúc nào),
+        // vừa nạp sẵn vào `full_hasher` để chỉ phải đọc đĩa ĐÚNG 1 LẦN duy nhất!
         if offset > 0 {
-            file.seek(SeekFrom::Start(offset))
-                .await
-                .map_err(|e| format!("Seek tệp nguồn lỗi: {e}"))?;
+            let mut prefix_hasher = blake3::Hasher::new();
+            let mut remaining = offset;
+            let mut read_ok = true;
+            while remaining > 0 {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = stream
+                        .call(&FileRpcRequest::CancelTransfer {
+                            transfer_id: transfer_id.clone(),
+                        })
+                        .await;
+                    emit_to_session(
+                        &app,
+                        &self.target_window_label,
+                        "transfer:progress",
+                        FileTransferProgressEvent {
+                            session_id,
+                            transfer_id,
+                            file_name,
+                            direction: "upload".into(),
+                            transferred_bytes: 0,
+                            total_bytes: total_size,
+                            speed_mbps: 0.0,
+                            status: "cancelled".into(),
+                            error: Some("Người dùng đã hủy truyền tệp".into()),
+                        },
+                    );
+                    return Err("Đã hủy tải lên tệp tin".into());
+                }
+                let to_read = (remaining as usize).min(FILE_CHUNK_SIZE);
+                match file.read_exact(&mut chunk_buf[..to_read]).await {
+                    Ok(_) => {
+                        prefix_hasher.update(&chunk_buf[..to_read]);
+                        remaining -= to_read as u64;
+                    }
+                    Err(_) => {
+                        read_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            let valid_partial = read_ok
+                && remote_partial_hash
+                    .map(|rem_h| rem_h == *prefix_hasher.finalize().as_bytes())
+                    .unwrap_or(false);
+
+            if valid_partial {
+                // Prefix khớp: giữ nguyên bộ băm `prefix_hasher` làm nền cho `full_hasher`
+                full_hasher = prefix_hasher;
+            } else {
+                offset = 0;
+                full_hasher.reset();
+                file.seek(SeekFrom::Start(0))
+                    .await
+                    .map_err(|e| format!("Seek tệp nguồn lỗi: {e}"))?;
+            }
         }
 
         let started = Instant::now();
         let base_offset = offset;
-        let mut chunk_buf = vec![0u8; FILE_CHUNK_SIZE];
 
         while offset < total_size {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -320,7 +383,9 @@ impl ActiveViewerSessionHandle {
                         transfer_id: transfer_id.clone(),
                     })
                     .await;
-                let _ = app.emit(
+                emit_to_session(
+                    &app,
+                    &self.target_window_label,
                     "transfer:progress",
                     FileTransferProgressEvent {
                         session_id,
@@ -342,6 +407,7 @@ impl ActiveViewerSessionHandle {
                 .await
                 .map_err(|e| format!("Đọc khối tệp lỗi: {e}"))?;
             let slice = &chunk_buf[..to_read];
+            full_hasher.update(slice);
             let chunk_blake3 = *blake3::hash(slice).as_bytes();
 
             match stream
@@ -357,7 +423,9 @@ impl ActiveViewerSessionHandle {
                     offset = next_offset;
                 }
                 FileRpcResponse::Error { error, .. } => {
-                    let _ = app.emit(
+                    emit_to_session(
+                        &app,
+                        &self.target_window_label,
                         "transfer:progress",
                         FileTransferProgressEvent {
                             session_id,
@@ -380,7 +448,9 @@ impl ActiveViewerSessionHandle {
             let sent_now = (offset - base_offset) as f32;
             let speed_mbps = (sent_now / (1024.0 * 1024.0)) / elapsed;
 
-            let _ = app.emit(
+            emit_to_session(
+                &app,
+                &self.target_window_label,
                 "transfer:progress",
                 FileTransferProgressEvent {
                     session_id: session_id.clone(),
@@ -396,6 +466,7 @@ impl ActiveViewerSessionHandle {
             );
         }
 
+        let expected_blake3 = *full_hasher.finalize().as_bytes();
         let res = match stream
             .call(&FileRpcRequest::FinishUpload {
                 transfer_id: transfer_id.clone(),
@@ -407,7 +478,9 @@ impl ActiveViewerSessionHandle {
                 let elapsed = started.elapsed().as_secs_f32().max(0.001);
                 let speed_mbps =
                     ((total_size - base_offset) as f32 / (1024.0 * 1024.0)) / elapsed;
-                let _ = app.emit(
+                emit_to_session(
+                    &app,
+                    &self.target_window_label,
                     "transfer:progress",
                     FileTransferProgressEvent {
                         session_id,
@@ -430,7 +503,7 @@ impl ActiveViewerSessionHandle {
         res
     }
 
-    /// Tải một tệp từ máy đối tác về thư mục cục bộ trên luồng QUIC riêng có kiểm chứng BLAKE3
+    /// Tải một tệp từ máy đối tác về thư mục cục bộ trên luồng QUIC riêng có hỗ trợ Resume `.mvpart` & kiểm chứng BLAKE3 (P1-04)
     pub async fn download_file(
         &self,
         app: AppHandle,
@@ -458,24 +531,6 @@ impl ActiveViewerSessionHandle {
             id: transfer_id.clone(),
         };
 
-        let mut stream = self.open_file_stream().await?;
-        let (file_name, total_size) = match stream
-            .call(&FileRpcRequest::InitDownload {
-                transfer_id: transfer_id.clone(),
-                remote_path,
-                resume_offset: 0,
-            })
-            .await?
-        {
-            FileRpcResponse::DownloadReady {
-                file_name,
-                total_size,
-                ..
-            } => (file_name, total_size),
-            FileRpcResponse::Error { error, .. } => return Err(error),
-            _ => return Err("Phản hồi InitDownload không hợp lệ".into()),
-        };
-
         let target_dir = if local_dir.trim().is_empty() {
             mv_transfer::file_manager::default_downloads_dir()
         } else {
@@ -489,6 +544,41 @@ impl ActiveViewerSessionHandle {
             .await
             .map_err(|e| format!("Không thể tạo thư mục lưu tệp: {e}"))?;
 
+        let raw_leaf_guess = Path::new(&remote_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("downloaded_file.bin");
+        let guessed_safe_name = sanitize_single_filename(raw_leaf_guess)
+            .unwrap_or_else(|| "downloaded_file.bin".into());
+        let path_tag = &blake3::hash(remote_path.as_bytes()).to_hex().to_string()[..8];
+        let guessed_part_path =
+            target_dir.join(format!("{guessed_safe_name}.{path_tag}.mvpart"));
+
+        let local_existing_len = fs::metadata(&guessed_part_path)
+            .await
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let mut stream = self.open_file_stream().await?;
+        let (file_name, total_size) = match stream
+            .call(&FileRpcRequest::InitDownload {
+                transfer_id: transfer_id.clone(),
+                remote_path: remote_path.clone(),
+                resume_offset: local_existing_len,
+            })
+            .await?
+        {
+            FileRpcResponse::DownloadReady {
+                file_name,
+                total_size,
+                ..
+            } => (file_name, total_size),
+            FileRpcResponse::Error { error, .. } => return Err(error),
+            _ => return Err("Phản hồi InitDownload không hợp lệ".into()),
+        };
+
         let raw_leaf = Path::new(&file_name)
             .file_name()
             .and_then(|s| s.to_str())
@@ -496,30 +586,123 @@ impl ActiveViewerSessionHandle {
         let safe_name =
             sanitize_single_filename(raw_leaf).unwrap_or_else(|| "downloaded_file.bin".into());
         let final_path = target_dir.join(&safe_name);
-        let part_path = target_dir.join(format!("{safe_name}.{}.mvpart", &transfer_id[..8]));
-
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&part_path)
-            .await
-            .map_err(|e| format!("Không thể tạo tệp lưu cục bộ: {e}"))?;
+        let part_path = target_dir.join(format!("{safe_name}.{path_tag}.mvpart"));
 
         let mut offset = 0u64;
         let mut full_hasher = blake3::Hasher::new();
+
+        // Kiểm chứng nhanh tiền tố `.mvpart` hiện có (4 KiB đầu & 4 KiB cuối) trước khi nối tiếp
+        if part_path == guessed_part_path && local_existing_len > 0 && local_existing_len < total_size
+        {
+            let probe_len = (local_existing_len as usize).min(4096) as u32;
+            let tail_off = local_existing_len.saturating_sub(probe_len as u64);
+
+            let mut probe_ok = false;
+            if let Ok(mut pf) = fs::File::open(&part_path).await {
+                let mut local_head = vec![0u8; probe_len as usize];
+                let mut local_tail = vec![0u8; probe_len as usize];
+                let read_head_ok = pf.read_exact(&mut local_head).await.is_ok();
+                let read_tail_ok = pf.seek(SeekFrom::Start(tail_off)).await.is_ok()
+                    && pf.read_exact(&mut local_tail).await.is_ok();
+
+                if read_head_ok && read_tail_ok {
+                    let head_match = matches!(
+                        stream
+                            .call(&FileRpcRequest::ReadDownloadChunk {
+                                transfer_id: transfer_id.clone(),
+                                offset: 0,
+                                length: probe_len,
+                            })
+                            .await,
+                        Ok(FileRpcResponse::DownloadChunkData { data, .. }) if data == local_head
+                    );
+                    let tail_match = head_match
+                        && matches!(
+                            stream
+                                .call(&FileRpcRequest::ReadDownloadChunk {
+                                    transfer_id: transfer_id.clone(),
+                                    offset: tail_off,
+                                    length: probe_len,
+                                })
+                                .await,
+                            Ok(FileRpcResponse::DownloadChunkData { data, .. }) if data == local_tail
+                        );
+                    if tail_match {
+                        // Nạp toàn bộ tiền tố hợp lệ vào `full_hasher` (có kiểm tra `cancel_flag`)
+                        if pf.seek(SeekFrom::Start(0)).await.is_ok() {
+                            let mut rem = local_existing_len;
+                            let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                            let mut hashed_all = true;
+                            while rem > 0 {
+                                if cancel_flag.load(Ordering::Relaxed) {
+                                    let _ = stream
+                                        .call(&FileRpcRequest::CancelTransfer {
+                                            transfer_id: transfer_id.clone(),
+                                        })
+                                        .await;
+                                    return Err("Đã hủy tải xuống tệp tin".into());
+                                }
+                                let n = (rem as usize).min(buf.len());
+                                if pf.read_exact(&mut buf[..n]).await.is_err() {
+                                    hashed_all = false;
+                                    break;
+                                }
+                                full_hasher.update(&buf[..n]);
+                                rem -= n as u64;
+                            }
+                            if hashed_all {
+                                offset = local_existing_len;
+                                probe_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !probe_ok {
+                full_hasher.reset();
+                offset = 0;
+            }
+        }
+
+        let mut out_file = if offset > 0 {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| format!("Không thể mở tệp tạm để tiếp tục tải: {e}"))?;
+            f.seek(SeekFrom::Start(offset))
+                .await
+                .map_err(|e| format!("Seek tệp tạm lỗi: {e}"))?;
+            f
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| format!("Không thể tạo tệp lưu cục bộ: {e}"))?
+        };
+
         let started = Instant::now();
+        let base_offset = offset;
 
         while offset < total_size {
             if cancel_flag.load(Ordering::Relaxed) {
+                // Giữ lại `.mvpart` trên đĩa để lần tải lại sau có thể Resume (chỉ xóa nếu 0 byte)
                 drop(out_file);
-                let _ = fs::remove_file(&part_path).await;
+                if offset == 0 {
+                    let _ = fs::remove_file(&part_path).await;
+                }
                 let _ = stream
                     .call(&FileRpcRequest::CancelTransfer {
                         transfer_id: transfer_id.clone(),
                     })
                     .await;
-                let _ = app.emit(
+                emit_to_session(
+                    &app,
+                    &self.target_window_label,
                     "transfer:progress",
                     FileTransferProgressEvent {
                         session_id,
@@ -555,7 +738,9 @@ impl ActiveViewerSessionHandle {
                         drop(out_file);
                         let _ = fs::remove_file(&part_path).await;
                         let err = "Mã kiểm tra BLAKE3 khối tải xuống không khớp!".to_string();
-                        let _ = app.emit(
+                        emit_to_session(
+                            &app,
+                            &self.target_window_label,
                             "transfer:progress",
                             FileTransferProgressEvent {
                                 session_id,
@@ -579,8 +764,11 @@ impl ActiveViewerSessionHandle {
                     offset += data.len() as u64;
 
                     let elapsed = started.elapsed().as_secs_f32().max(0.001);
-                    let speed_mbps = (offset as f32 / (1024.0 * 1024.0)) / elapsed;
-                    let _ = app.emit(
+                    let speed_mbps =
+                        ((offset.saturating_sub(base_offset)) as f32 / (1024.0 * 1024.0)) / elapsed;
+                    emit_to_session(
+                        &app,
+                        &self.target_window_label,
                         "transfer:progress",
                         FileTransferProgressEvent {
                             session_id: session_id.clone(),
@@ -602,7 +790,9 @@ impl ActiveViewerSessionHandle {
                 FileRpcResponse::Error { error, .. } => {
                     drop(out_file);
                     let _ = fs::remove_file(&part_path).await;
-                    let _ = app.emit(
+                    emit_to_session(
+                        &app,
+                        &self.target_window_label,
                         "transfer:progress",
                         FileTransferProgressEvent {
                             session_id,
@@ -632,7 +822,7 @@ impl ActiveViewerSessionHandle {
             .map_err(|e| format!("Lỗi xả bộ đệm tệp tải về: {e}"))?;
         drop(out_file);
 
-        // Xác minh toàn vẹn BLAKE3 toàn tệp với máy đối tác trước khi đổi tên .mvpart -> tệp đích
+        // Xác minh toàn vẹn BLAKE3 toàn tệp với máy đối tác trước khi thay thế nguyên tử `.mvpart` -> tệp đích
         match stream
             .call(&FileRpcRequest::FinalizeDownload {
                 transfer_id: transfer_id.clone(),
@@ -651,7 +841,9 @@ impl ActiveViewerSessionHandle {
                     let err =
                         "Mã băm toàn vẹn BLAKE3 toàn tệp không khớp — đã hủy tệp tải xuống."
                             .to_string();
-                    let _ = app.emit(
+                    emit_to_session(
+                        &app,
+                        &self.target_window_label,
                         "transfer:progress",
                         FileTransferProgressEvent {
                             session_id,
@@ -671,7 +863,9 @@ impl ActiveViewerSessionHandle {
             FileRpcResponse::Error { error, .. } => {
                 let _ = fs::remove_file(&part_path).await;
                 let _ = stream.send.finish();
-                let _ = app.emit(
+                emit_to_session(
+                    &app,
+                    &self.target_window_label,
                     "transfer:progress",
                     FileTransferProgressEvent {
                         session_id,
@@ -694,17 +888,18 @@ impl ActiveViewerSessionHandle {
             }
         }
 
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path).await;
-        }
-        fs::rename(&part_path, &final_path)
+        // Thay thế nguyên tử có sao lưu `.mvbak` để tuyệt đối không làm mất tệp cục bộ cũ nếu AV khóa `.mvpart` (P1-04)
+        atomic_replace_file(&part_path, &final_path)
             .await
             .map_err(|e| format!("Không thể lưu tệp hoàn chỉnh: {e}"))?;
         let _ = stream.send.finish();
 
         let elapsed = started.elapsed().as_secs_f32().max(0.001);
-        let speed_mbps = (total_size as f32 / (1024.0 * 1024.0)) / elapsed;
-        let _ = app.emit(
+        let speed_mbps =
+            ((total_size.saturating_sub(base_offset)) as f32 / (1024.0 * 1024.0)) / elapsed;
+        emit_to_session(
+            &app,
+            &self.target_window_label,
             "transfer:progress",
             FileTransferProgressEvent {
                 session_id,
@@ -1049,10 +1244,12 @@ pub async fn spawn_verified_viewer_session(
     let (stop_tx, stop_rx) = watch::channel(false);
     let clipboard_enabled = Arc::new(AtomicBool::new(true));
 
+    let target_window_label = Arc::new(RwLock::new(format!("session-{session_id}")));
     let conn = verified.connection;
 
     let handle = Arc::new(ActiveViewerSessionHandle {
         summary: RwLock::new(summary_lock.read().clone()),
+        target_window_label: target_window_label.clone(),
         connection: conn.clone(),
         video_sink: video_sink.clone(),
         audio_sink: audio_sink.clone(),
@@ -1068,7 +1265,8 @@ pub async fn spawn_verified_viewer_session(
     let frames_counter = Arc::new(AtomicU32::new(0));
     let bytes_counter = Arc::new(AtomicU64::new(0));
     let latest_rtt_ms = Arc::new(AtomicU32::new(12));
-    let latest_codec = Arc::new(RwLock::new(String::from("4:4:4 Crisp Tiles")));
+    // Khởi tạo rỗng để dropdown Codec trên UI không bị nhảy ngược về Tiles trước khi nhận khung hình thật đầu tiên (P1-07)
+    let latest_codec = Arc::new(RwLock::new(String::new()));
     let latest_dims = Arc::new(RwLock::new((1920u16, 1080u16)));
 
     // 1. Luồng gửi ControlMessage + Ping đo RTT mỗi 1.5s
@@ -1107,6 +1305,7 @@ pub async fn spawn_verified_viewer_session(
         let ctrl_reply_tx = control_tx.clone();
         let handle_for_summary = handle.clone();
         let app_ctrl = app.clone();
+        let lbl_ctrl = target_window_label.clone();
         let sid_ctrl = session_id.clone();
         let rtt_store = latest_rtt_ms.clone();
         let shapes_cache = last_cursor_shapes.clone();
@@ -1134,7 +1333,9 @@ pub async fn spawn_verified_viewer_session(
                                 rtt_store.store(rtt.max(1), Ordering::Relaxed);
                             }
                             ControlMessage::CursorShape(shape) => {
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:cursor-shape",
                                     serde_json::json!({
                                         "sessionId": sid_ctrl,
@@ -1154,26 +1355,34 @@ pub async fn spawn_verified_viewer_session(
                             }
                             ControlMessage::PermissionsUpdated { permissions } => {
                                 handle_for_summary.summary.write().host_info.permissions = permissions;
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:permissions",
                                     serde_json::json!({ "sessionId": sid_ctrl, "permissions": permissions }),
                                 );
                             }
                             ControlMessage::MonitorsChanged { monitors } => {
                                 handle_for_summary.summary.write().host_info.monitors = monitors.clone();
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:monitors",
                                     serde_json::json!({ "sessionId": sid_ctrl, "monitors": monitors }),
                                 );
                             }
                             ControlMessage::HostPausedScreen { paused } => {
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:host-paused",
                                     serde_json::json!({ "sessionId": sid_ctrl, "paused": paused }),
                                 );
                             }
                             ControlMessage::SecureDesktopStatus { on_uac_or_lock_screen, capturable } => {
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:secure-desktop",
                                     serde_json::json!({
                                         "sessionId": sid_ctrl,
@@ -1183,7 +1392,9 @@ pub async fn spawn_verified_viewer_session(
                                 );
                             }
                             ControlMessage::Disconnect { reason } => {
-                                let _ = app_ctrl.emit(
+                                emit_to_session(
+                                    &app_ctrl,
+                                    &lbl_ctrl,
                                     "viewer:disconnected",
                                     serde_json::json!({ "sessionId": sid_ctrl, "reason": reason }),
                                 );
@@ -1279,6 +1490,7 @@ pub async fn spawn_verified_viewer_session(
     {
         let conn_dg = conn.clone();
         let app_dg = app.clone();
+        let lbl_dg = target_window_label.clone();
         let sid_dg = session_id.clone();
         let aud_sink = audio_sink.clone();
         let mut stop_dg = stop_rx.clone();
@@ -1291,7 +1503,9 @@ pub async fn spawn_verified_viewer_session(
                         let Ok(dg) = decode_payload::<RealtimeDatagram>(&bytes) else { continue; };
                         match dg {
                             RealtimeDatagram::CursorPosition { x_norm, y_norm, visible, shape_hash } => {
-                                let _ = app_dg.emit(
+                                emit_to_session(
+                                    &app_dg,
+                                    &lbl_dg,
                                     "viewer:cursor-pos",
                                     serde_json::json!({
                                         "sessionId": sid_dg,
@@ -1334,6 +1548,7 @@ pub async fn spawn_verified_viewer_session(
     // 7. Luồng phát Telemetry mỗi 1 giây lên thanh công cụ nổi
     {
         let app_tel = app.clone();
+        let lbl_tel = target_window_label.clone();
         let sid_tel = session_id.clone();
         let fc = frames_counter.clone();
         let bc = bytes_counter.clone();
@@ -1354,7 +1569,9 @@ pub async fn spawn_verified_viewer_session(
                         let (frame_width, frame_height) = *dc.read();
                         let codec = cc.read().clone();
 
-                        let _ = app_tel.emit(
+                        emit_to_session(
+                            &app_tel,
+                            &lbl_tel,
                             "viewer:telemetry",
                             SessionTelemetry {
                                 session_id: sid_tel.clone(),
@@ -1378,6 +1595,7 @@ pub async fn spawn_verified_viewer_session(
         let conn_in = conn.clone();
         let vid_sink = video_sink.clone();
         let app_in = app.clone();
+        let lbl_in = target_window_label.clone();
         let sid_in = session_id.clone();
         let fc = frames_counter;
         let bc = bytes_counter;
@@ -1392,6 +1610,7 @@ pub async fn spawn_verified_viewer_session(
             let uni_task = {
                 let conn_u = conn_in.clone();
                 let app_u = app_in.clone();
+                let lbl_u = lbl_in.clone();
                 let sid_u = sid_in.clone();
                 tokio::spawn(async move {
                     while let Ok(mut recv) = conn_u.accept_uni().await {
@@ -1436,12 +1655,15 @@ pub async fn spawn_verified_viewer_session(
                             }
                             Some(StreamKind::Chat) => {
                                 let app_c = app_u.clone();
+                                let lbl_c = lbl_u.clone();
                                 let sid_c = sid_u.clone();
                                 tokio::spawn(async move {
                                     while let Ok(pkt) =
                                         read_framed::<_, ChatPacket>(&mut recv).await
                                     {
-                                        let _ = app_c.emit(
+                                        emit_to_session(
+                                            &app_c,
+                                            &lbl_c,
                                             "chat:incoming",
                                             serde_json::json!({
                                                 "sessionId": sid_c,
@@ -1486,7 +1708,9 @@ pub async fn spawn_verified_viewer_session(
 
             uni_task.abort();
             info!(session_id = %sid_in, "Phiên điều khiển phía Viewer đã đóng");
-            let _ = app_in.emit(
+            emit_to_session(
+                &app_in,
+                &lbl_in,
                 "viewer:disconnected",
                 serde_json::json!({
                     "sessionId": sid_in,

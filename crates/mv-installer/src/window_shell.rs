@@ -19,7 +19,10 @@ use crate::{
     webview_guard::ensure_webview2_runtime,
     AppMode, EmbeddedPayloads, ExecutionSummary, SetupPlanPayload, APP_BUNDLE_ID,
 };
-use http::{header::CONTENT_TYPE, Response, StatusCode};
+use http::{
+    header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE},
+    Response, StatusCode,
+};
 use mv_service::is_admin_protected_service_path;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
@@ -28,7 +31,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tao::{
     dpi::LogicalSize,
@@ -66,13 +69,7 @@ enum FrontendIpcCmd {
     StartSetup {
         plan: SetupPlanPayload,
     },
-    LaunchInstalledApp {
-        #[serde(rename = "exePath")]
-        exe_path: String,
-        portable: bool,
-        #[serde(rename = "portableDataDir")]
-        portable_data_dir: Option<String>,
-    },
+    LaunchInstalledApp {},
     StartRepair {
         #[serde(rename = "installService")]
         install_service: bool,
@@ -204,7 +201,27 @@ pub fn ensure_real_embedded_payloads(has_real: bool) -> Result<(), String> {
     Ok(())
 }
 
+const INSTALLER_CSP_HEADER: &str =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'none'";
+
+#[derive(Debug, Clone)]
+struct ApprovedLaunchTarget {
+    exe_path: PathBuf,
+    portable: bool,
+    portable_data_dir: Option<PathBuf>,
+}
+
 fn cleanup_temp_dir_on_exit(dir: &Path) {
+    // Chờ ngắn tối đa ~400ms cho tiến trình con WebView2 nhả handle trước khi rơi về MoveFileExW (P2-11)
+    for _ in 0..5 {
+        if !dir.exists() || fs::remove_dir_all(dir).is_ok() {
+            if let Some(parent) = dir.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
     register_deferred_temp_delete(dir);
 }
 
@@ -587,8 +604,28 @@ pub fn execute_uninstall_workflow(
                 "Removing MinViewerService, firewall rules & system files...",
             );
         }
+        let mut deferred_temp_paths = Vec::new();
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let temp_norm = std::env::temp_dir()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            let cur_norm = cur_exe.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if cur_norm.starts_with(&format!("{temp_norm}\\")) {
+                deferred_temp_paths.push(cur_exe.to_string_lossy().to_string());
+            }
+        }
+        let wv2_dir = std::env::temp_dir()
+            .join("MinViewer-Installer-WV2")
+            .join(format!("uninstall-{}", std::process::id()));
+        if wv2_dir.exists() {
+            deferred_temp_paths.push(wv2_dir.to_string_lossy().to_string());
+        }
         let spec = ElevatedTaskSpec::Uninstall {
             install_dir: validated_dir.to_string_lossy().to_string(),
+            remove_machine_data: remove_user_data,
+            deferred_temp_paths,
         };
         run_spec_with_single_uac_if_needed(&spec, is_current_process_elevated(), None)?;
     } else {
@@ -635,7 +672,13 @@ pub fn execute_uninstall_workflow(
                 let _ = fs::remove_dir_all(PathBuf::from(appdata).join(APP_BUNDLE_ID));
             }
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let _ = fs::remove_dir_all(PathBuf::from(local).join(APP_BUNDLE_ID));
+                let local_p = PathBuf::from(&local);
+                // Xóa cả thư mục tải gói OTA (%LOCALAPPDATA%\MinViewer) lẫn WebView2 data (P2-11)
+                let _ = fs::remove_dir_all(local_p.join("MinViewer"));
+                let _ = fs::remove_dir_all(local_p.join(APP_BUNDLE_ID));
+            }
+            if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+                let _ = fs::remove_dir_all(PathBuf::from(progdata).join("MinViewer"));
             }
         }
     }
@@ -667,15 +710,32 @@ pub fn run_gui_window(
     let event_loop = EventLoopBuilder::<UserLoopEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let (width, height, title) = match app_mode {
-        AppMode::Setup => (860.0, 575.0, "MinViewer — Bộ cài Cá nhân hóa"),
-        AppMode::Uninstall => (780.0, 510.0, "MinViewer — Quản lý & Gỡ cài đặt"),
+    let (base_width, base_height, title) = match app_mode {
+        AppMode::Setup => (860.0_f64, 575.0_f64, "MinViewer — Bộ cài Cá nhân hóa"),
+        AppMode::Uninstall => (780.0_f64, 510.0_f64, "MinViewer — Quản lý & Gỡ cài đặt"),
     };
+
+    // Tự động kẹp kích thước theo vùng làm việc HiDPI (150%-200%) & cho phép thu phóng nhẹ để không bao giờ cắt mất nút đáy (P1-13)
+    let (init_w, init_h) = event_loop
+        .primary_monitor()
+        .map(|m| {
+            let scale = m.scale_factor().max(1.0);
+            let sz = m.size();
+            let logical_w = (sz.width as f64 / scale).floor();
+            let logical_h = ((sz.height as f64 / scale) - 56.0).max(440.0).floor();
+            (
+                base_width.min((logical_w - 24.0).max(640.0)),
+                base_height.min((logical_h - 16.0).max(440.0)),
+            )
+        })
+        .unwrap_or((base_width, base_height));
 
     let window = WindowBuilder::new()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height))
-        .with_resizable(false)
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_min_inner_size(LogicalSize::new(640.0, 440.0))
+        .with_max_inner_size(LogicalSize::new(1040.0, 760.0))
+        .with_resizable(true)
         .with_decorations(false)
         .with_transparent(true)
         .build(&event_loop)
@@ -703,6 +763,9 @@ pub fn run_gui_window(
         .clone()
         .map(PathBuf::from)
         .or(explicit_origin);
+    let approved_launch_target: Arc<Mutex<Option<ApprovedLaunchTarget>>> =
+        Arc::new(Mutex::new(None));
+    let approved_for_ipc = approved_launch_target.clone();
     let proxy_for_ipc = proxy.clone();
 
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -714,12 +777,14 @@ pub fn run_gui_window(
                 Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, mime)
+                    .header(CONTENT_SECURITY_POLICY, INSTALLER_CSP_HEADER)
                     .body(Cow::Borrowed(bytes))
                     .unwrap()
             } else {
                 Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(CONTENT_SECURITY_POLICY, INSTALLER_CSP_HEADER)
                     .body(Cow::Borrowed(&b"Not Found"[..]))
                     .unwrap()
             }
@@ -783,9 +848,19 @@ pub fn run_gui_window(
                         return;
                     };
                     let p = proxy_for_ipc.clone();
+                    let approved_slot = approved_for_ipc.clone();
                     std::thread::spawn(move || {
                         match execute_setup_plan_headless_or_gui(&plan, &pl, Some(&p)) {
                             Ok(summary) => {
+                                *approved_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(ApprovedLaunchTarget {
+                                        exe_path: PathBuf::from(&summary.exe_path),
+                                        portable: summary.portable,
+                                        portable_data_dir: summary
+                                            .portable_data_dir
+                                            .clone()
+                                            .map(PathBuf::from),
+                                    });
                                 dispatch_host_event(
                                     &p,
                                     serde_json::json!({
@@ -806,22 +881,27 @@ pub fn run_gui_window(
                         }
                     });
                 }
-                FrontendIpcCmd::LaunchInstalledApp {
-                    exe_path,
-                    portable,
-                    portable_data_dir,
-                } => {
-                    let mut c = Command::new(&exe_path);
-                    if let Some(dir) = Path::new(&exe_path).parent() {
-                        c.current_dir(dir);
-                    }
-                    if portable {
-                        c.arg("--portable");
-                        if let Some(data_dir) = portable_data_dir {
-                            c.env("MINVIEWER_DATA_DIR", data_dir);
+                FrontendIpcCmd::LaunchInstalledApp { .. } => {
+                    // Chỉ thực thi đúng đích đã được Rust xác nhận sau khi Cài đặt/Sửa chữa hoàn tất — không tin đường dẫn từ JS IPC (P2-12)
+                    let target = approved_for_ipc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(t) = target {
+                        if t.exe_path.is_file() {
+                            let mut c = Command::new(&t.exe_path);
+                            if let Some(dir) = t.exe_path.parent() {
+                                c.current_dir(dir);
+                            }
+                            if t.portable {
+                                c.arg("--portable");
+                                if let Some(data_dir) = t.portable_data_dir {
+                                    c.env("MINVIEWER_DATA_DIR", data_dir);
+                                }
+                            }
+                            let _ = c.spawn();
                         }
                     }
-                    let _ = c.spawn();
                     let _ = proxy_for_ipc.send_event(UserLoopEvent::CloseWindow);
                 }
                 FrontendIpcCmd::StartRepair {
@@ -832,6 +912,7 @@ pub fn run_gui_window(
                         return;
                     };
                     let p = proxy_for_ipc.clone();
+                    let approved_slot = approved_for_ipc.clone();
                     std::thread::spawn(move || {
                         emit_progress(
                             &p,
@@ -895,6 +976,12 @@ pub fn run_gui_window(
 
                         match res {
                             Ok(()) => {
+                                *approved_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(ApprovedLaunchTarget {
+                                        exe_path: main_exe.clone(),
+                                        portable: false,
+                                        portable_data_dir: None,
+                                    });
                                 dispatch_host_event(
                                     &p,
                                     serde_json::json!({

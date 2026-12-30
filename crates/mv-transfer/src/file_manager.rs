@@ -1,15 +1,72 @@
 use mv_protocol::{FileRpcRequest, FileRpcResponse, RemoteFileEntry, FILE_CHUNK_SIZE};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_CONCURRENT_TRANSFERS: usize = 16;
 const MAX_UPLOAD_CHUNK_BYTES: usize = FILE_CHUNK_SIZE * 2;
 const MAX_DIR_LISTING_ENTRIES: usize = 8000;
 const COMPLETED_DOWNLOAD_TTL: Duration = Duration::from_secs(30);
+
+/// Giới hạn chia sẻ giữa mọi QUIC Bi-Stream trong cùng một phiên Host (P1-03)
+#[derive(Clone)]
+pub struct SharedTransferLimits {
+    active_permits: Arc<Semaphore>,
+    locked_write_paths: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Default for SharedTransferLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedTransferLimits {
+    pub fn new() -> Self {
+        Self {
+            active_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
+            locked_write_paths: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn try_acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.active_permits.clone().try_acquire_owned().ok()
+    }
+
+    fn try_lock_write_path(&self, key: String) -> Option<WritePathGuard> {
+        let mut set = self
+            .locked_write_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.contains(&key) {
+            return None;
+        }
+        set.insert(key.clone());
+        Some(WritePathGuard {
+            set: self.locked_write_paths.clone(),
+            key,
+        })
+    }
+}
+
+struct WritePathGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for WritePathGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
 
 struct ActiveUpload {
     part_path: PathBuf,
@@ -17,17 +74,23 @@ struct ActiveUpload {
     file: File,
     current_offset: u64,
     total_size: u64,
+    _permit: OwnedSemaphorePermit,
+    _write_guard: WritePathGuard,
 }
 
 struct ActiveDownload {
-    path: PathBuf,
     file: File,
     total_size: u64,
     completed_at: Option<Instant>,
+    hasher: blake3::Hasher,
+    hashed_up_to: u64,
+    sequential_valid: bool,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// Máy chủ xử lý các yêu cầu duyệt thư mục và truyền file chia khối (Chunked + Verified Resume + BLAKE3)
 pub struct FileTransferServer {
+    limits: SharedTransferLimits,
     uploads: HashMap<String, ActiveUpload>,
     downloads: HashMap<String, ActiveDownload>,
 }
@@ -69,6 +132,86 @@ pub fn validate_local_fs_path(raw: &str) -> Result<PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
+/// Chuẩn hóa đường dẫn thực (giải quyết symlink/junction cha gần nhất + đổi `/` sang `\`)
+/// để triệt tiêu bypass kiểu `C:/Windows/System32` hoặc symlink trỏ vào thư mục khóa `identity.key` (P0-06).
+fn normalize_path_for_policy(p: &Path) -> String {
+    let resolved = if let Ok(c) = std::fs::canonicalize(p) {
+        c
+    } else {
+        // Tìm thư mục cha gần nhất tồn tại để canonicalize rồi ghép phần đuôi còn lại
+        let mut cur = p.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !cur.exists() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            } else {
+                break;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    };
+
+    let raw = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = raw
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&raw)
+        .trim()
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    stripped
+}
+
+fn path_equals_or_inside(norm_path: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    norm_path == norm_root
+        || norm_path
+            .strip_prefix(norm_root)
+            .map(|rest| rest.starts_with('\\'))
+            .unwrap_or(false)
+}
+
+/// Kiểm tra xem đường dẫn có nằm trong vùng dữ liệu bí mật của chính MinViewer hay không
+/// (chặn TUYỆT ĐỐI cả ĐỌC lẫn GHI/XÓA/ĐỔI TÊN để đối tác `FileTransferOnly` không thể đánh cắp `identity.key` / `settings.json`).
+fn is_sensitive_app_data_path(p: &Path) -> bool {
+    let norm = normalize_path_for_policy(p);
+    let mut blocked_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(custom) = std::env::var("MINVIEWER_DATA_DIR") {
+        let t = custom.trim();
+        if !t.is_empty() {
+            blocked_dirs.push(PathBuf::from(t));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        blocked_dirs.push(PathBuf::from(&appdata).join("MinViewer"));
+        blocked_dirs.push(PathBuf::from(&appdata).join("com.minviewer.remotedesktop"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        blocked_dirs.push(PathBuf::from(&local).join("MinViewer"));
+        blocked_dirs.push(PathBuf::from(&local).join("com.minviewer.remotedesktop"));
+    }
+    if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+        blocked_dirs.push(PathBuf::from(&progdata).join("MinViewer"));
+    }
+
+    for dir in blocked_dirs {
+        let norm_root = normalize_path_for_policy(&dir);
+        if path_equals_or_inside(&norm, &norm_root) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_protected_root_or_system_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
     let trimmed = s.trim().trim_end_matches(['\\', '/']);
@@ -82,9 +225,12 @@ fn is_protected_root_or_system_path(p: &Path) -> bool {
     if p.parent().is_none() {
         return true;
     }
+    if is_sensitive_app_data_path(p) {
+        return true;
+    }
     #[cfg(windows)]
     {
-        let norm = trimmed.replace('/', "\\").to_ascii_lowercase();
+        let norm = normalize_path_for_policy(p);
         let sys_drive = std::env::var("SystemDrive")
             .unwrap_or_else(|_| "C:".into())
             .to_ascii_lowercase();
@@ -94,7 +240,22 @@ fn is_protected_root_or_system_path(p: &Path) -> bool {
             .replace('/', "\\")
             .trim_end_matches('\\')
             .to_ascii_lowercase();
-        if norm == win_dir || norm.starts_with(&format!("{win_dir}\\")) {
+        if path_equals_or_inside(&norm, &win_dir) {
+            return true;
+        }
+        // Chặn thư mục cài đặt chương trình MinViewer hiện tại (nếu không phải trong thư mục test target/deps)
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let norm_exe_dir = normalize_path_for_policy(exe_dir);
+                if (norm_exe_dir.contains("\\program files") || norm_exe_dir.ends_with("\\minviewer"))
+                    && path_equals_or_inside(&norm, &norm_exe_dir)
+                {
+                    return true;
+                }
+            }
+        }
+        // Chặn thư mục Startup Windows (ngăn thả payload tự khởi động)
+        if norm.contains("\\start menu\\programs\\startup") {
             return true;
         }
         for protected_root in [
@@ -111,9 +272,46 @@ fn is_protected_root_or_system_path(p: &Path) -> bool {
     false
 }
 
+/// Kiểm tra đường dẫn ghi tệp có an toàn hay không (bao gồm chuẩn hóa `/` -> `\` chống `C:/Windows` bypass)
+fn is_forbidden_write_directory(p: &Path) -> bool {
+    if is_sensitive_app_data_path(p) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = normalize_path_for_policy(p);
+        let sys_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".into())
+            .to_ascii_lowercase();
+        let win_dir = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| format!("{sys_drive}\\windows"))
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if path_equals_or_inside(&norm, &win_dir) {
+            return true;
+        }
+        if norm.contains("\\start menu\\programs\\startup") {
+            return true;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let norm_exe_dir = normalize_path_for_policy(exe_dir);
+                if (norm_exe_dir.contains("\\program files") || norm_exe_dir.ends_with("\\minviewer"))
+                    && path_equals_or_inside(&norm, &norm_exe_dir)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Thay thế nguyên tử tệp đích: sao lưu tệp cũ sang `.mvbak` trước khi đổi tên `.mvpart` -> `final_path`
 /// để tuyệt đối không làm mất dữ liệu cũ nếu thao tác `rename` bị lỗi/AV khóa tệp.
-async fn atomic_replace_file(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
+pub async fn atomic_replace_file(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
     let target_exists = fs::symlink_metadata(final_path).await.is_ok();
     if !target_exists {
         return fs::rename(part_path, final_path).await;
@@ -141,7 +339,12 @@ async fn atomic_replace_file(part_path: &Path, final_path: &Path) -> std::io::Re
 
 impl FileTransferServer {
     pub fn new() -> Self {
+        Self::with_shared_limits(SharedTransferLimits::new())
+    }
+
+    pub fn with_shared_limits(limits: SharedTransferLimits) -> Self {
         Self {
+            limits,
             uploads: HashMap::new(),
             downloads: HashMap::new(),
         }
@@ -185,17 +388,30 @@ impl FileTransferServer {
 
         match req {
             FileRpcRequest::CancelTransfer { .. } => unreachable!(),
-            FileRpcRequest::ListDirectory { path } => match list_local_directory(&path).await {
-                Ok((cur, parent, entries)) => FileRpcResponse::DirectoryListing {
-                    current_path: cur,
-                    parent_path: parent,
-                    entries,
-                },
-                Err(e) => FileRpcResponse::Error {
-                    transfer_id: None,
-                    error: e,
-                },
-            },
+            FileRpcRequest::ListDirectory { path } => {
+                if !path.trim().is_empty() {
+                    if let Ok(validated) = validate_local_fs_path(&path) {
+                        if is_sensitive_app_data_path(&validated) {
+                            return FileRpcResponse::Error {
+                                transfer_id: None,
+                                error: "Từ chối truy cập thư mục dữ liệu bảo mật của MinViewer"
+                                    .into(),
+                            };
+                        }
+                    }
+                }
+                match list_local_directory(&path).await {
+                    Ok((cur, parent, entries)) => FileRpcResponse::DirectoryListing {
+                        current_path: cur,
+                        parent_path: parent,
+                        entries,
+                    },
+                    Err(e) => FileRpcResponse::Error {
+                        transfer_id: None,
+                        error: e,
+                    },
+                }
+            }
             FileRpcRequest::CreateDirectory { path } => {
                 let p = match validate_local_fs_path(&path) {
                     Ok(v) => v,
@@ -312,6 +528,14 @@ impl FileTransferServer {
                         error: "Tên tệp mới không hợp lệ".into(),
                     };
                 }
+                // Không âm thầm ghi đè tệp/thư mục trùng tên trên Windows (P1-04)
+                if fs::symlink_metadata(&new_p).await.is_ok() {
+                    return FileRpcResponse::Error {
+                        transfer_id: None,
+                        error: "Mục mang tên đích đã tồn tại — hủy đổi tên để tránh ghi đè dữ liệu"
+                            .into(),
+                    };
+                }
                 match fs::rename(&old_p, &new_p).await {
                     Ok(()) => FileRpcResponse::OperationOk {
                         message: "Đã đổi tên thành công".into(),
@@ -329,12 +553,12 @@ impl FileTransferServer {
                 total_size,
                 resume_if_partial,
             } => {
-                if self.uploads.len() >= MAX_CONCURRENT_TRANSFERS {
+                let Some(permit) = self.limits.try_acquire_permit() else {
                     return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
                         error: "Đã đạt giới hạn số luồng tải lên song song".into(),
                     };
-                }
+                };
                 let Some(safe_name) = sanitize_single_filename(&file_name) else {
                     return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
@@ -347,15 +571,11 @@ impl FileTransferServer {
                 } else {
                     match validate_local_fs_path(&dest_dir) {
                         Ok(dir) => {
-                            if is_protected_root_or_system_path(&dir) && dir.parent().is_some() {
-                                // Chặn ghi thẳng vào thư mục Windows hệ thống
-                                let lower = dir.to_string_lossy().to_ascii_lowercase();
-                                if lower.contains("\\windows") {
-                                    return FileRpcResponse::Error {
-                                        transfer_id: Some(transfer_id),
-                                        error: "Từ chối ghi tệp vào thư mục hệ thống Windows".into(),
-                                    };
-                                }
+                            if is_forbidden_write_directory(&dir) {
+                                return FileRpcResponse::Error {
+                                    transfer_id: Some(transfer_id),
+                                    error: "Từ chối ghi tệp vào thư mục hệ thống hoặc vùng dữ liệu bảo mật".into(),
+                                };
                             }
                             dir
                         }
@@ -376,12 +596,19 @@ impl FileTransferServer {
                 }
 
                 let final_path = base_dir.join(&safe_name);
-                if self.uploads.values().any(|u| u.final_path == final_path) {
+                if is_forbidden_write_directory(&final_path) {
+                    return FileRpcResponse::Error {
+                        transfer_id: Some(transfer_id),
+                        error: "Từ chối ghi tệp vào vùng được bảo vệ".into(),
+                    };
+                }
+                let lock_key = normalize_path_for_policy(&final_path);
+                let Some(write_guard) = self.limits.try_lock_write_path(lock_key) else {
                     return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
                         error: "Tệp đích đang được tải lên ở một tác vụ khác".into(),
                     };
-                }
+                };
                 let part_path = base_dir.join(format!("{safe_name}.mvpart"));
 
                 let mut existing_len = 0u64;
@@ -441,6 +668,8 @@ impl FileTransferServer {
                         file,
                         current_offset: existing_len,
                         total_size,
+                        _permit: permit,
+                        _write_guard: write_guard,
                     },
                 );
 
@@ -612,12 +841,12 @@ impl FileTransferServer {
                 remote_path,
                 resume_offset,
             } => {
-                if self.downloads.len() >= MAX_CONCURRENT_TRANSFERS {
+                let Some(permit) = self.limits.try_acquire_permit() else {
                     return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
                         error: "Đã đạt giới hạn số luồng tải xuống song song".into(),
                     };
-                }
+                };
                 let p = match validate_local_fs_path(&remote_path) {
                     Ok(v) => v,
                     Err(e) => {
@@ -627,6 +856,13 @@ impl FileTransferServer {
                         };
                     }
                 };
+                if is_sensitive_app_data_path(&p) {
+                    return FileRpcResponse::Error {
+                        transfer_id: Some(transfer_id),
+                        error: "Từ chối tải tệp nằm trong thư mục dữ liệu bảo mật của MinViewer"
+                            .into(),
+                    };
+                }
                 let raw_name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -661,17 +897,44 @@ impl FileTransferServer {
                 };
 
                 let total_size = meta.len();
-                if resume_offset > 0 && resume_offset < total_size {
-                    let _ = file.seek(SeekFrom::Start(resume_offset)).await;
+                let mut hasher = blake3::Hasher::new();
+                let mut hashed_up_to = 0u64;
+                let mut sequential_valid = true;
+
+                if resume_offset > 0 && resume_offset <= total_size {
+                    // Băm phần tiền tố 0..resume_offset trực tiếp trên handle đang mở (0 TOCTOU)
+                    let mut remaining = resume_offset;
+                    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        match file.read(&mut buf[..to_read]).await {
+                            Ok(0) => {
+                                sequential_valid = false;
+                                break;
+                            }
+                            Ok(n) => {
+                                hasher.update(&buf[..n]);
+                                remaining -= n as u64;
+                                hashed_up_to += n as u64;
+                            }
+                            Err(_) => {
+                                sequential_valid = false;
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 self.downloads.insert(
                     transfer_id.clone(),
                     ActiveDownload {
-                        path: p,
                         file,
                         total_size,
                         completed_at: None,
+                        hasher,
+                        hashed_up_to,
+                        sequential_valid,
+                        _permit: permit,
                     },
                 );
 
@@ -717,6 +980,15 @@ impl FileTransferServer {
                 }
                 buf.truncate(read_total);
                 let next_pos = offset.saturating_add(read_total as u64);
+
+                // Cập nhật BLAKE3 tăng dần ngay trên luồng đọc tuần tự (giảm 50% disk I/O + 0 TOCTOU)
+                if dl.sequential_valid && offset == dl.hashed_up_to && read_total > 0 {
+                    dl.hasher.update(&buf);
+                    dl.hashed_up_to = next_pos;
+                } else if read_total > 0 && offset != dl.hashed_up_to {
+                    dl.sequential_valid = false;
+                }
+
                 // Chống vòng lặp vô hạn nếu tệp nguồn bị cắt nhỏ trên đĩa trong lúc đang tải
                 let eof = read_total == 0 || next_pos >= dl.total_size;
                 let chunk_blake3 = *blake3::hash(&buf).as_bytes();
@@ -733,23 +1005,51 @@ impl FileTransferServer {
                 }
             }
             FileRpcRequest::FinalizeDownload { transfer_id } => {
-                let Some(dl) = self.downloads.remove(&transfer_id) else {
+                let Some(mut dl) = self.downloads.remove(&transfer_id) else {
                     return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
                         error: "Phiên tải xuống không tồn tại hoặc đã hết hạn".into(),
                     };
                 };
-                drop(dl.file);
-                match compute_file_blake3(&dl.path).await {
-                    Ok(file_blake3) => FileRpcResponse::DownloadVerified {
+
+                if dl.sequential_valid && dl.hashed_up_to == dl.total_size {
+                    let file_blake3 = *dl.hasher.finalize().as_bytes();
+                    return FileRpcResponse::DownloadVerified {
                         transfer_id,
                         total_size: dl.total_size,
                         file_blake3,
-                    },
-                    Err(e) => FileRpcResponse::Error {
+                    };
+                }
+
+                // Fallback: tính băm ngay trên chính handle `dl.file` đang mở (không mở lại path tránh TOCTOU)
+                if let Err(e) = dl.file.seek(SeekFrom::Start(0)).await {
+                    return FileRpcResponse::Error {
                         transfer_id: Some(transfer_id),
-                        error: format!("Không thể tính mã băm toàn tệp sau khi tải: {e}"),
-                    },
+                        error: format!("Không thể định vị tệp để xác minh băm: {e}"),
+                    };
+                }
+                let mut h = blake3::Hasher::new();
+                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                let mut actual_len = 0u64;
+                loop {
+                    match dl.file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            h.update(&buf[..n]);
+                            actual_len += n as u64;
+                        }
+                        Err(e) => {
+                            return FileRpcResponse::Error {
+                                transfer_id: Some(transfer_id),
+                                error: format!("Không thể đọc tệp để xác minh băm: {e}"),
+                            };
+                        }
+                    }
+                }
+                FileRpcResponse::DownloadVerified {
+                    transfer_id,
+                    total_size: actual_len,
+                    file_blake3: *h.finalize().as_bytes(),
                 }
             }
         }
@@ -783,9 +1083,9 @@ pub async fn list_local_directory(
             let home_env = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"));
             if let Ok(user_profile) = home_env {
                 for (label, sub) in [
-                    ("Màn hình nền (Desktop)", "Desktop"),
-                    ("Tệp tải xuống (Downloads)", "Downloads"),
-                    ("Tài liệu (Documents)", "Documents"),
+                    ("Desktop", "Desktop"),
+                    ("Downloads", "Downloads"),
+                    ("Documents", "Documents"),
                 ] {
                     let p = Path::new(&user_profile).join(sub);
                     if p.exists() {
@@ -806,7 +1106,7 @@ pub async fn list_local_directory(
                 for letter in enumerate_windows_logical_drives() {
                     let drive = format!("{letter}:\\");
                     roots.push(RemoteFileEntry {
-                        name: format!("Ổ đĩa cục bộ ({letter}:)"),
+                        name: format!("{letter}:"),
                         full_path: drive,
                         is_dir: true,
                         is_drive_root: true,
@@ -1244,6 +1544,102 @@ mod tests {
             past_eof,
             FileRpcResponse::DownloadChunkData { data, eof: true, .. } if data.is_empty()
         ));
+
+        let _ = fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn blocks_app_data_dir_and_forward_slash_windows_and_enforces_shared_limits_and_no_overwrite_rename() {
+        let mut server = FileTransferServer::new();
+
+        // 1. C:/Windows/System32 (dấu gạch chéo thuận) phải bị chặn ghi tuyệt đối (P0-06)
+        let slash_resp = server
+            .handle_request(
+                FileRpcRequest::InitUpload {
+                    transfer_id: "slash-win".into(),
+                    dest_dir: "C:/Windows/System32".into(),
+                    file_name: "evil.dll".into(),
+                    total_size: 16,
+                    resume_if_partial: false,
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(slash_resp, FileRpcResponse::Error { .. }));
+
+        // 2. Thư mục chứa identity.key / settings.json (%APPDATA%\MinViewer) phải bị chặn đọc lẫn ghi (P0-06)
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let id_key = PathBuf::from(&appdata).join("MinViewer").join("identity.key");
+            let dl_secret = server
+                .handle_request(
+                    FileRpcRequest::InitDownload {
+                        transfer_id: "steal-key".into(),
+                        remote_path: id_key.to_string_lossy().to_string(),
+                        resume_offset: 0,
+                    },
+                    true,
+                )
+                .await;
+            assert!(matches!(dl_secret, FileRpcResponse::Error { .. }));
+        }
+
+        // 3. SharedTransferLimits khóa đường dẫn đích giữa 2 FileTransferServer riêng biệt (P1-03)
+        let tmp_dir =
+            std::env::temp_dir().join(format!("minviewer_shared_lim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir).await;
+        fs::create_dir_all(&tmp_dir).await.unwrap();
+
+        let limits = SharedTransferLimits::new();
+        let mut s1 = FileTransferServer::with_shared_limits(limits.clone());
+        let mut s2 = FileTransferServer::with_shared_limits(limits);
+
+        let r1 = s1
+            .handle_request(
+                FileRpcRequest::InitUpload {
+                    transfer_id: "u1".into(),
+                    dest_dir: tmp_dir.to_string_lossy().to_string(),
+                    file_name: "same.bin".into(),
+                    total_size: 100,
+                    resume_if_partial: false,
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(r1, FileRpcResponse::UploadReady { .. }));
+
+        let r2 = s2
+            .handle_request(
+                FileRpcRequest::InitUpload {
+                    transfer_id: "u2".into(),
+                    dest_dir: tmp_dir.to_string_lossy().to_string(),
+                    file_name: "same.bin".into(),
+                    total_size: 100,
+                    resume_if_partial: false,
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(r2, FileRpcResponse::Error { .. }));
+        drop(s1);
+        drop(s2);
+
+        // 4. RenameEntry không âm thầm ghi đè tệp đã tồn tại (P1-04)
+        let f_a = tmp_dir.join("a.txt");
+        let f_b = tmp_dir.join("b.txt");
+        fs::write(&f_a, b"AAA").await.unwrap();
+        fs::write(&f_b, b"BBB").await.unwrap();
+        let mut s3 = FileTransferServer::new();
+        let ren = s3
+            .handle_request(
+                FileRpcRequest::RenameEntry {
+                    old_path: f_a.to_string_lossy().to_string(),
+                    new_path: f_b.to_string_lossy().to_string(),
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(ren, FileRpcResponse::Error { .. }));
+        assert_eq!(fs::read(&f_b).await.unwrap(), b"BBB");
 
         let _ = fs::remove_dir_all(&tmp_dir).await;
     }

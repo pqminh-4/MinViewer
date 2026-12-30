@@ -452,9 +452,14 @@ impl InputInjector for WindowsInputInjector {
 }
 
 fn trigger_software_sas() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut std::ffi::c_void;
+        fn LoadLibraryExW(
+            lpLibFileName: *const u16,
+            hFile: *mut std::ffi::c_void,
+            dwFlags: u32,
+        ) -> *mut std::ffi::c_void;
         fn GetProcAddress(
             hModule: *mut std::ffi::c_void,
             lpProcName: *const std::ffi::c_char,
@@ -465,7 +470,12 @@ fn trigger_software_sas() {
 
     let dll_name: Vec<u16> = "sas.dll\0".encode_utf16().collect();
     unsafe {
-        let module = LoadLibraryW(dll_name.as_ptr());
+        // Chỉ nạp tuyệt đối từ System32 để triệt tiêu lỗ hổng DLL Search Order Hijacking (P0-07)
+        let module = LoadLibraryExW(
+            dll_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if module.is_null() {
             return;
         }

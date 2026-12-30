@@ -61,6 +61,16 @@ pub struct AppSettings {
     pub device_name: String,
     pub enable_fallback_relay: bool,
     pub enable_lan_discovery: bool,
+    #[serde(default = "default_true")]
+    pub enable_dht_discovery: bool,
+    #[serde(default = "default_true")]
+    pub enable_stun_probe: bool,
+    #[serde(default = "default_true")]
+    pub accept_incoming_connections: bool,
+    #[serde(default)]
+    pub require_interactive_approval: bool,
+    #[serde(default)]
+    pub blocked_partner_ids: Vec<String>,
     pub unattended_enabled: bool,
     #[serde(default)]
     pub has_unattended_password: bool,
@@ -95,6 +105,16 @@ struct PersistedSettingsDisk {
     pub device_name: String,
     pub enable_fallback_relay: bool,
     pub enable_lan_discovery: bool,
+    #[serde(default = "default_true")]
+    pub enable_dht_discovery: bool,
+    #[serde(default = "default_true")]
+    pub enable_stun_probe: bool,
+    #[serde(default = "default_true")]
+    pub accept_incoming_connections: bool,
+    #[serde(default)]
+    pub require_interactive_approval: bool,
+    #[serde(default)]
+    pub blocked_partner_ids: Vec<String>,
     pub unattended_enabled: bool,
     #[serde(default)]
     pub encrypted_unattended_dpapi_b64: String,
@@ -132,6 +152,11 @@ impl Default for AppSettings {
             device_name: hostname,
             enable_fallback_relay: true, // Mặc định bật hỗ trợ điều phối đục lỗ NAT hai chiều qua Internet
             enable_lan_discovery: true,
+            enable_dht_discovery: true,
+            enable_stun_probe: true,
+            accept_incoming_connections: true,
+            require_interactive_approval: false,
+            blocked_partner_ids: Vec::new(),
             unattended_enabled: false,
             has_unattended_password: false,
             permissions: HostPermissions::default(),
@@ -269,36 +294,128 @@ pub fn decrypt_unattended_material_dpapi(b64: &str) -> Option<DerivedPasswordMat
     postcard::from_bytes(&raw).ok()
 }
 
-/// Tải cấu hình từ đĩa cứng, trả về `(AppSettings an toàn cho UI, chuỗi DPAPI lưu trên đĩa)`
+fn parse_persisted_settings_file(path: &std::path::Path) -> Option<(AppSettings, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let disk = serde_json::from_str::<PersistedSettingsDisk>(&raw).ok()?;
+    let has_pw = decrypt_unattended_material_dpapi(&disk.encrypted_unattended_dpapi_b64).is_some();
+    let ui_cfg = AppSettings {
+        device_name: disk.device_name,
+        enable_fallback_relay: disk.enable_fallback_relay,
+        enable_lan_discovery: disk.enable_lan_discovery,
+        enable_dht_discovery: disk.enable_dht_discovery,
+        enable_stun_probe: disk.enable_stun_probe,
+        accept_incoming_connections: disk.accept_incoming_connections,
+        require_interactive_approval: disk.require_interactive_approval,
+        blocked_partner_ids: disk.blocked_partner_ids,
+        unattended_enabled: disk.unattended_enabled && has_pw,
+        has_unattended_password: has_pw,
+        permissions: disk.permissions,
+        preferred_codec: disk.preferred_codec,
+        theme: disk.theme,
+        backdrop_material: disk.backdrop_material,
+        performance_mode: normalize_performance_mode(&disk.performance_mode).into(),
+        language: disk.language,
+        auto_check_updates: disk.auto_check_updates,
+        launch_at_startup: disk.launch_at_startup,
+        start_minimized_to_tray: disk.start_minimized_to_tray,
+        minimize_to_tray: disk.minimize_to_tray,
+        skipped_update_version: disk.skipped_update_version,
+        update_manifest_url: disk.update_manifest_url,
+        saved_peers: disk.saved_peers,
+        audit_logs: disk.audit_logs,
+    };
+    Some((ui_cfg, disk.encrypted_unattended_dpapi_b64))
+}
+
+fn settings_backup_path(primary: &std::path::Path) -> PathBuf {
+    primary.with_extension("json.bak")
+}
+
+/// Ghi tệp cấu hình nguyên tử (`tmp` + `sync_all` + sao lưu `.bak` + `MoveFileExW` thay thế tức thì) (P1-06)
+pub(crate) fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = target
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(app_data_dir);
+    let _ = std::fs::create_dir_all(&parent);
+
+    let tmp_name = format!(
+        ".settings.{}.{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    // Lưu bản sao dự phòng hợp lệ gần nhất trước khi thay thế (nếu tệp cũ hợp lệ)
+    if let Ok(meta) = std::fs::metadata(target) {
+        if meta.is_file() && meta.len() > 2 {
+            let bak = settings_backup_path(target);
+            let _ = std::fs::copy(target, &bak);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::{
+            core::PCWSTR,
+            Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            },
+        };
+        let src_w: Vec<u16> = tmp_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp_path, target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Tải cấu hình từ đĩa cứng, trả về `(AppSettings an toàn cho UI, chuỗi DPAPI lưu trên đĩa)`.
+/// Tự động khôi phục từ `settings.json.bak` nếu tệp chính bị cắt cụt do sập nguồn đột ngột (P1-06).
 pub fn load_settings_with_secret() -> (AppSettings, String) {
     let p = settings_file_path();
-    if let Ok(raw) = std::fs::read_to_string(&p) {
-        if let Ok(disk) = serde_json::from_str::<PersistedSettingsDisk>(&raw) {
-            let has_pw = decrypt_unattended_material_dpapi(&disk.encrypted_unattended_dpapi_b64)
-                .is_some();
-            let ui_cfg = AppSettings {
-                device_name: disk.device_name,
-                enable_fallback_relay: disk.enable_fallback_relay,
-                enable_lan_discovery: disk.enable_lan_discovery,
-                unattended_enabled: disk.unattended_enabled && has_pw,
-                has_unattended_password: has_pw,
-                permissions: disk.permissions,
-                preferred_codec: disk.preferred_codec,
-                theme: disk.theme,
-                backdrop_material: disk.backdrop_material,
-                performance_mode: normalize_performance_mode(&disk.performance_mode).into(),
-                language: disk.language,
-                auto_check_updates: disk.auto_check_updates,
-                launch_at_startup: disk.launch_at_startup,
-                start_minimized_to_tray: disk.start_minimized_to_tray,
-                minimize_to_tray: disk.minimize_to_tray,
-                skipped_update_version: disk.skipped_update_version,
-                update_manifest_url: disk.update_manifest_url,
-                saved_peers: disk.saved_peers,
-                audit_logs: disk.audit_logs,
-            };
-            return (ui_cfg, disk.encrypted_unattended_dpapi_b64);
-        }
+    if let Some(loaded) = parse_persisted_settings_file(&p) {
+        return loaded;
+    }
+    let bak = settings_backup_path(&p);
+    if let Some(recovered) = parse_persisted_settings_file(&bak) {
+        return recovered;
     }
     (AppSettings::default(), String::new())
 }
@@ -308,6 +425,11 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
         device_name: cfg.device_name.clone(),
         enable_fallback_relay: cfg.enable_fallback_relay,
         enable_lan_discovery: cfg.enable_lan_discovery,
+        enable_dht_discovery: cfg.enable_dht_discovery,
+        enable_stun_probe: cfg.enable_stun_probe,
+        accept_incoming_connections: cfg.accept_incoming_connections,
+        require_interactive_approval: cfg.require_interactive_approval,
+        blocked_partner_ids: cfg.blocked_partner_ids.clone(),
         unattended_enabled: cfg.unattended_enabled && !encrypted_dpapi_b64.is_empty(),
         encrypted_unattended_dpapi_b64: encrypted_dpapi_b64.to_string(),
         permissions: cfg.permissions,
@@ -327,7 +449,7 @@ pub fn save_settings_with_secret(cfg: &AppSettings, encrypted_dpapi_b64: &str) {
     };
     let p = settings_file_path();
     if let Ok(json) = serde_json::to_string_pretty(&disk) {
-        let _ = std::fs::write(p, json);
+        let _ = write_file_atomic(&p, json.as_bytes());
     }
 }
 
@@ -405,6 +527,63 @@ mod tests {
         assert!(parsed.start_minimized_to_tray);
         assert!(parsed.minimize_to_tray);
         assert!(parsed.skipped_update_version.is_none());
+        assert!(parsed.enable_dht_discovery);
+        assert!(parsed.enable_stun_probe);
+        assert!(parsed.accept_incoming_connections);
+        assert!(!parsed.require_interactive_approval);
+        assert!(parsed.blocked_partner_ids.is_empty());
+    }
+
+    #[test]
+    fn write_file_atomic_creates_backup_and_recovers_corrupted_primary() {
+        let dir = std::env::temp_dir().join(format!("mv_atomic_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("settings.json");
+
+        let v1 = serde_json::to_string_pretty(&PersistedSettingsDisk {
+            device_name: "PC-ONE".into(),
+            enable_fallback_relay: true,
+            enable_lan_discovery: true,
+            enable_dht_discovery: true,
+            enable_stun_probe: true,
+            accept_incoming_connections: true,
+            require_interactive_approval: false,
+            blocked_partner_ids: vec![],
+            unattended_enabled: false,
+            encrypted_unattended_dpapi_b64: String::new(),
+            permissions: HostPermissions::default(),
+            preferred_codec: VideoCodec::DirtyTilesJpeg,
+            theme: "dark".into(),
+            backdrop_material: "mica".into(),
+            performance_mode: "balanced".into(),
+            language: "vi".into(),
+            auto_check_updates: true,
+            launch_at_startup: false,
+            start_minimized_to_tray: true,
+            minimize_to_tray: true,
+            skipped_update_version: None,
+            update_manifest_url: None,
+            saved_peers: vec![],
+            audit_logs: vec![],
+        })
+        .unwrap();
+
+        write_file_atomic(&target, v1.as_bytes()).expect("write v1");
+        write_file_atomic(&target, v1.replace("PC-ONE", "PC-TWO").as_bytes()).expect("write v2");
+
+        let bak = settings_backup_path(&target);
+        assert!(bak.is_file());
+        let (parsed_primary, _) = parse_persisted_settings_file(&target).expect("primary ok");
+        assert_eq!(parsed_primary.device_name, "PC-TWO");
+
+        // Giả lập cắt cụt tệp chính -> bản sao .bak phải còn nguyên vẹn
+        std::fs::write(&target, b"").unwrap();
+        assert!(parse_persisted_settings_file(&target).is_none());
+        let (recovered, _) = parse_persisted_settings_file(&bak).expect("bak ok");
+        assert_eq!(recovered.device_name, "PC-ONE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

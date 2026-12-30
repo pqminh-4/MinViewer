@@ -32,8 +32,11 @@ export function formatPartnerIdDisplay(raw: string): string {
   return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
 }
 
+const FALLBACK_APP_VERSION =
+  typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.6.1";
+
 const DEMO_SNAPSHOT: NodeStatusSnapshot = {
-  app_version: "0.6.0",
+  app_version: FALLBACK_APP_VERSION,
   install_flavor: "Installed",
   partner_id: "842915307",
   formatted_partner_id: "842 915 307",
@@ -53,6 +56,11 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
     device_name: "DESKTOP-MINVIEWER",
     enable_fallback_relay: true,
     enable_lan_discovery: true,
+    enable_dht_discovery: true,
+    enable_stun_probe: true,
+    accept_incoming_connections: true,
+    require_interactive_approval: false,
+    blocked_partner_ids: [],
     unattended_enabled: false,
     has_unattended_password: false,
     permissions: {
@@ -103,12 +111,13 @@ const DEMO_SNAPSHOT: NodeStatusSnapshot = {
   },
   autostart_disabled_by_os: false,
   autostart_blocked_reason: null,
+  autostart_blocked_reason_code: null,
   active_host_sessions: [],
   active_viewer_sessions_count: 0,
 };
 
 const DEMO_UPDATER: UpdaterUiSnapshot = {
-  current_version: "0.6.0",
+  current_version: FALLBACK_APP_VERSION,
   install_flavor: "Installed",
   checking: false,
   downloading: false,
@@ -128,6 +137,27 @@ export const mvApi = {
   async regeneratePassword(): Promise<string> {
     if (!isTauriRuntime()) return "m7x3q8";
     return invoke<string>("regenerate_password");
+  },
+
+  async copySensitiveText(text: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    return invoke("copy_sensitive_text_cmd", { text });
+  },
+
+  async respondIncomingConsent(
+    requestId: string,
+    allow: boolean,
+    blockPartnerId?: string | null
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("respond_incoming_consent_cmd", {
+      requestId,
+      allow,
+      blockPartnerId: blockPartnerId ?? null,
+    });
   },
 
   async setUnattendedPassword(password: string | null): Promise<AppSettings> {
@@ -202,6 +232,19 @@ export const mvApi = {
     return invoke<SavedPeerEntry[]>("toggle_favorite_peer", {
       partnerId,
       alias: alias ?? null,
+    });
+  },
+
+  async upsertSavedPeer(
+    partnerId: string,
+    alias: string,
+    isFavorite?: boolean
+  ): Promise<SavedPeerEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<SavedPeerEntry[]>("upsert_saved_peer_cmd", {
+      partnerId,
+      alias,
+      isFavorite: isFavorite ?? null,
     });
   },
 
